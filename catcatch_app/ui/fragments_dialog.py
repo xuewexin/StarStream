@@ -16,13 +16,15 @@ from catcatch_app.core.cache_cleaner import (
     get_fragment_folders, delete_fragment_folder, clean_all_fragment_folders
 )
 from catcatch_app.core.download_file import format_size
+from catcatch_app.core.i18n import t
 from catcatch_app.ui.icons import get_icon, get_app_icon
+from catcatch_app.ui.styles import get_current_theme
 
 
 class FragmentsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("分片存储与整理管理 - 星流下载器")
+        self.setWindowTitle(t("frag_title"))
         self.setWindowIcon(get_app_icon())
         self.resize(760, 480)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
@@ -31,11 +33,11 @@ class FragmentsDialog(QDialog):
         QTimer.singleShot(10, self.refresh_list)
 
     def _init_ui(self):
+        th = get_current_theme()
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.setContentsMargins(16, 16, 16, 16)
 
-        # 顶部提示与目录路径
         top_box = QWidget()
         top_layout = QVBoxLayout(top_box)
         top_layout.setContentsMargins(0, 0, 0, 0)
@@ -43,69 +45,73 @@ class FragmentsDialog(QDialog):
 
         title_row = QHBoxLayout()
         title_icon = QLabel()
-        title_icon.setPixmap(get_icon("folder", "#38bdf8", 18).pixmap(18, 18))
-        title_lbl = QLabel("专用分片存储文件夹 (Temp_Segments)")
-        title_lbl.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8;")
+        title_icon.setPixmap(get_icon("folder", th["accent"], 18).pixmap(18, 18))
+        title_lbl = QLabel(t("frag_dir_hdr"))
+        title_lbl.setStyleSheet(f"font-size: 15px; font-weight: bold; color: {th['accent']};")
         title_row.addWidget(title_icon)
         title_row.addWidget(title_lbl, 1)
         top_layout.addLayout(title_row)
 
         dir_row = QHBoxLayout()
         self.lbl_path = QLabel(get_temp_segments_dir())
-        self.lbl_path.setStyleSheet("color: #a1a1aa; font-family: monospace; background: #27272a; padding: 6px 10px; border-radius: 4px;")
+        self.lbl_path.setStyleSheet(
+            f"color: {th['text_secondary']}; background: {th['bg_card']}; "
+            f"border: 1px solid {th['border']}; padding: 6px 10px; border-radius: 4px;"
+        )
         dir_row.addWidget(self.lbl_path, 1)
 
-        btn_open = QPushButton("打开文件夹")
-        btn_open.setIcon(get_icon("folder", "#ffffff", 16))
+        btn_open = QPushButton(t("frag_open_dir"))
+        btn_open.setIcon(get_icon("folder", th["text_secondary"], 16))
         btn_open.clicked.connect(self._open_in_explorer)
         dir_row.addWidget(btn_open)
 
-        btn_rescan = QPushButton("刷新列表")
-        btn_rescan.setIcon(get_icon("refresh", "#ffffff", 16))
+        btn_rescan = QPushButton(t("frag_refresh"))
+        btn_rescan.setIcon(get_icon("refresh", th["text_secondary"], 16))
         btn_rescan.clicked.connect(self.refresh_list)
         dir_row.addWidget(btn_rescan)
 
         top_layout.addLayout(dir_row)
         layout.addWidget(top_box)
 
-        # 状态总览
-        self.lbl_stats = QLabel("正在扫描分片切片...")
-        self.lbl_stats.setStyleSheet("color: #e4e4e7; font-size: 13px; font-weight: 500;")
+        self.lbl_stats = QLabel(t("frag_scanning"))
+        self.lbl_stats.setStyleSheet(f"color: {th['text_secondary']}; font-size: 13px; font-weight: 500;")
         layout.addWidget(self.lbl_stats)
 
-        # 分片表格
         self.table = QTableWidget()
         self.table.setColumnCount(5)
-        self.table.setHorizontalHeaderLabels(["分片文件夹名称", "切片文件数", "占用大小", "更新时间", "存储状态"])
+        self.table.setHorizontalHeaderLabels([
+            t("frag_col_name"), t("frag_col_files"), t("frag_col_size"),
+            t("frag_col_time"), t("frag_col_loc")
+        ])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.ExtendedSelection)
         layout.addWidget(self.table)
 
-        # 底部操作栏
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
 
-        self.btn_del_selected = QPushButton("删除选中分片")
+        self.btn_del_selected = QPushButton(t("frag_del_sel"))
         self.btn_del_selected.setIcon(get_icon("delete", "#ffffff", 16))
-        self.btn_del_selected.setStyleSheet("background-color: #be123c; color: white; padding: 6px 14px;")
+        self.btn_del_selected.setStyleSheet("background-color: #be123c; color: #ffffff; padding: 6px 14px;")
         self.btn_del_selected.clicked.connect(self._delete_selected)
         btn_row.addWidget(self.btn_del_selected)
 
-        self.btn_clear_all = QPushButton("一键清空全部残留分片")
+        self.btn_clear_all = QPushButton(t("frag_clear_all"))
         self.btn_clear_all.setIcon(get_icon("clean", "#ffffff", 16))
-        self.btn_clear_all.setStyleSheet("background-color: #dc2626; color: white; font-weight: bold; padding: 6px 16px;")
+        self.btn_clear_all.setStyleSheet("background-color: #dc2626; color: #ffffff; font-weight: bold; padding: 6px 16px;")
         self.btn_clear_all.clicked.connect(self._clear_all)
         btn_row.addWidget(self.btn_clear_all)
 
         btn_row.addStretch()
 
-        btn_close = QPushButton("关闭")
+        btn_close = QPushButton(t("frag_close"))
         btn_close.clicked.connect(self.accept)
         btn_row.addWidget(btn_close)
 
@@ -121,14 +127,14 @@ class FragmentsDialog(QDialog):
             total_bytes = sum(f["size"] for f in folders)
             total_ts = sum(f["ts_count"] for f in folders)
 
-            self.lbl_stats.setText(f"当前共找到 {len(folders)} 个分片文件夹 | 切片文件: {total_ts} 个 | 占用空间: {format_size(total_bytes)}")
+            self.lbl_stats.setText(t("frag_summary", dirs=len(folders), files=total_ts, size=format_size(total_bytes)))
 
             for row, f in enumerate(folders):
                 item_name = QTableWidgetItem(f["name"])
                 item_name.setData(Qt.UserRole, f["path"])
                 item_name.setToolTip(f["path"])
 
-                item_cnt = QTableWidgetItem(f"{f['ts_count']} 个")
+                item_cnt = QTableWidgetItem(t("frag_files_fmt", n=f["ts_count"]))
                 item_cnt.setTextAlignment(Qt.AlignCenter)
 
                 item_sz = QTableWidgetItem(format_size(f["size"]))
@@ -137,7 +143,7 @@ class FragmentsDialog(QDialog):
                 item_time = QTableWidgetItem(f["mod_time"])
                 item_time.setTextAlignment(Qt.AlignCenter)
 
-                state_str = "根目录遗留 (待清理)" if f.get("is_orphan") else "分片目录"
+                state_str = t("frag_loc_root") if f.get("is_orphan") else t("frag_loc_main")
                 item_state = QTableWidgetItem(state_str)
                 item_state.setTextAlignment(Qt.AlignCenter)
                 if f.get("is_orphan"):
@@ -159,18 +165,18 @@ class FragmentsDialog(QDialog):
             else:
                 subprocess.Popen(["xdg-open", d])
         except Exception as e:
-            QMessageBox.warning(self, "打开失败", f"无法打开文件夹: {e}")
+            QMessageBox.warning(self, t("frag_open_fail"), t("frag_open_err", err=e))
 
     def _delete_selected(self):
         selected_rows = sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
         if not selected_rows:
-            QMessageBox.information(self, "提示", "请先在列表中选中要删除的分片文件夹！")
+            QMessageBox.information(self, t("notice"), t("frag_sel_warn"))
             return
 
         if QMessageBox.question(
             self,
-            "确认删除",
-            f"确定要彻底删除选中的 {len(selected_rows)} 个分片文件夹吗？此操作无法撤销。",
+            t("frag_del_title"),
+            t("frag_del_msg", count=len(selected_rows)),
             QMessageBox.Yes | QMessageBox.No
         ) != QMessageBox.Yes:
             return
@@ -184,22 +190,22 @@ class FragmentsDialog(QDialog):
                     deleted_count += 1
 
         self.refresh_list()
-        QMessageBox.information(self, "清理完成", f"已成功删除 {deleted_count} 个分片文件夹。")
+        QMessageBox.information(self, t("frag_del_ok_title"), t("frag_del_ok_msg", count=deleted_count))
 
     def _clear_all(self):
         folders = get_fragment_folders()
         if not folders:
-            QMessageBox.information(self, "提示", "当前分片目录干净，无任何残留分片。")
+            QMessageBox.information(self, t("notice"), t("frag_empty_msg"))
             return
 
         if QMessageBox.question(
             self,
-            "确认清空",
-            f"确定要一键清空全部 {len(folders)} 个残留分片文件夹吗？\n所有未完成的临时 TS/M4S 切片将被永久删除。",
+            t("frag_clr_title"),
+            t("frag_clr_msg", count=len(folders)),
             QMessageBox.Yes | QMessageBox.No
         ) != QMessageBox.Yes:
             return
 
         res = clean_all_fragment_folders()
         self.refresh_list()
-        QMessageBox.information(self, "清空完成", f"已清空 {res['deleted_count']} 个分片文件夹，共释放空间: {format_size(res['freed_bytes'])}")
+        QMessageBox.information(self, t("frag_clr_ok_title"), t("frag_clr_ok_msg", count=res["deleted_count"], size=format_size(res["freed_bytes"])))

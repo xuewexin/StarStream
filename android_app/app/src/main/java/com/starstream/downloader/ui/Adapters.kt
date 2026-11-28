@@ -127,6 +127,7 @@ class SeriesAdapter(
             holder.cb.isChecked = ep.selected
             onSelectionChanged()
         }
+        ThemeManager.applyThemeToViewTree(holder.itemView.context, holder.itemView)
     }
 }
 

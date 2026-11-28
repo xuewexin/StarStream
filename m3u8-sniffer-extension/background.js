@@ -283,6 +283,12 @@ chrome.webRequest.onHeadersReceived.addListener(
 );
 
 // 3. 核心嗅探记录处理
+function isGenericSiteTitle(title) {
+  const s = (title || "").trim();
+  if (!s || /^(video|untitled|index)$/i.test(s) || s.includes("未命名")) return true;
+  return /^[^\-—|]{1,12}\s*[-—|]\s*(记录美好生活|首页|推荐|发现|精选|热门)$/.test(s);
+}
+
 async function captureMediaRequest(details, respInfo) {
   const url = details.url;
   if (!url || url.startsWith("blob:") || url.startsWith("data:") || url.startsWith("chrome:")) {
@@ -311,6 +317,20 @@ async function captureMediaRequest(details, respInfo) {
       if (tab) {
         pageTitle = pageTitle || tab.title || "";
         pageUrl = pageUrl || tab.url || "";
+      }
+    } catch (e) {}
+  }
+
+  if (tabId > 0 && (!pageTitle || isGenericSiteTitle(pageTitle))) {
+    try {
+      const titleRes = await new Promise((resolve) => {
+        chrome.tabs.sendMessage(tabId, { action: "GET_ACTIVE_VIDEO_TITLE" }, (res) => {
+          if (chrome.runtime.lastError || !res) resolve("");
+          else resolve(res.title || "");
+        });
+      });
+      if (titleRes && !isGenericSiteTitle(titleRes)) {
+        pageTitle = titleRes;
       }
     } catch (e) {}
   }
@@ -608,8 +628,10 @@ async function insertIntoStorage(entry) {
     if (entry.mediaType && entry.mediaType !== "other") {
       old.mediaType = entry.mediaType;
     }
-    if (entry.pageTitle && (!old.pageTitle || old.pageTitle.includes("未命名") || old.pageTitle === "B站视频")) {
-      old.pageTitle = entry.pageTitle;
+    if (entry.pageTitle && !isGenericSiteTitle(entry.pageTitle)) {
+      if (!old.pageTitle || old.pageTitle.includes("未命名") || old.pageTitle === "B站视频" || isGenericSiteTitle(old.pageTitle) || entry.sourceType === "event_play") {
+        old.pageTitle = entry.pageTitle;
+      }
     }
     if (entry.resolution && (!old.resolution || old.resolution === "720P")) {
       old.resolution = entry.resolution;

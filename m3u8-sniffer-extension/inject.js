@@ -33,7 +33,64 @@
     return false;
   }
 
-  const notifiedUrls = new Set();
+  const notifiedTitles = new Map();
+
+  function isGenericFeedTitle(title) {
+    const s = (title || '').trim();
+    if (!s || /^(video|untitled|index)$/i.test(s) || s.includes('未命名')) return true;
+    return /^[^\-—|]{1,12}\s*[-—|]\s*(记录美好生活|首页|推荐|发现|精选|热门)$/.test(s);
+  }
+
+  function cleanFeedTitle(raw) {
+    if (!raw) return '';
+    let s = String(raw).replace(/\s+/g, ' ').trim();
+    s = s.replace(/\s+#[^\s#]+/g, '').trim();
+    if (s.length > 64) s = s.slice(0, 62).trim();
+    return s;
+  }
+
+  function extractActiveVideoTitle(mediaEl) {
+    try {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      let target = (mediaEl && mediaEl.nodeType === 1) ? mediaEl : null;
+      if (!target) {
+        const videos = Array.from(document.querySelectorAll('video'));
+        let bestScore = -1;
+        for (const v of videos) {
+          const rect = v.getBoundingClientRect();
+          if (rect.width < 120 || rect.height < 120) continue;
+          const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+          const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+          let score = visW * visH;
+          if (!v.paused) score *= 3;
+          if (score > bestScore) { bestScore = score; target = v; }
+        }
+      }
+      const scopes = [];
+      if (target) {
+        let cur = target;
+        for (let i = 0; i < 9 && cur; i++) {
+          if (cur.matches && cur.matches('[data-e2e*="feed"], [data-e2e*="video"], [class*="swiper-slide-active"], [class*="xgplayer"], [class*="player"], [class*="feed"], article')) {
+            scopes.push(cur);
+          }
+          cur = cur.parentElement;
+        }
+        if (target.parentElement) scopes.push(target.parentElement);
+      }
+      for (const sc of scopes) {
+        const descEl = sc.querySelector('[data-e2e="video-desc"], [data-e2e*="video-info"] h1, [data-e2e*="detail"] h1, [class*="video-info-detail"] [class*="title"], [class*="desc"], [class*="caption"]');
+        const authEl = sc.querySelector('[data-e2e="feed-video-nickname"], [data-e2e*="user-info"] [class*="name"], [data-e2e*="author"] span, [class*="account-name"], [class*="author-name"]');
+        const desc = cleanFeedTitle(descEl ? descEl.textContent : '');
+        const auth = cleanFeedTitle((authEl ? authEl.textContent : '').replace(/^@+/, ''));
+        if (desc && desc.length >= 2) {
+          return auth && !desc.includes(auth) ? `${desc} - ${auth}` : desc;
+        }
+        if (auth && auth.length >= 2) return auth;
+      }
+    } catch (e) {}
+    return '';
+  }
 
   function notifyMedia(data) {
     if (!data || !data.url) return;
@@ -45,14 +102,21 @@
       return;
     }
 
+    const docTitle = document.title || '';
+    let resolvedTitle = data.title || '';
+    if (!resolvedTitle || isGenericFeedTitle(resolvedTitle)) {
+      resolvedTitle = extractActiveVideoTitle(data._mediaEl || null) || docTitle;
+    }
+
     const cacheKey = `${url}|${data.audioUrl || ''}`;
-    if (notifiedUrls.has(cacheKey)) {
+    const prevTitle = notifiedTitles.get(cacheKey);
+    if (prevTitle !== undefined && (prevTitle === resolvedTitle || isGenericFeedTitle(resolvedTitle))) {
       return;
     }
-    notifiedUrls.add(cacheKey);
-    if (notifiedUrls.size > 300) {
-      const first = notifiedUrls.values().next().value;
-      notifiedUrls.delete(first);
+    notifiedTitles.set(cacheKey, resolvedTitle);
+    if (notifiedTitles.size > 300) {
+      const first = notifiedTitles.keys().next().value;
+      notifiedTitles.delete(first);
     }
 
     try {
@@ -61,7 +125,7 @@
         payload: {
           url: url,
           audioUrl: data.audioUrl || '',
-          title: data.title || document.title || '',
+          title: resolvedTitle,
           pageUrl: window.location.href,
           referer: window.location.href,
           userAgent: navigator.userAgent,
@@ -85,7 +149,8 @@
         notifyMedia({
           url: src,
           mediaType: isAudio ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
-          sourceType: 'media_play'
+          sourceType: 'media_play',
+          _mediaEl: this
         });
       }
     } catch (e) {}
@@ -118,7 +183,8 @@
             notifyMedia({
               url: val,
               mediaType: isAudio ? 'audio' : (PLAYLIST_REGEX.test(val) ? 'm3u8' : 'video'),
-              sourceType: 'src_setter'
+              sourceType: 'src_setter',
+              _mediaEl: this
             });
           }
         }
@@ -379,7 +445,8 @@
           notifyMedia({
             url: src,
             mediaType: el.tagName.toLowerCase() === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
-            sourceType: 'dom_element'
+            sourceType: 'dom_element',
+            _mediaEl: el
           });
         }
         el.querySelectorAll('source').forEach((s) => {
@@ -388,7 +455,8 @@
             notifyMedia({
               url: sSrc,
               mediaType: PLAYLIST_REGEX.test(sSrc) ? 'm3u8' : 'video',
-              sourceType: 'dom_source'
+              sourceType: 'dom_source',
+              _mediaEl: el
             });
           }
         });
@@ -424,7 +492,8 @@
               notifyMedia({
                 url: src,
                 mediaType: node.tagName === 'AUDIO' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
-                sourceType: 'mutation_media'
+                sourceType: 'mutation_media',
+                _mediaEl: node
               });
             }
           } else if (node.querySelectorAll) {
@@ -435,7 +504,8 @@
                   notifyMedia({
                     url: src,
                     mediaType: el.tagName === 'AUDIO' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
-                    sourceType: 'mutation_child'
+                    sourceType: 'mutation_child',
+                    _mediaEl: el
                   });
                 }
               }
@@ -464,7 +534,8 @@
           notifyMedia({
             url: src,
             mediaType: el.tagName.toLowerCase() === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
-            sourceType: 'event_play'
+            sourceType: 'event_play',
+            _mediaEl: el
           });
         }
       }

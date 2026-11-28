@@ -29,7 +29,7 @@ from catcatch_app.core.browser_helper import (
 )
 from catcatch_app.core.ffmpeg_engine import is_ffmpeg_available, get_ffmpeg_path
 from catcatch_app.ui.icons import get_icon, get_app_icon
-from catcatch_app.ui.styles import THEMES
+from catcatch_app.ui.styles import THEMES, get_current_theme, get_standard_font
 from catcatch_app.ui.cache_clean_dialog import CacheCleanDialog
 from catcatch_app.ui.extension_tutorial_dialog import ExtensionTutorialDialog
 from catcatch_app.core.i18n import t, SUPPORTED_LANGUAGES, get_current_language, set_current_language
@@ -45,7 +45,7 @@ class AsyncProxyTester(QThread):
     def run(self):
         proxy_url = normalize_proxy_url(self.proxy_url)
         if not proxy_url:
-            self.finished.emit(False, "代理测试", "代理地址为空！")
+            self.finished.emit(False, t("st_proxy_test_title"), t("pt_empty"))
             return
 
         try:
@@ -57,15 +57,8 @@ class AsyncProxyTester(QThread):
             sock = socket.create_connection((host, port), timeout=2.0)
             sock.close()
         except Exception as sock_err:
-            msg = (
-                f"无法连接到代理服务端口 {host}:{port}！\n\n"
-                f"错误原因: {sock_err}\n\n"
-                f"排查建议:\n"
-                f"1. 请确认 Clash / v2rayN / Shadowsocks 等代理客户端已启动；\n"
-                f"2. 请核对本地监听端口（常用端口: HTTP 7890 / 10809，SOCKS5 10808 / 3080）；\n"
-                f"3. 若为局域网代理，请确认防火墙已放行对应端口。"
-            )
-            self.finished.emit(False, "代理端口无法连接", msg)
+            msg = t("pt_conn_fail_msg", host=host, port=port, err=sock_err)
+            self.finished.emit(False, t("pt_conn_fail_title"), msg)
             return
 
         t0 = time.time()
@@ -78,13 +71,8 @@ class AsyncProxyTester(QThread):
                 resp = sess.get(target, timeout=3.5)
                 if resp.status_code in [200, 204]:
                     cost = int((time.time() - t0) * 1000)
-                    msg = (
-                        f"代理连接正常！\n\n"
-                        f"代理地址: {proxy_url}\n"
-                        f"响应延迟: {cost} ms\n"
-                        f"网络验证: 国际网络通道通畅"
-                    )
-                    self.finished.emit(True, "代理连通性测试成功", msg)
+                    msg = t("pt_ok_intl", url=proxy_url, cost=cost)
+                    self.finished.emit(True, t("pt_ok_title"), msg)
                     return
             except Exception as e:
                 last_err = str(e)
@@ -95,26 +83,14 @@ class AsyncProxyTester(QThread):
                 resp = sess.get(target, timeout=3.5)
                 if resp.status_code in [200, 204]:
                     cost = int((time.time() - t1) * 1000)
-                    msg = (
-                        f"代理连接正常！(通过国内备用节点验证)\n\n"
-                        f"代理地址: {proxy_url}\n"
-                        f"响应延迟: {cost} ms\n"
-                        f"网络验证: 国内网络通道通畅"
-                    )
-                    self.finished.emit(True, "代理连通性测试成功", msg)
+                    msg = t("pt_ok_domestic", url=proxy_url, cost=cost)
+                    self.finished.emit(True, t("pt_ok_title"), msg)
                     return
             except Exception as e:
                 last_err = str(e)
 
-        fail_msg = (
-            f"代理服务端口连接正常，但无法通过该代理建立外网连接！\n\n"
-            f"代理地址: {proxy_url}\n\n"
-            f"错误信息: {last_err}\n\n"
-            f"排查建议:\n"
-            f"1. 请检查代理软件中选中的节点是否失效、超时或欠费；\n"
-            f"2. 请检查代理模式（全局 / 规则分流），确保测试流量未被拦截。"
-        )
-        self.finished.emit(False, "代理外网测试失败", fail_msg)
+        fail_msg = t("pt_ext_fail_msg", url=proxy_url, err=last_err)
+        self.finished.emit(False, t("pt_ext_fail_title"), fail_msg)
 
 
 class SettingsDialog(QDialog):
@@ -122,8 +98,8 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(t("settings_window_title"))
         self.setWindowIcon(get_app_icon())
-        self.resize(720, 520)
-        self.setMinimumWidth(680)
+        self.resize(780, 560)
+        self.setMinimumWidth(740)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
 
         self._init_ui(initial_tab)
@@ -193,9 +169,9 @@ class SettingsDialog(QDialog):
         r3.addWidget(QLabel(t("st_engine_select")))
         self.engine_combo = QComboBox()
         self.engine_combo.addItems([
-            "N_m3u8DL-RE",
-            "N_m3u8DL-CLI v3.0.2",
-            "Native Stream Engine"
+            t("st_engine_re"),
+            t("st_engine_v3"),
+            t("st_engine_native")
         ])
         r3.addWidget(self.engine_combo, 1)
 
@@ -214,8 +190,8 @@ class SettingsDialog(QDialog):
         btn_re.setIcon(get_icon("folder", "#a1a1aa", 16))
         btn_re.clicked.connect(self._browse_re)
         btn_dl_re = QPushButton(t("st_get_re"))
-        btn_dl_re.setIcon(get_icon("download", "#93c5fd", 16))
-        btn_dl_re.setStyleSheet("background-color: #1e3a8a; color: #93c5fd; font-weight: 500;")
+        btn_dl_re.setIcon(get_icon("download", get_current_theme()["accent_text"], 16))
+        btn_dl_re.setProperty("class", "primary")
         btn_dl_re.clicked.connect(self._download_nm3u8dl)
         r4.addWidget(self.re_edit, 1)
         r4.addWidget(btn_re)
@@ -232,20 +208,22 @@ class SettingsDialog(QDialog):
         media_layout.addWidget(self.auto_convert_mp4_cb)
         media_layout.addWidget(self.attach_metadata_cb)
 
-        self.auto_enhance_cb = QCheckBox("下载完成后自动高清画质增强 (默认关闭，完全免费纯本地离线)")
+        self.auto_enhance_cb = QCheckBox(t("st_auto_enhance"))
         media_layout.addWidget(self.auto_enhance_cb)
 
         enh_row = QHBoxLayout()
-        enh_row.addWidget(QLabel("增强方案:"))
+        enh_row.addWidget(QLabel(t("st_enhance_mode")))
         self.enhance_mode_combo = QComboBox()
-        self.enhance_mode_combo.addItem("极速清晰增强 (内置双边去噪+Lanczos超采+锐化，0额外体积)", "fast")
-        self.enhance_mode_combo.addItem("本地 AI 超分 (Real-ESRGAN 开源GPU引擎，离线无限次)", "ai")
+        self.enhance_mode_combo.setMinimumContentsLength(32)
+        self.enhance_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.enhance_mode_combo.addItem(t("st_enhance_fast"), "fast")
+        self.enhance_mode_combo.addItem(t("st_enhance_ai"), "ai")
         enh_row.addWidget(self.enhance_mode_combo, 1)
 
-        enh_row.addWidget(QLabel("倍率:"))
+        enh_row.addWidget(QLabel(t("st_enhance_scale")))
         self.enhance_scale_combo = QComboBox()
-        self.enhance_scale_combo.addItem("2x (480P→高清)", 2)
-        self.enhance_scale_combo.addItem("4x (超清)", 4)
+        self.enhance_scale_combo.addItem(t("st_scale_2x"), 2)
+        self.enhance_scale_combo.addItem(t("st_scale_4x"), 4)
         enh_row.addWidget(self.enhance_scale_combo)
         media_layout.addLayout(enh_row)
         self.auto_enhance_cb.toggled.connect(lambda c: (self.enhance_mode_combo.setEnabled(c), self.enhance_scale_combo.setEnabled(c)))
@@ -312,7 +290,8 @@ class SettingsDialog(QDialog):
         self.proxy_table.setColumnWidth(0, 180)
         self.proxy_table.setColumnWidth(2, 90)
         self.proxy_table.verticalHeader().setVisible(False)
-        self.proxy_table.setMinimumHeight(130)
+        self.proxy_table.verticalHeader().setDefaultSectionSize(38)
+        self.proxy_table.setMinimumHeight(150)
         manual_layout.addWidget(self.proxy_table)
 
         btn_proxy_row = QHBoxLayout()
@@ -431,7 +410,7 @@ class SettingsDialog(QDialog):
         t_row.addWidget(QLabel(t("st_theme")))
         self.theme_combo = QComboBox()
         for k, v in THEMES.items():
-            self.theme_combo.addItem(f"{v['name']}", k)
+            self.theme_combo.addItem(t(f"theme_name_{k}", default=v["name"]), k)
         t_row.addWidget(self.theme_combo, 1)
         t_group_layout.addLayout(t_row)
 
@@ -519,9 +498,9 @@ class SettingsDialog(QDialog):
 
         sys_p = detect_system_proxy()
         if sys_p:
-            self.lbl_system_proxy_info.setText(f"检测到系统代理: {sys_p}")
+            self.lbl_system_proxy_info.setText(t("st_sys_proxy_on", proxy=sys_p))
         else:
-            self.lbl_system_proxy_info.setText("当前系统未启用全局代理 (直连)")
+            self.lbl_system_proxy_info.setText(t("st_sys_proxy_off"))
 
         self._refresh_proxy_table()
         self._update_proxy_ui_state()
@@ -562,8 +541,8 @@ class SettingsDialog(QDialog):
 
     def _browse_bg_image(self):
         f, _ = QFileDialog.getOpenFileName(
-            self, "选择自定义背景图片", "",
-            "图片文件 (*.jpg *.jpeg *.png *.webp *.bmp);;所有文件 (*.*)"
+            self, t("theme_bg_choose"), "",
+            t("theme_bg_filter")
         )
         if f:
             self.bg_edit.setText(f)
@@ -587,7 +566,8 @@ class SettingsDialog(QDialog):
             self.proxy_table.setItem(r, 0, QTableWidgetItem(p.get("name", "")))
             self.proxy_table.setItem(r, 1, QTableWidgetItem(p.get("url", "")))
             
-            btn_test = QPushButton("测试")
+            btn_test = QPushButton(t("st_btn_test"))
+            btn_test.setStyleSheet("padding: 2px 10px; margin: 3px 6px;")
             btn_test.clicked.connect(lambda _, url=p.get("url", ""): self._test_single_proxy(url))
             self.proxy_table.setCellWidget(r, 2, btn_test)
 
@@ -604,10 +584,10 @@ class SettingsDialog(QDialog):
             config.set("active_proxy_id", pid)
 
     def _add_proxy(self):
-        name, ok1 = QInputDialog.getText(self, "添加代理节点", "请输入代理节点备注名称 (如 Clash / v2rayN):")
+        name, ok1 = QInputDialog.getText(self, t("st_add_proxy_title"), t("st_add_proxy_name"))
         if not ok1 or not name.strip():
             return
-        url, ok2 = QInputDialog.getText(self, "添加代理节点", "请输入代理地址 (如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808):")
+        url, ok2 = QInputDialog.getText(self, t("st_add_proxy_title"), t("st_add_proxy_url"))
         if not ok2 or not url.strip():
             return
         config.add_proxy(name.strip(), url.strip())
@@ -616,7 +596,7 @@ class SettingsDialog(QDialog):
     def _del_proxy(self):
         cur_row = self.proxy_table.currentRow()
         if cur_row < 0:
-            QMessageBox.information(self, "提示", "请先在表格中选中要删除的代理节点！")
+            QMessageBox.information(self, t("notice"), t("st_del_proxy_warn"))
             return
         proxies = config.get_proxies_list()
         if cur_row < len(proxies):
@@ -627,7 +607,7 @@ class SettingsDialog(QDialog):
     def _test_active_proxy(self):
         eff = config.get_effective_proxy()
         if not eff:
-            QMessageBox.information(self, "代理测试", "当前未选定有效代理地址！")
+            QMessageBox.information(self, t("st_proxy_test_title"), t("st_proxy_empty"))
             return
         self._test_single_proxy(eff)
 
@@ -643,12 +623,12 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, title, msg)
 
     def _browse_save_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择默认下载目录", self.save_edit.text())
+        d = QFileDialog.getExistingDirectory(self, t("st_dir_save"), self.save_edit.text())
         if d:
             self.save_edit.setText(d)
 
     def _browse_temp_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择专用分片存储目录", self.temp_edit.text())
+        d = QFileDialog.getExistingDirectory(self, t("st_dir_temp"), self.temp_edit.text())
         if d:
             self.temp_edit.setText(d)
 
@@ -662,9 +642,8 @@ class SettingsDialog(QDialog):
         if not actives:
             QMessageBox.information(
                 self,
-                "代理探测结果",
-                "在常用端口 (1080, 7890, 7891, 10808, 10809, 3080) 未检测到任何已启动的本地代理服务！\n\n"
-                "请确认 Clash、v2rayN、sing-box 等代理客户端已在后台运行。"
+                t("st_scan_none_title"),
+                t("st_scan_none_msg")
             )
             return
 
@@ -695,19 +674,17 @@ class SettingsDialog(QDialog):
         active_names = "\n".join(f"• {a['name']}: {a['url']}" for a in actives)
         QMessageBox.information(
             self,
-            "探测成功",
-            f"成功探测到以下 {len(actives)} 个正在运行的本地代理客户端:\n\n{active_names}\n\n"
-            f"已自动帮您切换激活首选在线节点！"
+            t("st_scan_ok_title"),
+            t("st_scan_ok_msg", count=len(actives), names=active_names)
         )
 
     def _browse_ffmpeg(self):
-        f, _ = QFileDialog.getOpenFileName(self, "选择 ffmpeg.exe", self.ff_edit.text() or ROOT_DIR, "ffmpeg.exe (ffmpeg.exe)")
+        f, _ = QFileDialog.getOpenFileName(self, t("st_ff_select"), self.ff_edit.text() or ROOT_DIR, "ffmpeg.exe (ffmpeg.exe)")
         if f:
             self.ff_edit.setText(f)
 
     def _test_ffmpeg(self):
         path = self.ff_edit.text().strip()
-        # 若路径为空或指向不存在的旧临时目录，自动动态重扫有效路径
         if not path or not os.path.exists(path):
             valid_path = get_ffmpeg_path()
             if valid_path and os.path.exists(valid_path):
@@ -716,11 +693,8 @@ class SettingsDialog(QDialog):
             else:
                 QMessageBox.warning(
                     self,
-                    "FFmpeg 校验失败",
-                    "未能检测到有效的 ffmpeg.exe！\n\n"
-                    "排查建议：\n"
-                    "1. 请确认 ffmpeg.exe 是否位于软件同一目录下；\n"
-                    "2. 或点击「浏览...」按钮手动选择您电脑上的 ffmpeg.exe。"
+                    t("st_ff_fail_title"),
+                    t("st_ff_fail_msg")
                 )
                 return
 
@@ -742,22 +716,20 @@ class SettingsDialog(QDialog):
             output = stdout_str or stderr_str
 
             if p.returncode == 0 or "ffmpeg version" in output.lower():
-                first = output.splitlines()[0] if output else "FFmpeg 引擎已就绪"
+                first = output.splitlines()[0] if output else t("st_ff_ready")
                 QMessageBox.information(
                     self,
-                    "FFmpeg 校验成功",
-                    f"恭喜！FFmpeg 引擎校验成功，运行正常！\n\n"
-                    f"执行路径: {path}\n"
-                    f"版本信息: {first}"
+                    t("st_ff_ok_title"),
+                    t("st_ff_ok_msg", path=path, ver=first)
                 )
             else:
-                err_msg = output or f"错误代码: {p.returncode}"
-                QMessageBox.warning(self, "FFmpeg 校验失败", f"程序返回异常:\n{err_msg}")
+                err_msg = output or t("st_ff_code", code=p.returncode)
+                QMessageBox.warning(self, t("st_ff_fail_title"), t("st_ff_ret_err", err=err_msg))
         except Exception as e:
-            QMessageBox.critical(self, "FFmpeg 校验异常", f"执行异常: {e}")
+            QMessageBox.critical(self, t("st_ff_exc_title"), t("st_ff_exc", err=e))
 
     def _browse_re(self):
-        f, _ = QFileDialog.getOpenFileName(self, "选择 N_m3u8DL-RE.exe", self.re_edit.text() or ROOT_DIR, "Executable (*.exe);;All Files (*)")
+        f, _ = QFileDialog.getOpenFileName(self, t("st_re_select"), self.re_edit.text() or ROOT_DIR, t("st_re_filter"))
         if f:
             self.re_edit.setText(f)
 
@@ -769,21 +741,21 @@ class SettingsDialog(QDialog):
         self.ff_edit.setText(config.get("ffmpeg_path", ""))
         self.re_edit.setText(config.get("re_cli_path", ""))
         if st["found"]:
-            QMessageBox.information(self, "探测成功", f"全盘扫描成功找到 N_m3u8DL 引擎:\n{st['active_path']}")
+            QMessageBox.information(self, t("st_scan_ok_title"), t("st_re_scan_ok", path=st["active_path"]))
         else:
-            QMessageBox.warning(self, "未找到引擎", "全盘扫描未能在常见目录或 PATH 中检测到 N_m3u8DL-RE.exe。\n请点击「获取最新版本」前往 GitHub 下载官方发布包。")
+            QMessageBox.warning(self, t("st_re_not_found"), t("st_re_scan_fail"))
 
     def _browse_extension_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择扩展源码目录 (包含 manifest.json)", self.ext_edit.text() or ROOT_DIR)
+        d = QFileDialog.getExistingDirectory(self, t("st_ext_dir_sel"), self.ext_edit.text() or ROOT_DIR)
         if d:
             if is_valid_extension_dir(d):
                 self.ext_edit.setText(d)
                 set_custom_extension_dir(d)
-                QMessageBox.information(self, "设置成功", f"已更新扩展目录为:\n{d}")
+                QMessageBox.information(self, t("st_ext_dir_title"), t("st_ext_dir_ok", path=d))
             else:
                 reply = QMessageBox.question(
-                    self, "确认选择",
-                    f"所选目录中未检测到 manifest.json 扩展清单文件：\n{d}\n\n是否仍将其作为扩展目录？",
+                    self, t("st_ext_dir_confirm"),
+                    t("st_ext_dir_no_manifest", path=d),
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No
                 )
                 if reply == QMessageBox.Yes:

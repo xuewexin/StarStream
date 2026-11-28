@@ -57,10 +57,17 @@ def global_excepthook(exc_type, exc_value, exc_traceback):
 
     if os.name == 'nt':
         try:
+            from catcatch_app.core.i18n import t
+            err_msg = t("mw_startup_err_msg", cls=exc_type.__name__, err=exc_value)
+            err_ttl = t("mw_startup_err_title")
+        except Exception:
+            err_msg = f"StarStream Error:\n\n{exc_type.__name__}: {exc_value}\n\nLogs/startup_crash.log"
+            err_ttl = "StarStream Error"
+        try:
             ctypes.windll.user32.MessageBoxW(
                 0,
-                f"星流媒体下载器启动出现异常:\n\n{exc_type.__name__}: {exc_value}\n\n已记录详细堆栈至 Logs/startup_crash.log",
-                "星流媒体下载器 - 启动异常",
+                err_msg,
+                err_ttl,
                 0x10 | 0x10000  # MB_ICONERROR | MB_SETFOREGROUND
             )
         except Exception:
@@ -106,10 +113,17 @@ def check_single_instance():
                 return False
             else:
                 try:
+                    from catcatch_app.core.i18n import t
+                    msg_txt = t("mw_running_hint")
+                    msg_ttl = t("mw_tray_tip")
+                except Exception:
+                    msg_txt = "StarStream is already running in the system tray."
+                    msg_ttl = "StarStream"
+                try:
                     user32.MessageBoxW(
                         0,
-                        "星流媒体下载器已在后台运行中。\n若主界面未显示，请检查桌面右下角系统托盘图标，或在任务管理器中结束旧进程后重试。",
-                        "星流 - 提示",
+                        msg_txt,
+                        msg_ttl,
                         0x40 | 0x10000  # MB_ICONINFORMATION | MB_SETFOREGROUND
                     )
                 except Exception:

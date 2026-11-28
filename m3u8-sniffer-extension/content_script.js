@@ -315,7 +315,81 @@
   }
 
   // 响应来自 popup 的深度重新嗅探与同系列扫描指令
+  function isGenericFeedTitle(title) {
+    const s = (title || '').trim();
+    if (!s || /^(video|untitled|index)$/i.test(s) || s.includes('未命名')) return true;
+    return /^[^\-—|]{1,12}\s*[-—|]\s*(记录美好生活|首页|推荐|发现|精选|热门)$/.test(s);
+  }
+
+  function cleanFeedTitle(raw) {
+    if (!raw) return '';
+    let s = String(raw).replace(/\s+/g, ' ').trim();
+    s = s.replace(/\s+#[^\s#]+/g, '').trim();
+    if (s.length > 64) s = s.slice(0, 62).trim();
+    return s;
+  }
+
+  function extractActiveVideoTitle(mediaEl) {
+    try {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      let target = (mediaEl && mediaEl.nodeType === 1) ? mediaEl : null;
+      if (!target) {
+        const videos = Array.from(document.querySelectorAll('video'));
+        let bestScore = -1;
+        for (const v of videos) {
+          const rect = v.getBoundingClientRect();
+          if (rect.width < 120 || rect.height < 120) continue;
+          const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+          const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+          let score = visW * visH;
+          if (!v.paused) score *= 3;
+          if (score > bestScore) { bestScore = score; target = v; }
+        }
+      }
+      const scopes = [];
+      if (target) {
+        let cur = target;
+        for (let i = 0; i < 9 && cur; i++) {
+          if (cur.matches && cur.matches('[data-e2e*="feed"], [data-e2e*="video"], [class*="swiper-slide-active"], [class*="xgplayer"], [class*="player"], [class*="feed"], article')) {
+            scopes.push(cur);
+          }
+          cur = cur.parentElement;
+        }
+        if (target.parentElement) scopes.push(target.parentElement);
+      }
+      for (const sc of scopes) {
+        const descEl = sc.querySelector('[data-e2e="video-desc"], [data-e2e*="video-info"] h1, [data-e2e*="detail"] h1, [class*="video-info-detail"] [class*="title"], [class*="desc"], [class*="caption"]');
+        const authEl = sc.querySelector('[data-e2e="feed-video-nickname"], [data-e2e*="user-info"] [class*="name"], [data-e2e*="author"] span, [class*="account-name"], [class*="author-name"]');
+        const desc = cleanFeedTitle(descEl ? descEl.textContent : '');
+        const auth = cleanFeedTitle((authEl ? authEl.textContent : '').replace(/^@+/, ''));
+        if (desc && desc.length >= 2) {
+          return auth && !desc.includes(auth) ? `${desc} - ${auth}` : desc;
+        }
+        if (auth && auth.length >= 2) return auth;
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function resolveBestPageTitle(mediaEl) {
+    const docT = cleanVideoTitle(document.title);
+    if (isGenericFeedTitle(docT)) {
+      return extractActiveVideoTitle(mediaEl) || docT;
+    }
+    return docT;
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message && message.action === 'GET_ACTIVE_VIDEO_TITLE') {
+      try {
+        sendResponse({ success: true, title: resolveBestPageTitle(null) });
+      } catch (e) {
+        sendResponse({ success: false, title: cleanVideoTitle(document.title) });
+      }
+      return true;
+    }
+
     if (message && message.action === 'SCAN_SERIES_LIST') {
       try {
         const result = scanPageSeriesList();
@@ -333,12 +407,13 @@
       try {
         document.querySelectorAll('video, audio').forEach((el) => {
           const src = el.currentSrc || el.src;
+          const resolvedTitle = resolveBestPageTitle(el);
           if (src && !src.startsWith('blob:') && !isFragmentUrl(src)) {
             chrome.runtime.sendMessage({
               action: 'SNIFFED_MEDIA',
               data: {
                 url: src,
-                title: cleanVideoTitle(document.title),
+                title: resolvedTitle,
                 pageUrl: window.location.href,
                 referer: window.location.href,
                 mediaType: el.tagName.toLowerCase() === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
@@ -353,7 +428,7 @@
                 action: 'SNIFFED_MEDIA',
                 data: {
                   url: sSrc,
-                  title: cleanVideoTitle(document.title),
+                  title: resolvedTitle,
                   pageUrl: window.location.href,
                   referer: window.location.href,
                   mediaType: PLAYLIST_REGEX.test(sSrc) ? 'm3u8' : 'video',
@@ -653,6 +728,7 @@
               chosen.mediaType = 'bili_dash';
             }
           }
+          const chosenTitle = !isGenericFeedTitle(tabTitle) ? tabTitle : (!isGenericFeedTitle(chosen.pageTitle) ? chosen.pageTitle : resolveBestPageTitle(mediaEl));
           resolve({
             url: chosen.url,
             audioUrl: chosen.audioUrl || '',
@@ -660,13 +736,13 @@
             format: (chosen.mediaType || 'm3u8').toUpperCase(),
             resolution: bestResOf(chosen),
             duration: chosen.duration || 0,
-            tabTitle: tabTitle || chosen.pageTitle || '',
+            tabTitle: chosenTitle,
             referer: chosen.referer || '',
             userAgent: chosen.userAgent || '',
             cookie: chosen.cookie || ''
           });
         } else if (directMedia) {
-          directMedia.tabTitle = tabTitle;
+          directMedia.tabTitle = !isGenericFeedTitle(tabTitle) ? tabTitle : resolveBestPageTitle(mediaEl);
           resolve(directMedia);
         } else {
           resolve(null);
@@ -682,7 +758,7 @@
       return;
     }
 
-    let currentTitle = cleanVideoTitle(document.title);
+    let currentTitle = resolveBestPageTitle(mediaEl);
     const rect = anchorBtn.getBoundingClientRect();
     const t = (k, def) => (typeof ExtI18n !== 'undefined' ? ExtI18n.t(k) : def);
 

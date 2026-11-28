@@ -40,6 +40,61 @@ object SnifferScripts {
                 });
               }
 
+              function isGenericPageTitle(titleStr) {
+                const s = (titleStr || '').trim();
+                if (!s || /^(video|untitled)$/i.test(s)) return true;
+                return /^[^\-—|]{1,12}\s*[-—|]\s*(记录美好生活|首页|推荐|发现|精选|热门)${'$'}/.test(s);
+              }
+
+              function cleanFeedTitle(raw) {
+                if (!raw) return '';
+                let s = String(raw).replace(/\s+/g, ' ').trim();
+                s = s.replace(/\s+#[^\s#]+/g, '').trim();
+                if (s.length > 64) s = s.slice(0, 62).trim();
+                return s;
+              }
+
+              function pickActiveVideoTitle() {
+                try {
+                  const vw = window.innerWidth || 1080;
+                  const vh = window.innerHeight || 1920;
+                  const videos = Array.from(document.querySelectorAll('video'));
+                  let bestEl = null;
+                  let bestScore = -1;
+                  for (const v of videos) {
+                    const rect = v.getBoundingClientRect();
+                    if (rect.width < 120 || rect.height < 120) continue;
+                    const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+                    const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+                    let score = visW * visH;
+                    if (!v.paused) score *= 3;
+                    if (score > bestScore) { bestScore = score; bestEl = v; }
+                  }
+                  const scopes = [];
+                  if (bestEl) {
+                    let cur = bestEl;
+                    for (let i = 0; i < 8 && cur; i++) {
+                      if (cur.matches && (cur.matches('[data-e2e*="feed"], [class*="swiper-slide-active"], [class*="feed"], [class*="player"], article'))) {
+                        scopes.push(cur);
+                      }
+                      cur = cur.parentElement;
+                    }
+                    if (bestEl.parentElement) scopes.push(bestEl.parentElement);
+                  }
+                  for (const sc of scopes) {
+                    const descEl = sc.querySelector('[data-e2e="video-desc"], [data-e2e*="video-info"] h1, [data-e2e*="detail"] h1, [class*="video-info"] [class*="title"], [class*="desc"], [class*="caption"]');
+                    const authEl = sc.querySelector('[data-e2e="feed-video-nickname"], [data-e2e*="author"] span, [class*="account-name"], [class*="author-name"]');
+                    const desc = cleanFeedTitle(descEl ? descEl.textContent : '');
+                    const auth = cleanFeedTitle((authEl ? authEl.textContent : '').replace(/^@+/, ''));
+                    if (desc && desc.length >= 2) {
+                      return auth && !desc.includes(auth) ? (desc + ' - ' + auth) : desc;
+                    }
+                    if (auth && auth.length >= 2) return auth;
+                  }
+                } catch (e) {}
+                return '';
+              }
+
               function report(url, mediaType, durSec, resStr) {
                 if (!url || typeof url !== 'string') return;
                 if (url.startsWith('blob:') || url.startsWith('data:')) return;
@@ -58,11 +113,14 @@ object SnifferScripts {
                   const resolvedType = mediaType || (matchedAudio ? 'audio' : '');
                   const finalDur = durSec || (isVid ? lastDomDur : 0);
                   const finalRes = resStr || (isVid ? lastDomRes : '');
+                  const rawDocTitle = document.title || '';
+                  const feedTitle = pickActiveVideoTitle();
+                  const bestTitle = (feedTitle && (isGenericPageTitle(rawDocTitle) || feedTitle.length >= 3)) ? feedTitle : rawDocTitle;
                   try {
                     window.StarStreamBridge.onMediaFound(
                       absUrl,
                       resolvedType,
-                      document.title || '',
+                      bestTitle,
                       window.location.href,
                       finalDur,
                       finalRes

@@ -62,7 +62,11 @@ def _find_completed_output_on_disk(task):
     for base in cand_names:
         b_no_ext = os.path.splitext(base)[0] if os.path.splitext(base)[1].lower() in exts else base
         for ext in exts:
-            for candidate in (os.path.join(save_dir, f"{b_no_ext}{ext}"), os.path.join(save_dir, f"{b_no_ext}.MUX{ext}")):
+            for candidate in (
+                os.path.join(save_dir, f"{b_no_ext}{ext}"),
+                os.path.join(save_dir, f"{b_no_ext}_HD{ext}"),
+                os.path.join(save_dir, f"{b_no_ext}.MUX{ext}"),
+            ):
                 if _is_valid_completed_file(candidate):
                     return candidate
         # 若 save_name 自带扩展名（非媒体列表或恰好命中）
@@ -115,6 +119,7 @@ class TaskManager(QObject):
         self._tasks = []
         self._active_workers = {}  # task_id -> task_instance
         self._lock = threading.RLock()
+        self._patrol_lock = threading.Lock()
         self._save_timer = None
         self._patrol_running = False
         self.load_tasks()
@@ -174,82 +179,103 @@ class TaskManager(QObject):
     def run_patrol(self, force_cleanup=True):
         """
         队列巡检与状态自愈系统：
-        1. 回收已退出但未正常回调 on_fin 的僵尸 worker，释放并发槽位；
+        1. 回收已意外退出（非正常收尾）的僵尸 worker，释放并发槽位；
         2. 核查进度 >= 98% 或本地已有完整文件却卡在 waiting/downloading 的任务并自动转正为 completed；
         3. 自动清理已完成任务的临时分片目录及超龄孤儿缓存；
-        4. 若存在空闲槽位，自动拉起下一批 waiting 任务。
+        4. 若存在空闲槽位，仅自动拉起处于 waiting 状态的任务（绝不对已完成/出错/进行中任务二次重下）。
         """
-        if self._patrol_running:
+        if not self._patrol_lock.acquire(blocking=False):
             return {"fixed": 0, "cleaned": 0, "kicked": 0}
         self._patrol_running = True
         fixed_count = 0
         cleaned_count = 0
         kicked_count = 0
+        status_events = []
         try:
             changed = False
-            dead_worker_ids = []
+            now_ts = time.time()
+            dead_workers = []
             with self._lock:
                 for tid, w in list(self._active_workers.items()):
+                    if getattr(w, "_finishing", False):
+                        continue
+                    started_at = float(getattr(w, "_started_at", now_ts) or now_ts)
+                    if now_ts - started_at < 6.0:
+                        continue
                     th = getattr(w, "_thread", None)
                     if th is None or (hasattr(th, "is_alive") and not th.is_alive()):
-                        dead_worker_ids.append(tid)
+                        self._active_workers.pop(tid, None)
+                        dead_workers.append((tid, self.get_task(tid)))
 
-            for tid in dead_worker_ids:
-                self._active_workers.pop(tid, None)
-                t_obj = self.get_task(tid)
+            for tid, t_obj in dead_workers:
                 if t_obj and t_obj.get("status") in ("downloading", "waiting"):
                     found_out = _find_completed_output_on_disk(t_obj)
                     if found_out:
                         self._promote_task_completed(t_obj, found_out)
                         fixed_count += 1
+                        changed = True
                     else:
-                        t_obj["status"] = "waiting"
-                        t_obj["speed"] = ""
-                        t_obj["eta"] = ""
-                        self.task_status_changed.emit(tid, "waiting")
-                        kicked_count += 1
-                    changed = True
+                        with self._lock:
+                            if tid not in self._active_workers and t_obj.get("status") == "downloading":
+                                t_obj["status"] = "error"
+                                t_obj["speed"] = "异常中断"
+                                t_obj["eta"] = "--"
+                                if not t_obj.get("error_msg"):
+                                    t_obj["error_msg"] = "后台下载线程意外退出，请手动重试"
+                                status_events.append((tid, "error"))
+                                changed = True
 
-            # 巡检所有未活跃却处于 waiting / downloading 状态的任务
-            snapshot = self.get_all_tasks()
-            active_ids = set(self._active_workers.keys())
-            existing_ids = set()
-            for task in snapshot:
-                tid = task["id"]
-                existing_ids.add(tid)
-                st = task.get("status")
+            # 巡检所有未活跃却处于 waiting / downloading 状态的任务（原子防竞态复核）
+            with self._lock:
+                snapshot = [
+                    (t["id"], t, t.get("status"))
+                    for t in self._tasks
+                ]
+
+            for tid, task, st in snapshot:
                 if st == "completed":
                     if force_cleanup:
                         cleaned_count += _cleanup_task_temp_dirs(tid, task.get("save_dir", ""), task.get("save_name", ""))
                     continue
 
-                if tid in active_ids:
-                    continue
+                with self._lock:
+                    if tid in self._active_workers:
+                        continue
+                    st = task.get("status")
+                    prog = float(task.get("progress") or 0.0)
+                    tot_b = int(task.get("total_bytes") or 0)
+                    dl_b = int(task.get("downloaded_bytes") or 0)
+                    out_p_cur = (task.get("output_file") or "").strip()
 
-                prog = float(task.get("progress") or 0.0)
-                tot_b = int(task.get("total_bytes") or 0)
-                dl_b = int(task.get("downloaded_bytes") or 0)
                 looks_finished = (
                     prog >= 98.0
                     or (tot_b > 8192 and dl_b >= tot_b * 0.99)
-                    or bool((task.get("output_file") or "").strip())
+                    or bool(out_p_cur)
                 )
                 if st in ("waiting", "downloading") and looks_finished:
                     found_out = _find_completed_output_on_disk(task)
                     if found_out:
-                        self._promote_task_completed(task, found_out)
-                        fixed_count += 1
-                        cleaned_count += _cleanup_task_temp_dirs(tid, task.get("save_dir", ""), task.get("save_name", ""))
-                        changed = True
+                        promoted = False
+                        with self._lock:
+                            if tid not in self._active_workers and task.get("status") in ("waiting", "downloading"):
+                                promoted = True
+                        if promoted:
+                            self._promote_task_completed(task, found_out)
+                            fixed_count += 1
+                            cleaned_count += _cleanup_task_temp_dirs(tid, task.get("save_dir", ""), task.get("save_name", ""))
+                            changed = True
                         continue
 
-                if st == "downloading" and tid not in self._active_workers:
-                    task["status"] = "waiting"
-                    task["speed"] = ""
-                    task["eta"] = ""
-                    self.task_status_changed.emit(tid, "waiting")
-                    kicked_count += 1
-                    changed = True
+                # 孤立的 downloading 状态仅归位为 paused（避免静默把已失败/瞬态任务重回 waiting 二次下载）
+                if st == "downloading":
+                    with self._lock:
+                        if tid not in self._active_workers and task.get("status") == "downloading":
+                            task["status"] = "paused"
+                            task["speed"] = "已中断"
+                            task["eta"] = ""
+                            status_events.append((tid, "paused"))
+                            kicked_count += 1
+                            changed = True
 
             # 清理已完成或已不存在任务的孤儿临时分片目录
             if force_cleanup:
@@ -274,35 +300,45 @@ class TaskManager(QObject):
                     except Exception:
                         pass
 
+            for ev_tid, ev_st in status_events:
+                self.task_status_changed.emit(ev_tid, ev_st)
+
             if changed:
                 self.save_tasks()
             self._schedule_next()
         finally:
             self._patrol_running = False
+            self._patrol_lock.release()
         return {"fixed": fixed_count, "cleaned": cleaned_count, "kicked": kicked_count}
 
     def _promote_task_completed(self, task, output_path):
         """将已完整落盘的卡死任务安全转正为 completed 并补齐属性"""
         tid = task["id"]
-        task["status"] = "completed"
-        task["progress"] = 100.0
-        task["speed"] = "完成"
-        task["eta"] = "--"
-        task["output_file"] = output_path
+        file_sz = 0
+        media_info = {}
         if output_path and os.path.exists(output_path):
             try:
-                sz = os.path.getsize(output_path)
-                if sz > 0:
-                    task["total_bytes"] = sz
-                    task["downloaded_bytes"] = sz
+                file_sz = os.path.getsize(output_path)
                 if not task.get("resolution") or not task.get("duration"):
-                    mi = probe_media_info(output_path)
-                    if not task.get("resolution") and mi.get("resolution") != "未知":
-                        task["resolution"] = format_resolution(mi.get("resolution"))
-                    if not task.get("duration") and mi.get("duration_str") != "未知":
-                        task["duration"] = mi.get("duration_str")
+                    media_info = probe_media_info(output_path)
             except Exception:
                 pass
+        with self._lock:
+            task["status"] = "completed"
+            task["progress"] = 100.0
+            task["speed"] = "完成"
+            task["eta"] = "--"
+            task["output_file"] = output_path
+            task["error_msg"] = ""
+            task["error_reason"] = ""
+            task["error_hint"] = ""
+            if file_sz > 0:
+                task["total_bytes"] = file_sz
+                task["downloaded_bytes"] = file_sz
+            if not task.get("resolution") and media_info.get("resolution", "未知") != "未知":
+                task["resolution"] = format_resolution(media_info.get("resolution"))
+            if not task.get("duration") and media_info.get("duration_str", "未知") != "未知":
+                task["duration"] = media_info.get("duration_str")
         _cleanup_task_temp_dirs(tid, task.get("save_dir", ""), task.get("save_name", ""))
         self.task_status_changed.emit(tid, "completed")
         self.task_updated.emit(tid, task)
@@ -444,75 +480,78 @@ class TaskManager(QObject):
             return list(self._tasks)
 
     def start_task(self, task_id):
-        task = self.get_task(task_id)
-        if not task:
-            return
-        if task.get("status") in ["downloading", "waiting"]:
-            return
-
-        # 彻底终结并移除旧残留 worker，防止多进程文件竞争与挂死
-        old_worker = self._active_workers.pop(task_id, None)
-        if old_worker:
-            try:
-                old_worker.cancel()
-            except Exception:
-                pass
-
-        task["status"] = "waiting"
-        task["error_msg"] = ""
-        task["speed"] = ""
-        task["eta"] = ""
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return
+            if task.get("status") in ["downloading", "waiting"] or task_id in self._active_workers:
+                return
+            task["status"] = "waiting"
+            task["error_msg"] = ""
+            task["speed"] = ""
+            task["eta"] = ""
         self.task_status_changed.emit(task_id, "waiting")
         self._schedule_next()
 
     def update_task_proxy(self, task_id, new_proxy, restart_if_active=False):
         """为指定任务动态切换代理配置，支持自动重新下载"""
-        task = self.get_task(task_id)
-        if not task:
-            return False
-        
-        task["proxy"] = new_proxy.strip()
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return False
+            task["proxy"] = new_proxy.strip()
+            st = task.get("status")
         self.save_tasks()
         self.task_updated.emit(task_id, task)
 
-        if restart_if_active or task.get("status") in ["error", "paused", "waiting"]:
-            if task.get("status") == "downloading":
+        if restart_if_active or st in ["error", "paused", "waiting"]:
+            if st == "downloading":
                 self.pause_task(task_id)
             self.start_task(task_id)
         return True
 
     def break_task_throttle(self, task_id):
         """主动打破限速：刷新凭证与Token，并重置传输链路以打破 CDN 限速"""
-        task = self.get_task(task_id)
-        if not task:
-            return False
-        
-        worker = self._active_workers.get(task_id)
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return False
+            worker = self._active_workers.get(task_id)
+            st = task.get("status")
+
         if worker and hasattr(worker, "trigger_throttle_break"):
             worker.trigger_throttle_break()
             return True
-        else:
-            from .download_stream import refresh_task_credentials
-            refresh_task_credentials(task, proxy=task.get("proxy"))
-            self.save_tasks()
-            self.start_task(task_id)
-            return True
+        if st == "completed":
+            return False
+        from .download_stream import refresh_task_credentials
+        refresh_task_credentials(task, proxy=task.get("proxy"))
+        self.save_tasks()
+        self.start_task(task_id)
+        return True
 
     def pause_task(self, task_id):
-        task = self.get_task(task_id)
-        if not task:
-            return
-        worker = self._active_workers.pop(task_id, None)
+        worker = None
+        emit_paused = False
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return
+            worker = self._active_workers.pop(task_id, None)
+            if task.get("status") in ("downloading", "waiting") or worker is not None:
+                task["status"] = "paused"
+                task["speed"] = ""
+                task["eta"] = ""
+                emit_paused = True
+
         if worker:
             try:
                 worker.cancel()
             except Exception:
                 pass
 
-        task["status"] = "paused"
-        task["speed"] = ""
-        task["eta"] = ""
-        self.task_status_changed.emit(task_id, "paused")
+        if emit_paused:
+            self.task_status_changed.emit(task_id, "paused")
         self.save_tasks()
         self._schedule_next()
 
@@ -580,91 +619,127 @@ class TaskManager(QObject):
 
     def _schedule_next(self):
         max_concurrent = int(config.get("max_concurrent_tasks", 3))
-        to_start = []
+        to_start = []  # [(task_id, worker), ...]
+        to_promote = []  # [(task, found_out), ...]
+
         with self._lock:
             active_count = len(self._active_workers)
             if active_count < max_concurrent:
-                # 寻找 waiting 状态任务
                 for t in self._tasks:
-                    if t["status"] == "waiting" and t["id"] not in self._active_workers:
-                        # 安全自愈：若该 waiting 任务实际已完成落盘，不重复启动而是立即转正完成
+                    tid = t["id"]
+                    if t["status"] == "waiting" and tid not in self._active_workers:
                         prog = float(t.get("progress") or 0.0)
                         if prog >= 98.0 or (t.get("output_file") and os.path.exists(t.get("output_file", ""))):
                             found_out = _find_completed_output_on_disk(t)
                             if found_out:
-                                self._promote_task_completed(t, found_out)
+                                t["status"] = "completed"
+                                to_promote.append((t, found_out))
                                 continue
-                        to_start.append(t)
+
+                        # 关键：在锁内原子占用并发槽位与下载状态，防止巡检或并发调度重复拉起同一任务
+                        old_w = self._active_workers.pop(tid, None)
+                        if old_w:
+                            try:
+                                old_w.cancel()
+                            except Exception:
+                                pass
+                        t["status"] = "downloading"
+                        worker = self._create_worker(t)
+                        worker._started_at = time.time()
+                        worker._finishing = False
+                        self._active_workers[tid] = worker
+                        to_start.append((tid, worker))
                         active_count += 1
                         if active_count >= max_concurrent:
                             break
 
-        # 关键: 移至锁外部触发任务启动与 Qt 状态更新，彻底消除重入死锁
-        for t in to_start:
-            self._start_worker(t)
+        for t, found_out in to_promote:
+            self._promote_task_completed(t, found_out)
+        if to_promote:
+            self.save_tasks()
 
-    def _start_worker(self, task):
+        for tid, worker in to_start:
+            self.task_status_changed.emit(tid, "downloading")
+            worker.start()
+
+    def _create_worker(self, task):
         task_id = task["id"]
-        # 确保清理旧 worker
-        old_w = self._active_workers.pop(task_id, None)
-        if old_w:
-            try:
-                old_w.cancel()
-            except Exception:
-                pass
-
-        task["status"] = "downloading"
-        self.task_status_changed.emit(task_id, "downloading")
+        worker_holder = [None]
 
         def on_prog(percent, speed_str, eta_str, cur_dl=0, tot_dl=0, cur_parts=0, tot_parts=0):
-            # 防止完成/暂停后迟到回调覆盖最终状态
-            if task.get("status") in ("completed", "paused", "error"):
-                return
-            task["progress"] = round(percent, 1)
-            task["speed"] = speed_str
-            task["eta"] = eta_str
-            task["downloaded_bytes"] = cur_dl
-            task["total_bytes"] = tot_dl
-            task["cur_parts"] = cur_parts
-            task["tot_parts"] = tot_parts
+            with self._lock:
+                cur_w = worker_holder[0]
+                if cur_w is None or self._active_workers.get(task_id) is not cur_w:
+                    return
+                if task.get("status") in ("completed", "paused", "error"):
+                    return
+                task["progress"] = round(percent, 1)
+                task["speed"] = speed_str
+                task["eta"] = eta_str
+                task["downloaded_bytes"] = cur_dl
+                task["total_bytes"] = tot_dl
+                task["cur_parts"] = cur_parts
+                task["tot_parts"] = tot_parts
             self.task_updated.emit(task_id, task)
 
         def on_log(line):
-            if "logs" not in task:
-                task["logs"] = []
-            task["logs"].append(line)
-            if len(task["logs"]) > 200:
-                task["logs"].pop(0)
+            with self._lock:
+                cur_w = worker_holder[0]
+                if cur_w is not None and self._active_workers.get(task_id) is not cur_w:
+                    return
+                if "logs" not in task:
+                    task["logs"] = []
+                task["logs"].append(line)
+                if len(task["logs"]) > 200:
+                    task["logs"].pop(0)
 
         def on_fin(success, message, output_path):
+            cur_w = worker_holder[0]
+            with self._lock:
+                if cur_w is None or self._active_workers.get(task_id) is not cur_w:
+                    # 已被新 worker 替换或被手动暂停/删除，忽略过期回调，绝不污染新任务状态
+                    return
+                cur_w._finishing = True
+
+            need_schedule = True
+            final_status = task.get("status", "paused")
             try:
-                self._active_workers.pop(task_id, None)
                 if success:
-                    # 再核查一次最终落盘文件路径
                     if (not output_path or not os.path.exists(output_path)):
                         found_fallback = _find_completed_output_on_disk(task)
                         if found_fallback:
                             output_path = found_fallback
-                    task["status"] = "completed"
-                    task["progress"] = 100.0
-                    task["speed"] = "完成"
-                    task["eta"] = "--"
-                    task["output_file"] = output_path
 
-                    # 自动调用 FFmpeg 校验并补齐视频规格信息 (时长、真实分辨率、真实大小)
+                    file_sz = 0
+                    media_info = {}
                     if output_path and os.path.exists(output_path):
                         try:
                             file_sz = os.path.getsize(output_path)
-                            if file_sz > 0:
-                                task["total_bytes"] = file_sz
-                                task["downloaded_bytes"] = file_sz
                             media_info = probe_media_info(output_path)
-                            if not task.get("resolution") and media_info.get("resolution") != "未知":
-                                task["resolution"] = format_resolution(media_info.get("resolution"))
-                            if not task.get("duration") and media_info.get("duration_str") != "未知":
-                                task["duration"] = media_info.get("duration_str")
                         except Exception as e:
                             print(f"[TaskManager] 探测媒体属性异常: {e}")
+
+                    with self._lock:
+                        if self._active_workers.get(task_id) is not cur_w:
+                            need_schedule = False
+                            return
+                        task["status"] = "completed"
+                        task["progress"] = 100.0
+                        task["speed"] = "完成"
+                        task["eta"] = "--"
+                        task["output_file"] = output_path
+                        task["error_msg"] = ""
+                        task["error_reason"] = ""
+                        task["error_hint"] = ""
+                        if file_sz > 0:
+                            task["total_bytes"] = file_sz
+                            task["downloaded_bytes"] = file_sz
+                        if not task.get("resolution") and media_info.get("resolution", "未知") != "未知":
+                            task["resolution"] = format_resolution(media_info.get("resolution"))
+                        if not task.get("duration") and media_info.get("duration_str", "未知") != "未知":
+                            task["duration"] = media_info.get("duration_str")
+                        self._active_workers.pop(task_id, None)
+                        final_status = "completed"
 
                     _cleanup_task_temp_dirs(task_id, task.get("save_dir", ""), task.get("save_name", ""))
 
@@ -681,21 +756,27 @@ class TaskManager(QObject):
                             hd_out = f"{base_no_ext}_HD.mp4"
                             mode = config.get("enhance_mode", "fast")
                             scale = int(config.get("enhance_scale", 2) or 2)
-                            task["speed"] = "画质增强中"
+                            with self._lock:
+                                task["speed"] = "画质增强中"
                             self.task_updated.emit(task_id, dict(task))
 
                             def _on_enh_done(enh_ok, _enh_msg):
                                 if enh_ok and os.path.exists(hd_out):
-                                    task["output_file"] = hd_out
-                                    task["total_bytes"] = os.path.getsize(hd_out)
-                                    task["downloaded_bytes"] = task["total_bytes"]
+                                    mi = {}
                                     try:
+                                        sz_hd = os.path.getsize(hd_out)
                                         mi = probe_media_info(hd_out)
+                                    except Exception:
+                                        sz_hd = 0
+                                    with self._lock:
+                                        task["output_file"] = hd_out
+                                        if sz_hd > 0:
+                                            task["total_bytes"] = sz_hd
+                                            task["downloaded_bytes"] = sz_hd
                                         if mi.get("resolution") and mi.get("resolution") != "未知":
                                             task["resolution"] = format_resolution(mi.get("resolution"))
-                                    except Exception:
-                                        pass
-                                task["speed"] = "完成"
+                                with self._lock:
+                                    task["speed"] = "完成"
                                 self.save_tasks()
                                 self.task_completed.emit(task_id, task.get("output_file", output_path))
 
@@ -709,37 +790,55 @@ class TaskManager(QObject):
 
                     self.task_completed.emit(task_id, output_path)
                 else:
-                    # 容错：若报错前文件其实已经完整落盘，则直接转正为已完成
                     found_disk = _find_completed_output_on_disk(task)
                     if found_disk and float(task.get("progress") or 0.0) >= 98.0:
+                        with self._lock:
+                            if self._active_workers.get(task_id) is not cur_w:
+                                need_schedule = False
+                                return
+                            self._active_workers.pop(task_id, None)
                         self._promote_task_completed(task, found_disk)
+                        final_status = "completed"
                         self.task_completed.emit(task_id, found_disk)
                     elif "手动取消" in message or task.get("status") == "paused":
-                        task["status"] = "paused"
-                        task["speed"] = "已暂停"
-                        task["eta"] = "--"
-                        task["error_msg"] = message
+                        with self._lock:
+                            if self._active_workers.get(task_id) is not cur_w:
+                                need_schedule = False
+                                return
+                            task["status"] = "paused"
+                            task["speed"] = "已暂停"
+                            task["eta"] = "--"
+                            task["error_msg"] = message
+                            self._active_workers.pop(task_id, None)
+                            final_status = "paused"
                     else:
-                        task["status"] = "error"
-                        task["speed"] = "失败"
-                        task["eta"] = "--"
-                        task["error_msg"] = message
-
-                        # 智能诊断出错根因并写入 Logs/ 错误日志
                         diag_title, diag_hint, log_p = record_download_error(task, message, task.get("logs", []))
-                        task["error_reason"] = diag_title
-                        task["error_hint"] = diag_hint
-                        task["log_file"] = log_p
-
+                        with self._lock:
+                            if self._active_workers.get(task_id) is not cur_w:
+                                need_schedule = False
+                                return
+                            task["status"] = "error"
+                            task["speed"] = "失败"
+                            task["eta"] = "--"
+                            task["error_msg"] = message
+                            task["error_reason"] = diag_title
+                            task["error_hint"] = diag_hint
+                            task["log_file"] = log_p
+                            self._active_workers.pop(task_id, None)
+                            final_status = "error"
                         self.task_failed.emit(task_id, message)
             except Exception as fin_ex:
                 print(f"[TaskManager] on_fin 回调异常 ({task_id}): {fin_ex}")
             finally:
-                try:
-                    self._active_workers.pop(task_id, None)
-                    self.task_status_changed.emit(task_id, task.get("status", "paused"))
+                with self._lock:
+                    if cur_w is not None and self._active_workers.get(task_id) is cur_w:
+                        self._active_workers.pop(task_id, None)
+                        if task.get("status") == "downloading":
+                            task["status"] = "error"
+                        final_status = task.get("status", "paused")
+                if need_schedule:
+                    self.task_status_changed.emit(task_id, final_status)
                     self.save_tasks()
-                finally:
                     self._schedule_next()
 
         audio_target = (task.get("audio_url") or task.get("audioUrl") or "").strip()
@@ -750,8 +849,8 @@ class TaskManager(QObject):
         else:
             worker = FileDownloadTask(task, on_progress=on_prog, on_log=on_log, on_finished=on_fin)
 
-        self._active_workers[task_id] = worker
-        worker.start()
+        worker_holder[0] = worker
+        return worker
 
 
 # 单例任务管理器

@@ -12,7 +12,9 @@ from PyQt5.QtCore import Qt, QTimer, QPoint, QPropertyAnimation, QEasingCurve
 from PyQt5.QtGui import QColor, QFont
 
 from .icons import get_icon, get_app_icon
+from .styles import get_current_theme
 from .task_log_dialog import TaskLogDialog
+from catcatch_app.core.i18n import t
 
 
 class DownloadNotifyDialog(QDialog):
@@ -41,19 +43,20 @@ class DownloadNotifyDialog(QDialog):
         self._timer.start(1000)
 
     def _init_ui(self):
+        th = get_current_theme()
+        is_light = th.get("is_light", False)
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
 
-        # 核心阴影与圆角卡片
         self.card = QFrame()
-        accent_color = "#22c55e" if self.is_success else "#ef4444"
-        bg_color = "#18181b"
-        border_color = "#2e7d32" if self.is_success else "#7f1d1d"
+        accent_color = ("#16a34a" if is_light else "#22c55e") if self.is_success else ("#dc2626" if is_light else "#ef4444")
+        bg_color = th["bg_panel"]
+        border_color = ("#16a34a" if self.is_success else "#dc2626") if is_light else ("#2e7d32" if self.is_success else "#7f1d1d")
 
         self.card.setStyleSheet(f"""
             QFrame {{
                 background-color: {bg_color};
-                border: 1px solid {border_color};
+                border: 1.5px solid {border_color};
                 border-radius: 10px;
             }}
         """)
@@ -61,48 +64,42 @@ class DownloadNotifyDialog(QDialog):
         card_layout.setContentsMargins(14, 12, 14, 12)
         card_layout.setSpacing(8)
 
-        # 1. 顶部标题栏
         top_row = QHBoxLayout()
         lbl_icon = QLabel()
-        if self.is_success:
-            lbl_icon.setPixmap(get_icon("check", "#22c55e", 20).pixmap(20, 20))
-        else:
-            lbl_icon.setPixmap(get_icon("alert", "#ef4444", 20).pixmap(20, 20))
+        lbl_icon.setPixmap(get_icon("check" if self.is_success else "alert", accent_color, 20).pixmap(20, 20))
         top_row.addWidget(lbl_icon)
 
-        st_title = "下载已完成" if self.is_success else "下载失败提醒"
+        st_title = t("nof_title_ok") if self.is_success else t("nof_title_fail")
         lbl_header = QLabel(st_title)
-        lbl_header.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {accent_color};")
+        lbl_header.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {accent_color}; border: none;")
         top_row.addWidget(lbl_header, 1)
 
         self.lbl_countdown = QLabel(f"{self._auto_close_seconds}s")
-        self.lbl_countdown.setStyleSheet("color: #71717a; font-size: 11px;")
+        self.lbl_countdown.setStyleSheet(f"color: {th['text_muted']}; font-size: 11px; border: none;")
         top_row.addWidget(self.lbl_countdown)
 
         btn_close = QPushButton("×")
         btn_close.setFixedSize(18, 18)
-        btn_close.setStyleSheet("""
-            QPushButton {
+        btn_close.setStyleSheet(f"""
+            QPushButton {{
                 background: transparent;
                 border: none;
-                color: #a1a1aa;
+                color: {th['text_muted']};
                 font-size: 15px;
                 font-weight: bold;
-                line-height: 14px;
-            }
-            QPushButton:hover {
-                color: #ffffff;
-            }
+            }}
+            QPushButton:hover {{
+                color: {th['text']};
+            }}
         """)
         btn_close.clicked.connect(self.close)
         top_row.addWidget(btn_close)
         card_layout.addLayout(top_row)
 
-        # 2. 任务名称与诊断信息
-        title_text = self.task.get("title") or "未命名媒体"
+        title_text = self.task.get("title") or t("nof_unnamed")
         lbl_task_title = QLabel(title_text)
         lbl_task_title.setWordWrap(True)
-        lbl_task_title.setStyleSheet("font-weight: 600; font-size: 12px; color: #f4f4f5;")
+        lbl_task_title.setStyleSheet(f"font-weight: 600; font-size: 12px; color: {th['text']}; border: none;")
         card_layout.addWidget(lbl_task_title)
 
         if self.is_success:
@@ -110,30 +107,30 @@ class DownloadNotifyDialog(QDialog):
             dur_str = self.task.get("duration") or ""
             meta_parts = []
             if res_str:
-                meta_parts.append(f"规格: {res_str}")
+                meta_parts.append(t("nof_spec", res=res_str))
             if dur_str:
-                meta_parts.append(f"时长: {dur_str}")
-            meta_text = " | ".join(meta_parts) if meta_parts else "已成功转封装为标准 MP4"
+                meta_parts.append(t("nof_dur", dur=dur_str))
+            meta_text = " | ".join(meta_parts) if meta_parts else t("nof_mp4_ok")
             lbl_meta = QLabel(meta_text)
-            lbl_meta.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+            lbl_meta.setStyleSheet(f"color: {th['text_secondary']}; font-size: 11px; border: none;")
             card_layout.addWidget(lbl_meta)
         else:
-            reason = self.task.get("error_reason") or self.task.get("error_msg") or "下载遇到异常"
-            lbl_err = QLabel(f"原因: {reason}")
+            reason = self.task.get("error_reason") or self.task.get("error_msg") or t("nof_fail_msg")
+            lbl_err = QLabel(t("nof_reason", err=reason))
             lbl_err.setWordWrap(True)
-            lbl_err.setStyleSheet("color: #fca5a5; font-size: 11px;")
+            err_col = "#dc2626" if is_light else "#fca5a5"
+            lbl_err.setStyleSheet(f"color: {err_col}; font-size: 11px; border: none;")
             card_layout.addWidget(lbl_err)
 
-        # 3. 底部快捷操作按钮
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
         if self.is_success:
-            btn_play = QPushButton("立即播放")
+            btn_play = QPushButton(t("nof_play"))
             btn_play.setIcon(get_icon("play", "#ffffff", 12))
             btn_play.setStyleSheet("""
                 QPushButton {
-                    background-color: #22c55e;
+                    background-color: #16a34a;
                     border: none;
                     border-radius: 4px;
                     color: #ffffff;
@@ -142,36 +139,35 @@ class DownloadNotifyDialog(QDialog):
                     padding: 4px 10px;
                 }
                 QPushButton:hover {
-                    background-color: #16a34a;
+                    background-color: #15803d;
                 }
             """)
             btn_play.clicked.connect(self._action_play)
             btn_row.addWidget(btn_play)
 
-            btn_folder = QPushButton("打开目录")
-            btn_folder.setIcon(get_icon("folder", "#d4d4d8", 12))
-            btn_folder.setStyleSheet("""
-                QPushButton {
-                    background-color: #27272a;
-                    border: 1px solid #3f3f46;
+            btn_folder = QPushButton(t("nof_open_dir"))
+            btn_folder.setIcon(get_icon("folder", th["text_secondary"], 12))
+            btn_folder.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: {th['bg_card']};
+                    border: 1px solid {th['border']};
                     border-radius: 4px;
-                    color: #d4d4d8;
+                    color: {th['text']};
                     font-size: 11px;
                     padding: 4px 10px;
-                }
-                QPushButton:hover {
-                    background-color: #3f3f46;
-                    color: #ffffff;
-                }
+                }}
+                QPushButton:hover {{
+                    background-color: {th['bg_hover']};
+                }}
             """)
             btn_folder.clicked.connect(self._action_open_dir)
             btn_row.addWidget(btn_folder)
         else:
-            btn_view_log = QPushButton("查看详细诊断与日志")
+            btn_view_log = QPushButton(t("nof_view_log"))
             btn_view_log.setIcon(get_icon("log", "#ffffff", 12))
             btn_view_log.setStyleSheet("""
                 QPushButton {
-                    background-color: #ef4444;
+                    background-color: #dc2626;
                     border: none;
                     border-radius: 4px;
                     color: #ffffff;
@@ -180,7 +176,7 @@ class DownloadNotifyDialog(QDialog):
                     padding: 4px 12px;
                 }
                 QPushButton:hover {
-                    background-color: #dc2626;
+                    background-color: #b91c1c;
                 }
             """)
             btn_view_log.clicked.connect(self._action_view_log)
@@ -188,20 +184,20 @@ class DownloadNotifyDialog(QDialog):
 
         btn_row.addStretch()
 
-        btn_dismiss = QPushButton("知道了")
-        btn_dismiss.setStyleSheet("""
-            QPushButton {
+        btn_dismiss = QPushButton(t("nof_got_it"))
+        btn_dismiss.setStyleSheet(f"""
+            QPushButton {{
                 background: transparent;
-                border: 1px solid #3f3f46;
+                border: 1px solid {th['border']};
                 border-radius: 4px;
-                color: #a1a1aa;
+                color: {th['text_secondary']};
                 font-size: 11px;
                 padding: 4px 10px;
-            }
-            QPushButton:hover {
-                background: #27272a;
-                color: #f4f4f5;
-            }
+            }}
+            QPushButton:hover {{
+                background: {th['bg_hover']};
+                color: {th['text']};
+            }}
         """)
         btn_dismiss.clicked.connect(self.close)
         btn_row.addWidget(btn_dismiss)

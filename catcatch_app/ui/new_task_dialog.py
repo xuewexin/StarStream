@@ -16,6 +16,7 @@ from catcatch_app.core.config import config
 from catcatch_app.core.task_manager import task_manager
 from catcatch_app.core.video_parser import parse_video_url
 from catcatch_app.ui.icons import get_icon, get_app_icon
+from catcatch_app.ui.styles import get_current_theme
 from catcatch_app.core.i18n import t
 
 
@@ -34,7 +35,7 @@ class VideoParseWorker(QThread):
             if res.get("success"):
                 self.finished.emit(res)
             else:
-                self.failed.emit(res.get("error") or "未能从该地址解析出有效视频")
+                self.failed.emit(res.get("error") or t("nt_parse_fail"))
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -65,8 +66,8 @@ class NewTaskDialog(QDialog):
         self.url_edit.textChanged.connect(self._on_url_changed)
 
         self.parse_btn = QPushButton(t("nt_parse_btn"))
-        self.parse_btn.setIcon(get_icon("zap", "#38bdf8", 14))
-        self.parse_btn.setToolTip("一键逆向解析目标网页，提取真实原画 MP4 直链或 M3U8 清单")
+        self.parse_btn.setIcon(get_icon("zap", get_current_theme()["accent"], 14))
+        self.parse_btn.setToolTip(t("nt_parse_banner"))
         self.parse_btn.clicked.connect(self._trigger_parse)
 
         url_row.addWidget(self.url_edit, 1)
@@ -75,7 +76,7 @@ class NewTaskDialog(QDialog):
         url_layout.addLayout(url_row)
 
         self.parse_status_lbl = QLabel("")
-        self.parse_status_lbl.setStyleSheet("color: #38bdf8; font-size: 11px; margin-top: 2px;")
+        self.parse_status_lbl.setStyleSheet(f"color: {get_current_theme()['accent']}; font-size: 11px; margin-top: 2px;")
         url_layout.addWidget(self.parse_status_lbl)
         layout.addLayout(url_layout)
 
@@ -134,7 +135,7 @@ class NewTaskDialog(QDialog):
         ref_label = QLabel("Referer:")
         ref_label.setFixedWidth(60)
         self.ref_edit = QLineEdit()
-        self.ref_edit.setPlaceholderText("可选，来源防盗链网址")
+        self.ref_edit.setPlaceholderText(t("nt_referer_ph"))
         ref_layout.addWidget(ref_label)
         ref_layout.addWidget(self.ref_edit)
         adv_layout.addLayout(ref_layout)
@@ -143,7 +144,7 @@ class NewTaskDialog(QDialog):
         cookie_label = QLabel("Cookie:")
         cookie_label.setFixedWidth(60)
         self.cookie_edit = QLineEdit()
-        self.cookie_edit.setPlaceholderText("可选，登录鉴权凭证")
+        self.cookie_edit.setPlaceholderText(t("nt_cookie_ph"))
         cookie_layout.addWidget(cookie_label)
         cookie_layout.addWidget(self.cookie_edit)
         adv_layout.addLayout(cookie_layout)
@@ -151,8 +152,8 @@ class NewTaskDialog(QDialog):
         layout.addWidget(self.adv_group)
 
         # 免责声明小贴士
-        disclaimer_lbl = QLabel("免责声明：本软件仅供个人合法学习交流与离线备份，严禁用于商业牟利或盗版侵权。")
-        disclaimer_lbl.setStyleSheet("color: #71717a; font-size: 11px; margin-top: 4px;")
+        disclaimer_lbl = QLabel(t("nt_disclaimer"))
+        disclaimer_lbl.setStyleSheet(f"color: {get_current_theme()['text_muted']}; font-size: 11px; margin-top: 4px;")
         layout.addWidget(disclaimer_lbl)
 
         # 5. 底部按钮
@@ -161,7 +162,7 @@ class NewTaskDialog(QDialog):
         self.cancel_btn = QPushButton(t("nt_cancel_btn"))
         self.cancel_btn.clicked.connect(self.reject)
         self.download_btn = QPushButton(t("nt_download_btn"))
-        self.download_btn.setIcon(get_icon("download", "#ffffff", 16))
+        self.download_btn.setIcon(get_icon("download", get_current_theme()["accent_text"], 16))
         self.download_btn.setProperty("class", "primary")
         self.download_btn.clicked.connect(self._start_download)
 
@@ -196,15 +197,15 @@ class NewTaskDialog(QDialog):
     def _trigger_parse(self):
         raw_text = self.url_edit.text().strip()
         if not raw_text:
-            self.parse_status_lbl.setText("请输入要解析的视频链接或分享文本")
+            self.parse_status_lbl.setText(t("nt_enter_url"))
             return
 
         proxy_val = self.proxy_combo.currentData()
         eff_p = config.get_effective_proxy() if proxy_val == "__DEFAULT__" else (str(proxy_val) if proxy_val not in ["__NONE__", "__SYSTEM__"] else "")
 
         self.parse_btn.setEnabled(False)
-        self.parse_status_lbl.setText("正在从目标站点深度逆向提取视频流直链，请稍候...")
-        self.parse_status_lbl.setStyleSheet("color: #38bdf8; font-size: 11px;")
+        self.parse_status_lbl.setText(t("nt_parsing"))
+        self.parse_status_lbl.setStyleSheet(f"color: {get_current_theme()['accent']}; font-size: 11px;")
 
         self._parse_worker = VideoParseWorker(raw_text, proxy=eff_p)
         self._parse_worker.finished.connect(self._on_parse_success)
@@ -230,13 +231,13 @@ class NewTaskDialog(QDialog):
         if "Referer" in hdrs:
             self.ref_edit.setText(hdrs["Referer"])
 
-        res_desc = res.get("resolution") or "自适应"
-        self.parse_status_lbl.setText(f"解析成功！已提取 [{res_desc}] 视频直链: {title[:36]}")
-        self.parse_status_lbl.setStyleSheet("color: #4ade80; font-size: 11px;")
+        res_desc = res.get("resolution") or t("nt_adaptive")
+        self.parse_status_lbl.setText(t("nt_parse_ok", qual=res_desc, title=title[:36]))
+        self.parse_status_lbl.setStyleSheet("color: #22c55e; font-size: 11px;")
 
     def _on_parse_failed(self, err_msg):
         self.parse_btn.setEnabled(True)
-        self.parse_status_lbl.setText(f"解析提示: {err_msg} (已保留原链接，可直接尝试下载)")
+        self.parse_status_lbl.setText(t("nt_parse_warn", err=err_msg))
         self.parse_status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px;")
 
     def _on_url_changed(self, text):
@@ -257,7 +258,7 @@ class NewTaskDialog(QDialog):
 
     def _browse_dir(self):
         cur_dir = self.path_edit.text() or config.get("save_dir")
-        selected = QFileDialog.getExistingDirectory(self, "选择保存目录", cur_dir)
+        selected = QFileDialog.getExistingDirectory(self, t("nt_choose_dir"), cur_dir)
         if selected:
             self.path_edit.setText(selected)
 
@@ -265,7 +266,7 @@ class NewTaskDialog(QDialog):
         try:
             url = self.url_edit.text().strip()
             if not url:
-                QMessageBox.warning(self, "提示", "请输入有效的下载链接！")
+                QMessageBox.warning(self, t("notice"), t("nt_enter_valid"))
                 return
 
             name = self.name_edit.text().strip() or "video"
@@ -316,4 +317,4 @@ class NewTaskDialog(QDialog):
             task_manager.add_task(task_info, auto_start=True)
             self.accept()
         except Exception as e:
-            QMessageBox.critical(self, "添加任务失败", f"创建下载任务时发生异常:\n{e}")
+            QMessageBox.critical(self, t("nt_add_fail_title"), t("nt_add_fail_msg", err=e))

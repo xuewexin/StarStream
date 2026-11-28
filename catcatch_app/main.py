@@ -16,10 +16,13 @@ from PyQt5.QtWidgets import QApplication
 from PyQt5.QtCore import Qt
 
 from catcatch_app.core.config import config
+from catcatch_app.core.i18n import get_current_language, t
+from catcatch_app.core.qt_translator import install_qt_translator
 from catcatch_app.core.server import local_server
 from catcatch_app.core.task_manager import task_manager
 from catcatch_app.ui.main_window import MainWindow
 from catcatch_app.ui.icons import get_app_icon
+from catcatch_app.ui.styles import get_standard_font
 
 
 def main():
@@ -35,7 +38,9 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv)
-    app.setApplicationName("星流媒体下载器 (StarStream Pro)")
+    app.setFont(get_standard_font(9))
+    install_qt_translator(app, get_current_language())
+    app.setApplicationName(t("app_title"))
     app.setOrganizationName("StarStream")
     app.setWindowIcon(get_app_icon())
 

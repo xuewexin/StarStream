@@ -268,17 +268,40 @@ object ThemeManager {
         }
     }
 
+    private fun colorLum(c: Int): Double =
+        0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)
+
+    fun contrastOn(bgColor: Int): Int =
+        if (colorLum(bgColor) > 160.0) Color.parseColor("#0F172A") else Color.WHITE
+
+    private fun readableOnSurface(cur: Int, p: ThemePalette): Int? {
+        val lum = colorLum(cur)
+        if (p.isLight) {
+            return when (cur) {
+                Color.parseColor("#38BDF8") -> Color.parseColor("#0284C7")
+                Color.parseColor("#00E676"), Color.parseColor("#4ADE80") -> Color.parseColor("#15803D")
+                Color.parseColor("#FFB300"), Color.parseColor("#FBBF24") -> Color.parseColor("#B45309")
+                Color.parseColor("#A78BFA") -> Color.parseColor("#6D28D9")
+                Color.parseColor("#7A8494"), Color.parseColor("#94A3B8") -> p.textMuted
+                Color.parseColor("#A1A1AA"), Color.parseColor("#CBD5E1"),
+                Color.parseColor("#E2E8F0"), Color.parseColor("#F1F5F9") -> p.textSecondary
+                else -> if (lum > 165.0) p.textPrimary else null
+            }
+        }
+        return if (lum < 85.0) p.textPrimary else null
+    }
+
     fun applyThemeToViewTree(context: Context, view: View, p: ThemePalette = current(), hasCustomBg: Boolean = hasCustomBackground()) {
-        val cardFill = if (hasCustomBg) withAlpha(p.bgCard, 0.85f) else p.bgCard
-        val panelFill = if (hasCustomBg) withAlpha(p.bgPanel, 0.90f) else p.bgPanel
-        val inputFill = if (hasCustomBg) withAlpha(p.bgInput, 0.90f) else p.bgInput
+        val cardFill = if (hasCustomBg) withAlpha(p.bgCard, 0.88f) else p.bgCard
+        val panelFill = if (hasCustomBg) withAlpha(p.bgPanel, 0.92f) else p.bgPanel
+        val inputFill = if (hasCustomBg) withAlpha(p.bgInput, 0.92f) else p.bgInput
         val role = resolveRole(context, view)
 
         when (view) {
             is Button -> {
                 if (role == "primary_btn") {
                     view.background = makeRoundedBg(p.accent, 8f, 0, 0f, context)
-                    view.setTextColor(Color.WHITE)
+                    view.setTextColor(contrastOn(p.accent))
                 } else {
                     view.background = makeRoundedBg(inputFill, 8f, p.border, 1f, context)
                     val curColor = view.currentTextColor
@@ -301,12 +324,15 @@ object ThemeManager {
                 view.setTextColor(p.textPrimary)
             }
             is TextView -> {
-                val cur = view.currentTextColor
-                val lum = (0.299 * Color.red(cur) + 0.587 * Color.green(cur) + 0.114 * Color.blue(cur))
-                if (p.isLight && lum > 175 && cur != Color.WHITE && role != "primary_btn") {
-                    view.setTextColor(p.textPrimary)
-                } else if (!p.isLight && lum < 80) {
-                    view.setTextColor(p.textPrimary)
+                if (role != "primary_btn") {
+                    val cur = view.currentTextColor
+                    if (p.isLight && (view.background == null || role == "input" || role == "card" || role == "panel")) {
+                        readableOnSurface(cur, p)?.let { view.setTextColor(it) }
+                    } else if (!p.isLight) {
+                        readableOnSurface(cur, p)?.let { view.setTextColor(it) }
+                    } else if (colorLum(cur) > 175.0 && cur != Color.WHITE) {
+                        view.setTextColor(p.textPrimary)
+                    }
                 }
                 if (role == "input") {
                     view.background = makeRoundedBg(inputFill, 8f, p.border, 1f, context)
@@ -357,7 +383,7 @@ object ThemeManager {
 
         posBtn?.let { b ->
             b.isAllCaps = false
-            b.setTextColor(Color.WHITE)
+            b.setTextColor(contrastOn(p.accent))
             b.background = makeRoundedBg(p.accent, 8f, 0, 0f, context)
             val padH = dp(context, 14f)
             val padV = dp(context, 6f)
@@ -419,13 +445,7 @@ object ThemeManager {
                     idName.contains("alertTitle") -> view.setTextColor(p.textPrimary)
                     idName == "message" -> view.setTextColor(p.textSecondary)
                     else -> {
-                        val cur = view.currentTextColor
-                        val lum = (0.299 * Color.red(cur) + 0.587 * Color.green(cur) + 0.114 * Color.blue(cur))
-                        if (p.isLight && lum > 175 && cur != Color.WHITE) {
-                            view.setTextColor(p.textPrimary)
-                        } else if (!p.isLight && lum < 90) {
-                            view.setTextColor(p.textPrimary)
-                        }
+                        readableOnSurface(view.currentTextColor, p)?.let { view.setTextColor(it) }
                     }
                 }
             }

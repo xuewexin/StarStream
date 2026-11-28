@@ -12,6 +12,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 object TaskManager {
     private val tasks = CopyOnWriteArrayList<DownloadTask>()
     private val runners = ConcurrentHashMap<String, DownloadRunner>()
+    private val retryingIds = ConcurrentHashMap.newKeySet<String>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -163,8 +164,11 @@ object TaskManager {
         var kicked = 0
         var changed = false
 
-        // 1. 清理死亡 Runner
-        val deadIds = runners.entries.filter { !it.value.isAlive() }.map { it.key }
+        // 1. 清理意外退出的死亡 Runner（保留刚启动 6s 内或正在收尾的 Runner，避免抢跑重入）
+        val patrolNowMs = System.currentTimeMillis()
+        val deadIds = runners.entries
+            .filter { !it.value.isAlive() && !it.value.isFinishing && (patrolNowMs - it.value.startedAtMs > 6000L) }
+            .map { it.key }
         for (id in deadIds) {
             runners.remove(id)
             val t = tasks.find { it.id == id }
@@ -173,10 +177,10 @@ object TaskManager {
                 if (found != null) {
                     promoteTaskCompleted(ctx, t, found)
                     fixed++
-                } else {
-                    t.status = TaskStatus.WAITING
-                    t.speedText = "巡检重新排队..."
-                    kicked++
+                } else if (t.status in listOf(TaskStatus.DOWNLOADING, TaskStatus.MUXING)) {
+                    t.status = TaskStatus.ERROR
+                    t.speedText = "异常中断"
+                    if (t.errorMsg.isBlank()) t.errorMsg = "下载线程意外退出，请手动重试"
                 }
                 changed = true
             }
@@ -188,7 +192,7 @@ object TaskManager {
                 if (forceCleanup) cleaned += cleanupTempDirs(ctx, t.id)
                 continue
             }
-            if (runners.containsKey(t.id)) continue
+            if (runners.containsKey(t.id) || retryingIds.contains(t.id)) continue
 
             val looksDone = t.progress >= 98 ||
                 (t.totalBytes > 4096L && t.downloadedBytes >= (t.totalBytes * 0.99).toLong()) ||
@@ -204,9 +208,10 @@ object TaskManager {
                 }
             }
 
+            // 孤立的 DOWNLOADING/MUXING 状态归位为 PAUSED，不再静默重回 WAITING 引发重复下载
             if (t.status in listOf(TaskStatus.DOWNLOADING, TaskStatus.MUXING) && !runners.containsKey(t.id)) {
-                t.status = TaskStatus.WAITING
-                t.speedText = "等待队列恢复..."
+                t.status = TaskStatus.PAUSED
+                t.speedText = "已中断"
                 kicked++
                 changed = true
             }
@@ -307,6 +312,7 @@ object TaskManager {
 
     fun getAllTasks(): List<DownloadTask> = tasks.toList()
 
+    @Synchronized
     fun addTask(context: Context, task: DownloadTask, autoStart: Boolean = true): DownloadTask {
         ensureInit(context)
         tasks.add(0, task)
@@ -338,7 +344,7 @@ object TaskManager {
         val limit = AppConfig.maxConcurrentTasks
         for (t in tasks) {
             if (runners.size >= limit) break
-            if (t.status == TaskStatus.WAITING && !runners.containsKey(t.id)) {
+            if (t.status == TaskStatus.WAITING && !runners.containsKey(t.id) && !retryingIds.contains(t.id)) {
                 if (t.progress >= 98 || t.outputPath.isNotBlank()) {
                     val found = findValidCompletedFile(ctx, t)
                     if (found != null) {
@@ -351,6 +357,7 @@ object TaskManager {
         }
     }
 
+    @Synchronized
     fun batchUpdateTasks(context: Context, taskIds: Collection<String>, threadOverride: Int?, restartActive: Boolean): Int {
         ensureInit(context)
         val ctx = context.applicationContext
@@ -369,7 +376,8 @@ object TaskManager {
         notifyChanged()
         if (restartActive) {
             toRestart.forEach { id ->
-                runners.remove(id)?.cancel()
+                retryingIds.remove(id)
+                runners.remove(id)?.cancel(supersededByNew = true)
                 val obj = tasks.find { it.id == id }
                 if (obj != null && obj.status != TaskStatus.COMPLETED) {
                     obj.status = TaskStatus.WAITING
@@ -380,24 +388,33 @@ object TaskManager {
         return cnt
     }
 
+    @Synchronized
     private fun launchRunner(appCtx: Context, task: DownloadTask) {
         if (runners.containsKey(task.id)) return
+        task.status = TaskStatus.DOWNLOADING
+        task.errorMsg = ""
         val runner = DownloadRunner(appCtx, task) {
             notifyChanged(persist = false)
         }
         runners[task.id] = runner
-        runner.start(scope) { _, _ ->
-            runners.remove(task.id)
-            notifyChanged(persist = true)
-            schedulePendingTasks(appCtx)
+        notifyChanged(persist = false)
+        runner.start(scope) { finishedRunner, _, _ ->
+            synchronized(this@TaskManager) {
+                if (runners[task.id] === finishedRunner) {
+                    runners.remove(task.id)
+                }
+                notifyChanged(persist = true)
+                schedulePendingTasks(appCtx)
+            }
         }
     }
 
+    @Synchronized
     fun startTask(context: Context, taskId: String) {
         ensureInit(context)
         val task = tasks.find { it.id == taskId } ?: return
-        if (task.status == TaskStatus.DOWNLOADING || task.status == TaskStatus.MUXING) return
-        runners.remove(taskId)?.cancel()
+        if (task.status == TaskStatus.DOWNLOADING || task.status == TaskStatus.MUXING || runners.containsKey(taskId) || retryingIds.contains(taskId)) return
+        runners.remove(taskId)?.cancel(supersededByNew = true)
 
         val appCtx = context.applicationContext
         if (runners.size >= AppConfig.maxConcurrentTasks) {
@@ -409,11 +426,13 @@ object TaskManager {
         launchRunner(appCtx, task)
     }
 
+    @Synchronized
     fun pauseTask(taskId: String, context: Context? = null) {
         ensureInit(context)
-        runners.remove(taskId)?.cancel()
+        retryingIds.remove(taskId)
+        runners.remove(taskId)?.cancel(supersededByNew = false)
         tasks.find { it.id == taskId }?.let {
-            if (it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.WAITING) {
+            if (it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.WAITING || it.status == TaskStatus.MUXING) {
                 it.status = TaskStatus.PAUSED
                 it.speedText = "已暂停"
                 notifyChanged()
@@ -425,10 +444,12 @@ object TaskManager {
     /**
      * 重新尝试下载（清除旧失败/残缺缓存，自动刷新源站令牌并重新入队下载）
      */
+    @Synchronized
     fun retryTask(context: Context, taskId: String) {
         ensureInit(context)
         val task = tasks.find { it.id == taskId } ?: return
-        runners.remove(taskId)?.cancel()
+        if (!retryingIds.add(taskId)) return
+        runners.remove(taskId)?.cancel(supersededByNew = true)
         cleanupTempDirs(context.applicationContext, taskId)
         task.status = TaskStatus.WAITING
         task.progress = 0
@@ -439,14 +460,19 @@ object TaskManager {
 
         val appCtx = context.applicationContext
         scope.launch(Dispatchers.IO) {
-            CredentialRefresher.refreshTaskCredentials(task, rotateUa = true)
-            withContext(Dispatchers.Main) {
-                if (runners.size >= AppConfig.maxConcurrentTasks) {
-                    task.status = TaskStatus.WAITING
-                    task.speedText = "排队等待 (上限 ${AppConfig.maxConcurrentTasks})"
-                    notifyChanged()
-                } else {
-                    launchRunner(appCtx, task)
+            try {
+                CredentialRefresher.refreshTaskCredentials(task, rotateUa = true)
+            } finally {
+                synchronized(this@TaskManager) {
+                    val stillActive = retryingIds.remove(taskId)
+                    if (stillActive && task.status == TaskStatus.WAITING && !runners.containsKey(taskId)) {
+                        if (runners.size >= AppConfig.maxConcurrentTasks) {
+                            task.speedText = "排队等待 (上限 ${AppConfig.maxConcurrentTasks})"
+                            notifyChanged()
+                        } else {
+                            launchRunner(appCtx, task)
+                        }
+                    }
                 }
             }
         }
@@ -455,6 +481,7 @@ object TaskManager {
     /**
      * 下载列表重命名（同步重命名任务标题与本地/已导出文件）
      */
+    @Synchronized
     fun renameTask(context: Context, taskId: String, newTitle: String): Boolean {
         ensureInit(context)
         val cleanTitle = newTitle.trim()
@@ -522,9 +549,11 @@ object TaskManager {
         }
     }
 
+    @Synchronized
     fun deleteTask(taskId: String, deleteFile: Boolean = false, context: Context? = null) {
         ensureInit(context)
-        runners.remove(taskId)?.cancel()
+        retryingIds.remove(taskId)
+        runners.remove(taskId)?.cancel(supersededByNew = true)
         val task = tasks.find { it.id == taskId } ?: return
         val ctx = context?.applicationContext ?: appContext
         if (deleteFile) {

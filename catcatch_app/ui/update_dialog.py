@@ -16,7 +16,9 @@ from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
 
 from catcatch_app.core.config import config, ROOT_DIR, APP_VERSION
+from catcatch_app.core.i18n import t
 from catcatch_app.ui.icons import get_icon, get_app_icon
+from catcatch_app.ui.styles import get_current_theme, get_standard_font
 from catcatch_app.core.download_file import format_size
 
 
@@ -71,9 +73,9 @@ class UpdateCheckerThread(QThread):
                     # 检查是否有更新
                     if tag and compare_versions(tag, APP_VERSION) > 0:
                         self.update_available.emit(tag, title, body, download_url)
-                        self.check_finished.emit(True, f"检测到新版本: {tag}")
+                        self.check_finished.emit(True, t("upd_new_ver", tag=tag))
                     else:
-                        self.check_finished.emit(False, f"当前已是最新版本 ({APP_VERSION})")
+                        self.check_finished.emit(False, t("upd_latest", ver=APP_VERSION))
         except Exception as e:
             self.check_finished.emit(False, str(e))
 
@@ -123,7 +125,7 @@ class DownloadUpdateThread(QThread):
                             status_str = f"{format_size(downloaded)} / {format_size(total_size)} ({format_size(speed)}/s)"
                             self.progress.emit(pct, status_str)
 
-            self.progress.emit(100, f"下载完成 ({format_size(downloaded)})")
+            self.progress.emit(100, t("upd_dl_done", mb=downloaded / (1024 * 1024)))
             self.finished.emit(True, self.dest_path)
         except Exception as e:
             self.finished.emit(False, str(e))
@@ -138,7 +140,7 @@ class UpdateDialog(QDialog):
         self.download_url = download_url
         self.download_thread = None
 
-        self.setWindowTitle("软件版本更新 - 星流下载器")
+        self.setWindowTitle(t("upd_title"))
         self.setWindowIcon(get_app_icon())
         self.resize(540, 420)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
@@ -146,6 +148,7 @@ class UpdateDialog(QDialog):
         self._init_ui()
 
     def _init_ui(self):
+        th = get_current_theme()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(14)
@@ -153,17 +156,17 @@ class UpdateDialog(QDialog):
         # 头部
         header = QHBoxLayout()
         icon_lbl = QLabel()
-        icon_lbl.setPixmap(get_icon("download", "#38bdf8", 32).pixmap(32, 32))
+        icon_lbl.setPixmap(get_icon("download", th["accent"], 32).pixmap(32, 32))
         header.addWidget(icon_lbl)
 
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        v_title = QLabel(f"发现新版本: {self.latest_tag}")
-        v_title.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        v_title.setStyleSheet("color: #38bdf8;")
+        v_title = QLabel(t("upd_found_hdr", tag=self.latest_tag))
+        v_title.setFont(get_standard_font(12, bold=True))
+        v_title.setStyleSheet(f"color: {th['accent']};")
 
-        sub_title = QLabel(f"当前版本: {APP_VERSION}  |  推荐升级以获得最新功能与修复")
-        sub_title.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        sub_title = QLabel(t("upd_cur_ver", ver=APP_VERSION))
+        sub_title.setStyleSheet(f"color: {th['text_muted']}; font-size: 11px;")
         title_box.addWidget(v_title)
         title_box.addWidget(sub_title)
         header.addLayout(title_box, 1)
@@ -171,23 +174,23 @@ class UpdateDialog(QDialog):
         layout.addLayout(header)
 
         # 更新日志卡片
-        log_lbl = QLabel("更新内容说明:")
-        log_lbl.setStyleSheet("color: #e2e8f0; font-weight: 600; font-size: 12px;")
+        log_lbl = QLabel(t("upd_notes_hdr"))
+        log_lbl.setStyleSheet(f"color: {th['text_main']}; font-weight: 600; font-size: 12px;")
         layout.addWidget(log_lbl)
 
         self.log_edit = QTextEdit()
         self.log_edit.setReadOnly(True)
-        self.log_edit.setPlainText(self.release_body or "暂无详细更新日志。包含性能优化与常规错误修复。")
-        self.log_edit.setStyleSheet("""
-            QTextEdit {
-                background-color: #0f172a;
-                color: #e2e8f0;
-                border: 1px solid #334155;
+        self.log_edit.setPlainText(self.release_body or t("upd_notes_empty"))
+        self.log_edit.setStyleSheet(f"""
+            QTextEdit {{
+                background-color: {th['bg_input']};
+                color: {th['text_main']};
+                border: 1px solid {th['border']};
                 border-radius: 6px;
                 padding: 10px;
                 font-size: 12px;
                 line-height: 1.5;
-            }
+            }}
         """)
         layout.addWidget(self.log_edit, 1)
 
@@ -196,25 +199,12 @@ class UpdateDialog(QDialog):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
-        self.progress_bar.setStyleSheet("""
-            QProgressBar {
-                border: 1px solid #334155;
-                border-radius: 4px;
-                background-color: #0f172a;
-                text-align: center;
-                color: #ffffff;
-                height: 18px;
-            }
-            QProgressBar::chunk {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3875f6, stop:1 #6366f1);
-                border-radius: 3px;
-            }
-        """)
+        self.progress_bar.setFixedHeight(18)
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
 
         self.lbl_download_status = QLabel("")
-        self.lbl_download_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_download_status.setStyleSheet(f"color: {th['text_muted']}; font-size: 11px;")
         self.lbl_download_status.setVisible(False)
         layout.addWidget(self.lbl_download_status)
 
@@ -223,43 +213,14 @@ class UpdateDialog(QDialog):
         btn_layout.setSpacing(10)
         btn_layout.addStretch()
 
-        self.btn_skip = QPushButton("暂不更新")
-        self.btn_skip.setIcon(get_icon("close", "#94a3b8", 14))
-        self.btn_skip.setStyleSheet("""
-            QPushButton {
-                background: #1e293b;
-                color: #94a3b8;
-                border: 1px solid #334155;
-                border-radius: 6px;
-                padding: 7px 18px;
-                font-weight: 500;
-            }
-            QPushButton:hover {
-                background: #334155;
-                color: #ffffff;
-            }
-        """)
+        self.btn_skip = QPushButton(t("upd_skip"))
+        self.btn_skip.setIcon(get_icon("close", th["text_muted"], 14))
         self.btn_skip.clicked.connect(self.reject)
         btn_layout.addWidget(self.btn_skip)
 
-        self.btn_update = QPushButton("覆盖式一键更新")
-        self.btn_update.setIcon(get_icon("download", "#ffffff", 16))
-        self.btn_update.setStyleSheet("""
-            QPushButton {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2563eb, stop:1 #4f46e5);
-                color: #ffffff;
-                border: none;
-                border-radius: 6px;
-                padding: 7px 22px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #6366f1);
-            }
-            QPushButton:pressed {
-                background: #1d4ed8;
-            }
-        """)
+        self.btn_update = QPushButton(t("upd_btn_go"))
+        self.btn_update.setIcon(get_icon("download", th["accent_text"], 16))
+        self.btn_update.setProperty("class", "primary")
         self.btn_update.clicked.connect(self._start_update)
         btn_layout.addWidget(self.btn_update)
 
@@ -269,17 +230,17 @@ class UpdateDialog(QDialog):
         if not self.download_url:
             QMessageBox.information(
                 self,
-                "提示",
-                f"当前新版本 ({self.latest_tag}) 尚未上传便携包安装文件，请稍后重试或前往 GitHub Releases 页面查看。"
+                t("notice"),
+                t("upd_no_asset", tag=self.latest_tag)
             )
             return
 
         self.btn_update.setEnabled(False)
-        self.btn_update.setText("正在下载更新...")
+        self.btn_update.setText(t("upd_downloading"))
         self.btn_skip.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.lbl_download_status.setVisible(True)
-        self.lbl_download_status.setText("正在建立高速下载通道...")
+        self.lbl_download_status.setText(t("upd_connecting"))
 
         dest_zip = os.path.join(ROOT_DIR, "StarStream_Update.zip")
         self.download_thread = DownloadUpdateThread(self.download_url, dest_zip)
@@ -293,13 +254,13 @@ class UpdateDialog(QDialog):
 
     def _on_download_finished(self, success, result):
         if not success:
-            QMessageBox.critical(self, "更新下载失败", f"下载新版本安装包失败:\n{result}\n\n请检查网络连接后重试。")
+            QMessageBox.critical(self, t("upd_dl_fail_title"), t("upd_dl_fail_msg", err=result))
             self.btn_update.setEnabled(True)
-            self.btn_update.setText("重试覆盖式更新")
+            self.btn_update.setText(t("upd_retry"))
             self.btn_skip.setEnabled(True)
             return
 
-        self.lbl_download_status.setText("更新包下载完成，正在准备执行覆盖式热替换...")
+        self.lbl_download_status.setText(t("upd_applying"))
 
         # 生成 Windows 自动覆盖与重启批处理脚本
         bat_path = os.path.join(ROOT_DIR, "update_and_restart.bat")
@@ -326,6 +287,6 @@ class UpdateDialog(QDialog):
             subprocess.Popen(["cmd.exe", "/c", bat_path], cwd=ROOT_DIR, creationflags=creationflags)
             QApplication.instance().quit()
         except Exception as e:
-            QMessageBox.warning(self, "启动更新脚本失败", f"无法启动覆盖脚本: {e}\n\n已下载更新包位于:\n{zip_path}")
+            QMessageBox.warning(self, t("upd_bat_fail_title"), t("upd_bat_fail_msg", err=e, path=zip_path))
             self.btn_update.setEnabled(True)
             self.btn_skip.setEnabled(True)

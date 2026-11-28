@@ -80,6 +80,22 @@
 
     if (el('scopeCurrentTab')) el('scopeCurrentTab').textContent = t('scope_current');
     if (el('scopeAllTabs')) el('scopeAllTabs').textContent = t('scope_all');
+    if (el('btnSeriesLabel')) el('btnSeriesLabel').textContent = t('scope_series_crawl');
+    if (el('btnSeriesCrawl')) el('btnSeriesCrawl').title = t('tip_series_crawl');
+    if (el('abnormalBadge')) el('abnormalBadge').textContent = t('abnormal_badge');
+    if (el('btnOpenVerificationPage')) el('btnOpenVerificationPage').textContent = t('btn_open_verify');
+    if (el('btnSyncAndResume')) el('btnSyncAndResume').textContent = t('btn_sync_resume');
+    if (el('lblFragDir')) el('lblFragDir').textContent = t('frag_dir_label');
+    if (el('previewInlineBtn')) el('previewInlineBtn').textContent = t('preview_inline');
+    if (el('previewRawBtn')) el('previewRawBtn').textContent = t('preview_raw');
+    if (el('seriesModalTitle')) el('seriesModalTitle').textContent = t('series_modal_title');
+    if (el('btnSeriesAll')) el('btnSeriesAll').textContent = t('series_all');
+    if (el('btnSeriesNone')) el('btnSeriesNone').textContent = t('series_none');
+    if (el('btnSeriesAfter')) el('btnSeriesAfter').textContent = t('series_after');
+    if (el('btnSeriesRange')) el('btnSeriesRange').textContent = t('series_range');
+    if (el('btnSeriesRescan')) el('btnSeriesRescan').textContent = t('series_rescan');
+    if (el('lblSeriesSubdir')) el('lblSeriesSubdir').textContent = t('series_subdir');
+    if (el('lblSeriesPrefix')) el('lblSeriesPrefix').textContent = t('series_prefix');
 
     const tabAll = document.querySelector('.tab-item[data-cat="all"]');
     if (tabAll && tabAll.childNodes[0]) tabAll.childNodes[0].textContent = t('tab_all') + ' ';
@@ -136,9 +152,11 @@
       const span = el('lblSettingAutoPush').querySelector('span');
       if (span) span.textContent = t('setting_auto_push');
     }
-    if (el('helpTitle')) el('helpTitle').textContent = t('setting_frag_manage');
-    if (el('helpDesc')) el('helpDesc').innerHTML = t('setting_frag_desc');
+    if (el('helpTitle')) el('helpTitle').textContent = t('setting_help_title');
+    if (el('helpDesc')) el('helpDesc').textContent = t('setting_help_desc');
     if (el('saveSettingsBtn')) el('saveSettingsBtn').textContent = t('btn_save_settings');
+    updateBatchBar();
+    updateProxyTips();
   }
 
   function initLanguageUI() {
@@ -158,6 +176,7 @@
     langSelect.onchange = (e) => {
       ExtI18n.setLang(e.target.value);
       applyI18nUI();
+      checkClientStatus();
       renderList();
       syncLanguageToClient(e.target.value);
     };
@@ -171,6 +190,7 @@
         ExtI18n.setLang(nextLang);
         langSelect.value = nextLang;
         applyI18nUI();
+        checkClientStatus();
         renderList();
         syncLanguageToClient(nextLang);
       };
@@ -460,7 +480,7 @@
         clearTimeout(timer);
         if (resp && resp.ok) {
           pushed = true;
-          btn.textContent = `已推送 ${tasks.length} 项`;
+          btn.textContent = t('pushed_count', tasks.length);
           setTimeout(() => {
             btn.textContent = t('batch_push', '批量推送到客户端');
             btn.disabled = false;
@@ -472,7 +492,7 @@
       if (!pushed) {
         chrome.runtime.sendMessage({ action: 'PUSH_TO_CLIENT', data: tasks }, (res) => {
           const ok = !!(res && res.success);
-          btn.textContent = ok ? `已推送 ${tasks.length} 项` : t('status_offline', '客户端离线');
+          btn.textContent = ok ? t('pushed_count', tasks.length) : t('status_offline', '客户端离线');
           setTimeout(() => {
             btn.textContent = t('batch_push', '批量推送到客户端');
             btn.disabled = false;
@@ -522,11 +542,12 @@
       previewInlineBtn.addEventListener('click', () => {
         if (currentPreviewItem) {
           chrome.runtime.sendMessage({ action: 'INJECT_HLS_PLAYER', data: currentPreviewItem }, (res) => {
+            const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
             const statusEl = document.getElementById('previewStatus');
             if (res && res.success) {
-              if (statusEl) statusEl.innerHTML = '<span style="color:#22c55e;">已在目标网页内启动悬浮播放窗口！</span>';
+              if (statusEl) statusEl.innerHTML = `<span style="color:#22c55e;">${t('preview_inline_ok')}</span>`;
             } else {
-              if (statusEl) statusEl.innerHTML = `<span style="color:#ef4444;">网页内注入播放提示: ${res && res.error ? res.error : '页面未响应'}</span>`;
+              if (statusEl) statusEl.innerHTML = `<span style="color:#ef4444;">${t('preview_inline_err')}</span>`;
             }
           });
         }
@@ -615,16 +636,17 @@
     const listBox = document.getElementById('seriesListContainer');
     const dlBtn = document.getElementById('btnSeriesDownload');
 
-    titleEl.textContent = '正在扫描当前页面同系列合集...';
-    metaEl.textContent = '正在结合页面结构与后端接口深入解析剧集/音频专辑清单';
-    listBox.innerHTML = '<div class="series-loading">🔍 正在识别同系列合集分集...</div>';
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
+    titleEl.textContent = t('series_scanning');
+    metaEl.textContent = t('series_meta_hint');
+    listBox.innerHTML = `<div class="series-loading">${t('series_loading')}</div>`;
     dlBtn.disabled = true;
 
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     const activeTab = tabs && tabs[0];
     if (!activeTab || !activeTab.url || !activeTab.url.startsWith('http')) {
-      titleEl.textContent = '当前标签页不支持探测';
-      listBox.innerHTML = '<div class="series-empty">请在视频、音频专辑或课程播放网页中打开此功能。</div>';
+      titleEl.textContent = t('series_unsupported');
+      listBox.innerHTML = `<div class="series-empty">${t('series_unsupported_desc')}</div>`;
       return;
     }
 
@@ -679,9 +701,9 @@
     const badge = document.getElementById('seriesCountBadge');
 
     if (!chosen || !chosen.episodes || chosen.episodes.length < 2) {
-      titleEl.textContent = '未在当前页面发现多集 / 合集列表';
+      titleEl.textContent = t('series_none_found');
       metaEl.textContent = activeTab.title || pageUrl;
-      listBox.innerHTML = '<div class="series-empty">未检测到连续剧集或专辑合集。<br>如当前页面仅包含单个视频，可直接使用主列表【下载 (推送)】功能。</div>';
+      listBox.innerHTML = `<div class="series-empty">${t('series_none_found_desc')}</div>`;
       if (badge) badge.classList.add('hidden');
       updateSeriesDownloadBtnCount();
       return;
@@ -692,8 +714,8 @@
       badge.classList.remove('hidden');
     }
 
-    titleEl.textContent = chosen.series_title || activeTab.title || '同系列合集';
-    metaEl.textContent = `已识别共 ${chosen.episodes.length} 集/首 · 可勾选指定集数一键全套爬取`;
+    titleEl.textContent = chosen.series_title || activeTab.title || t('series_default_title');
+    metaEl.textContent = t('series_found_meta', chosen.episodes.length);
 
     listBox.innerHTML = '';
     const curIdx = chosen.current_index || 0;
@@ -702,7 +724,7 @@
       row.className = `series-ep-item ${idx === curIdx ? 'is-current' : ''}`;
       const dur = Number(ep.duration) || 0;
       const durTxt = dur > 0 ? `${String(Math.floor(dur / 60)).padStart(2, '0')}:${String(dur % 60).padStart(2, '0')}` : '';
-      const curTag = idx === curIdx ? '<span style="color:#38bdf8;font-size:10px;font-weight:700;margin-left:4px;">当前</span>' : '';
+      const curTag = idx === curIdx ? `<span style="color:#38bdf8;font-size:10px;font-weight:700;margin-left:4px;">${t('series_current_tag')}</span>` : '';
       row.innerHTML = `
         <input type="checkbox" class="series-ep-cb" data-idx="${idx}" checked>
         <span style="color:#64748b;font-size:11px;min-width:22px;">${String(ep.index || idx + 1).padStart(2, '0')}</span>
@@ -731,10 +753,11 @@
   }
 
   function applySeriesRange() {
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     const val = (document.getElementById('seriesRangeInput').value || '').trim();
     const m = val.match(/^(\d+)\s*[-~到]\s*(\d+)$/);
     if (!m) {
-      showToast('请输入区间格式，如 1-10');
+      showToast(t('series_range_err'));
       return;
     }
     const start = Math.max(1, parseInt(m[1], 10)) - 1;
@@ -746,14 +769,16 @@
   }
 
   function updateSeriesDownloadBtnCount() {
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     const dlBtn = document.getElementById('btnSeriesDownload');
     if (!dlBtn) return;
     const checkedCount = document.querySelectorAll('#seriesListContainer .series-ep-cb:checked').length;
-    dlBtn.textContent = `一键爬取选中 (${checkedCount} 集)`;
+    dlBtn.textContent = t('series_dl_btn', checkedCount);
     dlBtn.disabled = checkedCount === 0;
   }
 
   async function submitSeriesDownload() {
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     if (!currentDetectedSeries || !currentDetectedSeries.episodes) return;
     const selected = [];
     document.querySelectorAll('#seriesListContainer .series-ep-cb:checked').forEach((cb) => {
@@ -766,7 +791,7 @@
 
     const dlBtn = document.getElementById('btnSeriesDownload');
     dlBtn.disabled = true;
-    dlBtn.textContent = `正在提交 ${selected.length} 集到桌面客户端...`;
+    dlBtn.textContent = t('series_submitting', selected.length);
 
     let cookieStr = '';
     const refUrl = currentDetectedSeries.page_url || currentActiveTabUrl || '';
@@ -895,9 +920,10 @@
       const domEl = document.getElementById('abnormalDomain');
       const titEl = document.getElementById('abnormalTitle');
       const descEl = document.getElementById('abnormalDesc');
+      const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
       if (domEl) domEl.textContent = rep.domain || '';
-      if (titEl) titEl.textContent = rep.title ? `【${rep.title}】触发安全风控/人机验证` : '检测到访问异常 (需人机验证)';
-      if (descEl) descEl.textContent = rep.reason || '由于访问频率过高或凭证失效，目标站点触发了安全验证。请在真实浏览器中打开页面完成滑块或点选认证。';
+      if (titEl) titEl.textContent = rep.title ? `${rep.title} - ${t('abnormal_title')}` : t('abnormal_title');
+      if (descEl) descEl.textContent = rep.reason || t('abnormal_desc');
 
       const btnOpen = document.getElementById('btnOpenVerificationPage');
       if (btnOpen) {
@@ -922,7 +948,7 @@
       if (btnSync) {
         btnSync.onclick = async () => {
           btnSync.disabled = true;
-          btnSync.textContent = '正在同步...';
+          btnSync.textContent = t('btn_syncing');
           try {
             if (rep.domain && chrome.cookies) {
               const cks = await chrome.cookies.getAll({ domain: rep.domain });
@@ -947,12 +973,12 @@
             });
             await chrome.storage.local.remove(['activeAbnormalReports']);
             banner.classList.add('hidden');
-            showToast('✅ 凭证已同步，下载任务已恢复继续！');
+            showToast(t('toast_sync_ok'));
           } catch (e) {
-            showToast('同步提示: ' + e.message);
+            showToast(t('toast_sync_err') + e.message);
           } finally {
             btnSync.disabled = false;
-            btnSync.textContent = '✨ 已完成，同步凭证';
+            btnSync.textContent = t('btn_sync_resume');
           }
         };
       }
@@ -1354,9 +1380,9 @@
 
     const isChecked = selectedIds.has(item.id);
     const domain = getDomain(item.url);
-    const title = item.pageTitle || '视频流';
+    const title = item.pageTitle || t('video_stream');
 
-    // 智能配对：支持 B站、抖音及全网音视频分离站点的跨轨就地配对
+    // 智能配对：全网音视频分离站点的跨轨就地配对
     if (!item.audioUrl && (item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || item.mediaType === 'video' || (item.url && /bilivideo|douyinvod|googlevideo/i.test(item.url)))) {
       const pairedAudio = (mediaList || []).find((other) => other.mediaType === 'audio' && (other.tabId === item.tabId || (other.pageUrl && other.pageUrl === item.pageUrl)));
       if (pairedAudio) {
@@ -1366,21 +1392,21 @@
     }
 
     const isDualMux = (item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || !!item.audioUrl);
-    let tagsHtml = `<span class="tag-badge tag-type" style="${isDualMux ? 'background: linear-gradient(135deg, rgba(236,72,153,0.22), rgba(139,92,246,0.24)); border: 1px solid rgba(236,72,153,0.45); color: #f472b6; font-weight: 600;' : ''}">${isDualMux ? '音画合一' : (item.mediaType || 'media').toUpperCase()}</span>`;
+    let tagsHtml = `<span class="tag-badge tag-type" style="${isDualMux ? 'background: linear-gradient(135deg, rgba(236,72,153,0.22), rgba(139,92,246,0.24)); border: 1px solid rgba(236,72,153,0.45); color: #f472b6; font-weight: 600;' : ''}">${isDualMux ? t('tag_dual_mux') : (item.mediaType || 'media').toUpperCase()}</span>`;
     if (isDualMux) {
       if (item.audioUrl) {
-        tagsHtml += `<span class="tag-badge" style="background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.38);color:#34d399;" title="已成功抓取并配对独立音频轨">已配对音频</span>`;
+        tagsHtml += `<span class="tag-badge" style="background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.38);color:#34d399;">${t('tag_audio_paired')}</span>`;
       } else {
-        tagsHtml += `<span class="tag-badge" style="background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.38);color:#fbbf24;" title="正在监听音频轨，若未加载可点击上方重新嗅探">等待音频</span>`;
+        tagsHtml += `<span class="tag-badge" style="background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.38);color:#fbbf24;">${t('tag_audio_wait')}</span>`;
       }
     }
     if (item.isMaster) {
-      tagsHtml += `<span class="tag-badge" style="background:rgba(37,99,235,0.18);border:1px solid rgba(59,130,246,0.4);color:#60a5fa;font-weight:600;" title="主清单 (Master Playlist)，N_m3u8DL-RE 将自动选择最高画质 1080P">最高画质 1080P</span>`;
+      tagsHtml += `<span class="tag-badge" style="background:rgba(37,99,235,0.18);border:1px solid rgba(59,130,246,0.4);color:#60a5fa;font-weight:600;">${t('tag_master_hd')}</span>`;
     }
     if (item.isAd && !item.isMaster) {
-      tagsHtml += `<span class="tag-badge" style="background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.35);color:#f87171;" title="${item.adReason || t('tag_ad', '疑似切片')}">${t('tag_ad')}${item.duration ? ' (' + item.duration + 's)' : ''}</span>`;
+      tagsHtml += `<span class="tag-badge" style="background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.35);color:#f87171;" title="${item.adReason || t('tag_ad')}">${t('tag_ad')}${item.duration ? ' (' + item.duration + 's)' : ''}</span>`;
     } else if (item.isFeature || item.isMaster) {
-      tagsHtml += `<span class="tag-badge" style="background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.35);color:#4ade80;" title="${t('tip_feature_video', '当前页面正片视频')}">${t('tag_feature')}</span>`;
+      tagsHtml += `<span class="tag-badge" style="background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.35);color:#4ade80;" title="${t('tip_feature_video')}">${t('tag_feature')}</span>`;
     }
     const resLabel = formatResolutionLabel(getItemResolution(item));
     if (resLabel) {
@@ -1400,28 +1426,28 @@
     if (durLabel) {
       tagsHtml += `<span class="tag-badge tag-dur">${durLabel}</span>`;
     } else if (item.isLive) {
-      tagsHtml += `<span class="tag-badge tag-dur" title="直播式 HLS，播放器未提供总时长">直播</span>`;
+      tagsHtml += `<span class="tag-badge tag-dur">${t('tag_live')}</span>`;
     }
     if (item.contentLength > 0) {
       tagsHtml += `<span class="tag-badge tag-size">${formatSize(item.contentLength)}</span>`;
     } else if (item.estimatedSize > 0) {
-      tagsHtml += `<span class="tag-badge tag-size" title="基于码率与时长估算">~${formatSize(item.estimatedSize)}</span>`;
+      tagsHtml += `<span class="tag-badge tag-size">~${formatSize(item.estimatedSize)}</span>`;
     }
     if (item.segmentCount > 0) {
-      tagsHtml += `<span class="tag-badge tag-segs">${item.segmentCount}片</span>`;
+      tagsHtml += `<span class="tag-badge tag-segs">${item.segmentCount} ${t('tag_seg_unit')}</span>`;
     }
     if (item.hasKey) {
-      tagsHtml += `<span class="tag-badge tag-key">${t('tag_encrypted', '加密 (AES-128)')}</span>`;
+      tagsHtml += `<span class="tag-badge tag-key">${t('tag_encrypted')}</span>`;
     }
     tagsHtml += `<span class="tag-badge tag-domain">${domain}</span>`;
 
     const proxyTipText = detectedProxy.proxyUrl
-      ? `浏览器代理: ${detectedProxy.proxyUrl}`
-      : (clientEffectiveProxy ? `本地代理: ${clientEffectiveProxy}` : '代理: 直连/跟随系统');
+      ? `${t('proxy_browser_lbl')} ${detectedProxy.proxyUrl}`
+      : (clientEffectiveProxy ? `${t('proxy_local_lbl')} ${clientEffectiveProxy}` : t('proxy_direct_sys'));
 
     const browserProxyLabel = detectedProxy.proxyUrl
-      ? `${t('cfg_proxy_browser', '跟随浏览器代理')} (推荐: ${detectedProxy.proxyUrl})`
-      : (detectedProxy.mode === 'direct' ? `${t('cfg_proxy_browser', '跟随浏览器代理')} (直连)` : `${t('cfg_proxy_browser', '跟随浏览器代理')} (推荐)`);
+      ? `${t('cfg_proxy_browser')} (${detectedProxy.proxyUrl})`
+      : (detectedProxy.mode === 'direct' ? `${t('cfg_proxy_browser')} (${t('cfg_proxy_direct')})` : t('cfg_proxy_browser'));
 
     const savedCfg = expandedConfigState.get(item.id) || {};
     const isExpanded = !!savedCfg.expanded;
@@ -1704,18 +1730,18 @@
 
       if (!pushed) {
         if (serverErr) {
-          pushBtn.textContent = '推送失败';
+          pushBtn.textContent = t('push_failed');
           pushBtn.title = serverErr;
           pushBtn.disabled = false;
           return;
         }
         chrome.runtime.sendMessage({ action: 'PUSH_TO_CLIENT', data: taskData }, (res) => {
           if (res && res.success) {
-            pushBtn.textContent = t('cap_pushed', '已加入队列');
+            pushBtn.textContent = t('cap_pushed');
             pushBtn.style.backgroundColor = '#166534';
             pushBtn.style.color = '#ffffff';
           } else {
-            pushBtn.textContent = res && res.error ? '推送失败' : t('status_offline', '客户端离线');
+            pushBtn.textContent = res && res.error ? t('push_failed') : t('status_offline');
             if (res && res.error) pushBtn.title = res.error;
           }
           pushBtn.disabled = false;
@@ -1817,13 +1843,14 @@
   }
 
   function openPreviewModal(item) {
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     currentPreviewItem = item;
     const statusEl = document.getElementById('previewStatus');
     if (statusEl) {
-      statusEl.textContent = '正在注入防盗链认证并建立连接...';
+      statusEl.textContent = t('preview_connecting');
       statusEl.style.color = '#a1a1aa';
     }
-    previewTitle.textContent = item.pageTitle || '媒体预览';
+    previewTitle.textContent = item.pageTitle || t('btn_preview');
     previewModal.classList.remove('hidden');
 
     setPreviewHeaders(item, () => {
@@ -1832,7 +1859,7 @@
         previewAudio.classList.remove('hidden');
         previewAudio.src = item.url;
         previewAudio.play().catch(() => {});
-        if (statusEl) statusEl.textContent = '▶ 音频播放中';
+        if (statusEl) statusEl.textContent = `▶ ${t('preview_audio_playing')}`;
       } else {
         previewAudio.classList.add('hidden');
         previewVideo.classList.remove('hidden');
@@ -1848,11 +1875,8 @@
 
           let totalFragments = 0;
           activeHls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
-            if (statusEl) statusEl.textContent = '▶ 播放中 · 正在探测码率与估算大小...';
+            if (statusEl) statusEl.textContent = `▶ ${t('preview_hls_probing')}`;
             previewVideo.play().catch(() => {});
-            // 注意：不要用 hls.js 的 levels[0] 回写 item.resolution。
-            // levels 按码率升序排列，levels[0] 是最低画质，
-            // 会把 1080P 的条目错改成 360P 并持久化到列表。
           });
 
           activeHls.on(Hls.Events.LEVEL_LOADED, (event, data) => {
@@ -1882,11 +1906,11 @@
               if (totalFragments > 0) {
                 const avgBytes = totBytes / sampleFrags.length;
                 const estBytes = avgBytes * totalFragments;
-                estSizeStr = ` | 预估大小: ${formatSize(estBytes)}`;
+                estSizeStr = ` | ${t('preview_est_size')} ${formatSize(estBytes)}`;
               }
               const resStr = item.resolution ? `[${item.resolution}] ` : '';
               if (statusEl) {
-                statusEl.innerHTML = `<span style="color:#22c55e;">● 正常播放中</span> · ${resStr}码率: ${mbps}${estSizeStr}`;
+                statusEl.innerHTML = `<span style="color:#22c55e;">● ${t('preview_normal')}</span> · ${resStr}${t('preview_bitrate')} ${mbps}${estSizeStr}`;
               }
               activeHls.off(Hls.Events.FRAG_LOADED, onFragLoaded);
             }
@@ -1896,7 +1920,7 @@
           activeHls.on(Hls.Events.ERROR, (event, data) => {
             if (data.fatal) {
               if (statusEl) {
-                statusEl.innerHTML = '<span style="color:#ef4444;">预览受阻，请点击下方「在网页内播放」或改用原链直连</span>';
+                statusEl.innerHTML = `<span style="color:#ef4444;">${t('preview_blocked')}</span>`;
               }
             }
           });
@@ -1911,13 +1935,14 @@
             previewVideo.onseeking = () => { previewAudio.currentTime = previewVideo.currentTime; };
           }
           previewVideo.play().catch(() => {});
-          if (statusEl) statusEl.textContent = item.audioUrl ? '▶ 音画双轨同步播放中' : '▶ 视频播放中';
+          if (statusEl) statusEl.textContent = item.audioUrl ? `▶ ${t('preview_dual_playing')}` : `▶ ${t('preview_playing')}`;
         }
       }
     });
   }
 
   function closePreviewModal() {
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     previewModal.classList.add('hidden');
     currentPreviewItem = null;
     clearPreviewHeaders();
@@ -1932,19 +1957,21 @@
     previewAudio.removeAttribute('src');
     previewAudio.load();
     const statusEl = document.getElementById('previewStatus');
-    if (statusEl) statusEl.textContent = '正在准备播放…';
+    if (statusEl) statusEl.textContent = t('preview_preparing');
   }
 
   function getDomain(url) {
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     try {
       return new URL(url).hostname;
     } catch (e) {
-      return '未知站点';
+      return t('unknown_site');
     }
   }
 
   function formatSize(bytes) {
-    if (!bytes || bytes <= 0) return '未知';
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
+    if (!bytes || bytes <= 0) return t('unknown');
     const units = ['B', 'KB', 'MB', 'GB'];
     let idx = 0;
     while (bytes >= 1024 && idx < units.length - 1) {
@@ -1965,17 +1992,17 @@
   }
 
   function updateProxyTips() {
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     const tipText = detectedProxy.proxyUrl
-      ? `浏览器代理: ${detectedProxy.proxyUrl}`
-      : (clientEffectiveProxy ? `本地代理: ${clientEffectiveProxy}` : '代理: 直连/跟随系统');
+      ? `${t('proxy_browser_lbl')} ${detectedProxy.proxyUrl}`
+      : (clientEffectiveProxy ? `${t('proxy_local_lbl')} ${clientEffectiveProxy}` : t('proxy_direct_sys'));
     document.querySelectorAll('.cfg-proxy-tip').forEach((el) => {
       el.textContent = tipText;
     });
 
-    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     const browserProxyLabel = detectedProxy.proxyUrl
-      ? `${t('cfg_proxy_browser', '跟随浏览器代理')} (推荐: ${detectedProxy.proxyUrl})`
-      : (detectedProxy.mode === 'direct' ? `${t('cfg_proxy_browser', '跟随浏览器代理')} (直连)` : `${t('cfg_proxy_browser', '跟随浏览器代理')} (推荐)`);
+      ? `${t('cfg_proxy_browser')} (${detectedProxy.proxyUrl})`
+      : (detectedProxy.mode === 'direct' ? `${t('cfg_proxy_browser')} (${t('cfg_proxy_direct')})` : t('cfg_proxy_browser'));
     document.querySelectorAll('.cfg-proxy option[value="auto"]').forEach((opt) => {
       opt.textContent = browserProxyLabel;
     });

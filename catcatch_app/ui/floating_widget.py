@@ -106,7 +106,8 @@ class FloatingDashboardPanel(QWidget):
         close_btn = QPushButton()
         close_btn.setIcon(get_icon("close", "#94a3b8", 12))
         close_btn.setFixedSize(22, 22)
-        close_btn.setToolTip("Close")
+        close_btn.setToolTip(t("close"))
+        self.close_btn = close_btn
         close_btn.setStyleSheet("""
             QPushButton {
                 background: transparent;
@@ -262,6 +263,49 @@ class FloatingDashboardPanel(QWidget):
             self.btn_new_quick.setText(t("new_download"))
         self.refresh_data()
 
+    def apply_theme(self):
+        from catcatch_app.ui.styles import get_current_theme
+        th = get_current_theme()
+        if hasattr(self, "card") and self.card:
+            self.card.setStyleSheet(f"""
+                QFrame#FloatingCard {{
+                    background-color: {th['bg_card']};
+                    border: 1px solid {th['border']};
+                    border-radius: 12px;
+                }}
+            """)
+        if hasattr(self, "title_lbl") and self.title_lbl:
+            self.title_lbl.setStyleSheet(f"color: {th['text_main']}; border: none; background: transparent;")
+        if hasattr(self, "sec_title") and self.sec_title:
+            self.sec_title.setStyleSheet(f"color: {th['text_muted']}; font-size: 11px; font-weight: 600; border: none;")
+        if hasattr(self, "speed_pill") and self.speed_pill:
+            self.speed_pill.setStyleSheet(f"""
+                color: {th['accent']};
+                background-color: {th['bg_input']};
+                border: 1px solid {th['border']};
+                border-radius: 4px;
+                padding: 2px 6px;
+            """)
+        if hasattr(self, "scroll") and self.scroll:
+            self.scroll.setStyleSheet(f"""
+                QScrollArea {{
+                    border: 1px solid {th['border']};
+                    border-radius: 8px;
+                    background: {th['bg_input']};
+                }}
+                QScrollBar:vertical {{
+                    border: none;
+                    background: {th['bg_card']};
+                    width: 6px;
+                    border-radius: 3px;
+                }}
+                QScrollBar::handle:vertical {{
+                    background: {th['border']};
+                    border-radius: 3px;
+                }}
+            """)
+        self.refresh_data()
+
     def _on_start_all(self):
         try:
             for item in task_manager.get_all_tasks():
@@ -310,6 +354,9 @@ class FloatingDashboardPanel(QWidget):
                 if child and child.widget():
                     child.widget().deleteLater()
 
+            from catcatch_app.ui.styles import get_current_theme
+            th = get_current_theme()
+
             if not active:
                 empty_box = QWidget()
                 empty_l = QVBoxLayout(empty_box)
@@ -318,21 +365,21 @@ class FloatingDashboardPanel(QWidget):
 
                 lbl = QLabel(t("float_no_active"))
                 lbl.setAlignment(Qt.AlignCenter)
-                lbl.setStyleSheet("color: #64748b; font-size: 11px; border: none;")
+                lbl.setStyleSheet(f"color: {th['text_muted']}; font-size: 11px; border: none;")
                 empty_l.addWidget(lbl)
 
                 btn_new = QPushButton(t("float_new_task"))
                 btn_new.setFixedWidth(90)
-                btn_new.setStyleSheet("""
-                    QPushButton {
-                        background: #1e293b;
-                        color: #38bdf8;
-                        border: 1px solid #334155;
+                btn_new.setStyleSheet(f"""
+                    QPushButton {{
+                        background: {th['bg_card']};
+                        color: {th['accent']};
+                        border: 1px solid {th['border']};
                         border-radius: 4px;
                         padding: 3px 6px;
                         font-size: 11px;
-                    }
-                    QPushButton:hover { background: #334155; }
+                    }}
+                    QPushButton:hover {{ background: {th['bg_hover']}; }}
                 """)
                 btn_new.clicked.connect(lambda: (self.request_new_task.emit(), self.hide()))
                 empty_l.addWidget(btn_new, 0, Qt.AlignCenter)
@@ -344,7 +391,7 @@ class FloatingDashboardPanel(QWidget):
             # 展示活跃任务 (至多前 4 项)
             for t_item in active[:4]:
                 t_row = QWidget()
-                t_row.setStyleSheet("background: #0f172a; border: 1px solid #1e293b; border-radius: 6px; padding: 4px;")
+                t_row.setStyleSheet(f"background: {th['bg_card']}; border: 1px solid {th['border']}; border-radius: 6px; padding: 4px;")
                 tl = QVBoxLayout(t_row)
                 tl.setContentsMargins(6, 4, 6, 4)
                 tl.setSpacing(4)
@@ -355,12 +402,12 @@ class FloatingDashboardPanel(QWidget):
                 if len(name) > 20:
                     name = name[:18] + "..."
                 name_lbl = QLabel(name)
-                name_lbl.setStyleSheet("color: #f1f5f9; font-size: 11px; font-weight: 500; border: none;")
+                name_lbl.setStyleSheet(f"color: {th['text_main']}; font-size: 11px; font-weight: 500; border: none;")
                 r1.addWidget(name_lbl, 1)
 
-                spd = t_item.get("speed") or t_item.get("speed_str") or ("等待中" if t_item.get("status") == "waiting" else "0.00 B/s")
+                spd = t_item.get("speed") or t_item.get("speed_str") or (t("fw_waiting") if t_item.get("status") == "waiting" else "0.00 B/s")
                 spd_lbl = QLabel(spd)
-                spd_lbl.setStyleSheet("color: #38bdf8; font-size: 10px; font-weight: bold; border: none;")
+                spd_lbl.setStyleSheet(f"color: {th['accent']}; font-size: 10px; font-weight: bold; border: none;")
                 r1.addWidget(spd_lbl)
 
                 tl.addLayout(r1)
@@ -373,27 +420,27 @@ class FloatingDashboardPanel(QWidget):
                 pbar.setRange(0, 100)
                 prog = int(float(t_item.get("progress") or 0))
                 pbar.setValue(prog)
-                pbar.setStyleSheet("""
-                    QProgressBar {
-                        background: #1e293b;
+                pbar.setStyleSheet(f"""
+                    QProgressBar {{
+                        background: {th['progress_bg']};
                         border: none;
                         border-radius: 2px;
-                    }
-                    QProgressBar::chunk {
-                        background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38bdf8, stop:1 #818cf8);
+                    }}
+                    QProgressBar::chunk {{
+                        background: {th['accent']};
                         border-radius: 2px;
-                    }
+                    }}
                 """)
                 r2.addWidget(pbar, 1)
 
                 pct_lbl = QLabel(f"{prog}%")
-                pct_lbl.setStyleSheet("color: #94a3b8; font-size: 10px; border: none; min-width: 28px;")
+                pct_lbl.setStyleSheet(f"color: {th['text_muted']}; font-size: 10px; border: none; min-width: 28px;")
                 r2.addWidget(pct_lbl)
 
-                row_btn_qss = "color: #e2e8f0; font-size: 10px; background: #1e293b; border: 1px solid #334155; border-radius: 3px; padding: 1px 6px;"
+                row_btn_qss = f"color: {th['text_main']}; font-size: 10px; background: {th['bg_input']}; border: 1px solid {th['border']}; border-radius: 3px; padding: 1px 6px;"
                 tid = t_item.get("id")
                 if t_item.get("verification_required"):
-                    btn_act = QPushButton("去验证")
+                    btn_act = QPushButton(t("fw_verify"))
                     btn_act.setStyleSheet(row_btn_qss)
                     v_u = t_item.get("verification_url") or t_item.get("referer") or t_item.get("pageUrl") or t_item.get("url") or ""
                     def _do_open_v(u=v_u):
@@ -403,11 +450,11 @@ class FloatingDashboardPanel(QWidget):
                             QDesktopServices.openUrl(QUrl(u))
                     btn_act.clicked.connect(lambda _, u=v_u: _do_open_v(u))
                 elif t_item.get("status") == "downloading":
-                    btn_act = QPushButton("暂停")
+                    btn_act = QPushButton(t("fw_pause"))
                     btn_act.setStyleSheet(row_btn_qss)
                     btn_act.clicked.connect(lambda _, x=tid: (task_manager.pause_task(x), self.refresh_data()))
                 else:
-                    btn_act = QPushButton("继续")
+                    btn_act = QPushButton(t("fw_resume"))
                     btn_act.setStyleSheet(row_btn_qss)
                     btn_act.clicked.connect(lambda _, x=tid: (task_manager.start_task(x), self.refresh_data()))
                 r2.addWidget(btn_act)
@@ -689,15 +736,16 @@ class FloatingWidget(QWidget):
         p.setPen(QPen(QColor(56, 189, 248, 140), 1.2))
         p.drawPath(c_path)
 
+        from catcatch_app.ui.styles import get_standard_font
         # 顶部测控网速
         p.setPen(QColor(56, 189, 248) if self.active_count > 0 else QColor(148, 163, 184))
-        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        p.setFont(get_standard_font(9, bold=True))
         text_speed = self.speed_str if self.active_count > 0 else t("float_standby")
         p.drawText(QRectF(70, 14, 88, 18), Qt.AlignCenter, text_speed)
 
         # 中间状态文字
         p.setPen(QColor(226, 232, 240))
-        p.setFont(QFont("Segoe UI", 8))
+        p.setFont(get_standard_font(8))
         text_sub = t("float_active", count=self.active_count) if self.active_count > 0 else t("float_ready", count=self.total_count)
         p.drawText(QRectF(70, 31, 88, 16), Qt.AlignCenter, text_sub)
 
@@ -810,13 +858,14 @@ class FloatingWidget(QWidget):
         p.setBrush(QColor(15, 23, 42, 230))
         p.drawPath(b_path)
 
+        from catcatch_app.ui.styles import get_standard_font
         p.setPen(QColor(56, 189, 248) if self.active_count > 0 else QColor(148, 163, 184))
-        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        p.setFont(get_standard_font(9, bold=True))
         text_speed = self.speed_str if self.active_count > 0 else t("float_standby")
         p.drawText(QRectF(82, 20, 76, 20), Qt.AlignCenter, text_speed)
 
         p.setPen(QColor(203, 213, 225))
-        p.setFont(QFont("Segoe UI", 8))
+        p.setFont(get_standard_font(8))
         text_sub = t("float_active", count=self.active_count) if self.active_count > 0 else t("float_ready", count=self.total_count)
         p.drawText(QRectF(82, 38, 76, 20), Qt.AlignCenter, text_sub)
 
@@ -872,14 +921,15 @@ class FloatingWidget(QWidget):
         p.setPen(QPen(glass_grad, 2.5))
         p.drawEllipse(sphere_rect)
 
+        from catcatch_app.ui.styles import get_standard_font
         p.setPen(QColor(255, 255, 255))
-        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        p.setFont(get_standard_font(9, bold=True))
         speed_txt = self.speed_str if self.active_count > 0 else "0.0 B/s"
         p.drawText(QRectF(cx - r, cy - 14, r * 2, 16), Qt.AlignCenter, speed_txt)
 
-        p.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        p.setFont(get_standard_font(8, bold=True))
         p.setPen(QColor(224, 242, 254) if self.active_count > 0 else QColor(167, 243, 208))
-        status_txt = f"{self.progress_pct:.0f}%" if self.active_count > 0 else "READY"
+        status_txt = f"{self.progress_pct:.0f}%" if self.active_count > 0 else t("float_standby")
         p.drawText(QRectF(cx - r, cy + 4, r * 2, 14), Qt.AlignCenter, status_txt)
 
     # =========================================================================
@@ -912,25 +962,27 @@ class FloatingWidget(QWidget):
         span = int(self.progress_pct * 3.6 * 16) if self.active_count > 0 else int(((self._anim_tick * 5) % 360) * 16)
         p.drawArc(QRectF(core_cx - 16, core_cy - 16, 32, 32), 90 * 16, -span)
 
+        from catcatch_app.ui.styles import get_standard_font
         p.setPen(QColor(255, 255, 255))
-        p.setFont(QFont("Segoe UI", 7, QFont.Bold))
-        core_lbl = f"{int(self.progress_pct)}%" if self.active_count > 0 else "IDLE"
+        p.setFont(get_standard_font(7, bold=True))
+        core_lbl = f"{int(self.progress_pct)}%" if self.active_count > 0 else t("fw_waiting")
         p.drawText(QRectF(core_cx - 16, core_cy - 8, 32, 16), Qt.AlignCenter, core_lbl)
 
         p.setPen(QColor(56, 189, 248) if self.active_count > 0 else QColor(148, 163, 184))
-        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
-        spd_text = self.speed_str if self.active_count > 0 else "星流极客"
+        p.setFont(get_standard_font(9, bold=True))
+        spd_text = self.speed_str if self.active_count > 0 else t("fw_geek")
         p.drawText(QRectF(54, 10, 114, 18), Qt.AlignLeft | Qt.AlignVCenter, spd_text)
 
         p.setPen(QColor(148, 163, 184))
-        p.setFont(QFont("Segoe UI", 8))
-        status_txt = f"{self.active_count} 项正在下载" if self.active_count > 0 else f"共计 {self.total_count} 项任务"
+        p.setFont(get_standard_font(8))
+        status_txt = t("float_active", count=self.active_count) if self.active_count > 0 else t("float_ready", count=self.total_count)
         p.drawText(QRectF(54, 30, 114, 16), Qt.AlignLeft | Qt.AlignVCenter, status_txt)
 
     # =========================================================================
     # 皮肤 5: 用户自定义桌面形象挂件
     # =========================================================================
     def _draw_custom_mascot(self, p: QPainter):
+        from catcatch_app.ui.styles import get_standard_font
         img_rect = QRectF(10, 15, 65, 65)
         if self._custom_pixmap and not self._custom_pixmap.isNull():
             scaled = self._custom_pixmap.scaled(
@@ -944,8 +996,8 @@ class FloatingWidget(QWidget):
             p.setBrush(QColor(30, 41, 59, 180))
             p.drawRoundedRect(img_rect, 8, 8)
             p.setPen(QColor(226, 232, 240))
-            p.setFont(QFont("Segoe UI", 8))
-            p.drawText(img_rect, Qt.AlignCenter, "点击导入\n形象图片")
+            p.setFont(get_standard_font(8))
+            p.drawText(img_rect, Qt.AlignCenter, t("float_import_img"))
 
         bubble_rect = QRectF(80, 28, 74, 46)
         b_path = QPainterPath()
@@ -959,12 +1011,12 @@ class FloatingWidget(QWidget):
         p.drawPath(b_path)
 
         p.setPen(QColor(56, 189, 248) if self.active_count > 0 else QColor(148, 163, 184))
-        p.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        p.setFont(get_standard_font(8, bold=True))
         text_speed = self.speed_str if self.active_count > 0 else t("float_standby")
         p.drawText(QRectF(82, 32, 70, 18), Qt.AlignCenter, text_speed)
 
         p.setPen(QColor(203, 213, 225))
-        p.setFont(QFont("Segoe UI", 7))
+        p.setFont(get_standard_font(7))
         text_sub = t("float_active", count=self.active_count) if self.active_count > 0 else t("float_ready", count=self.total_count)
         p.drawText(QRectF(82, 48, 70, 18), Qt.AlignCenter, text_sub)
 
@@ -1037,27 +1089,27 @@ class FloatingWidget(QWidget):
         # 皮肤形象切换子菜单
         skin_menu = menu.addMenu(get_icon("palette", "#38bdf8", 14), t("float_menu_skin"))
 
-        act_core = skin_menu.addAction("星流 · 量子星核 (Quantum Core)")
+        act_core = skin_menu.addAction(t("fw_skin_quantum"))
         act_core.setCheckable(True)
         act_core.setChecked(self.skin == "starstream_core")
         act_core.triggered.connect(lambda: self._set_skin("starstream_core"))
 
-        act_sphere = skin_menu.addAction("流光动态水球 (Water Sphere)")
+        act_sphere = skin_menu.addAction(t("fw_skin_water"))
         act_sphere.setCheckable(True)
         act_sphere.setChecked(self.skin == "water_sphere")
         act_sphere.triggered.connect(lambda: self._set_skin("water_sphere"))
 
-        act_neon = skin_menu.addAction("极光赛博胶囊 (Cyber Capsule)")
+        act_neon = skin_menu.addAction(t("fw_skin_capsule"))
         act_neon.setCheckable(True)
         act_neon.setChecked(self.skin == "neon_capsule")
         act_neon.triggered.connect(lambda: self._set_skin("neon_capsule"))
 
-        act_fish = skin_menu.addAction("灵动大肥鱼 (DeepSeek Fish)")
+        act_fish = skin_menu.addAction(t("fw_skin_fish"))
         act_fish.setCheckable(True)
         act_fish.setChecked(self.skin == "deepseek_fish")
         act_fish.triggered.connect(lambda: self._set_skin("deepseek_fish"))
 
-        act_custom = skin_menu.addAction("自定义形象 (Custom Mascot)...")
+        act_custom = skin_menu.addAction(t("fw_skin_custom"))
         act_custom.setCheckable(True)
         act_custom.setChecked(self.skin == "custom_mascot")
         act_custom.triggered.connect(lambda: self._set_skin("custom_mascot"))
@@ -1102,6 +1154,11 @@ class FloatingWidget(QWidget):
 
         menu.exec_(event.globalPos())
 
+    def apply_theme(self):
+        if hasattr(self, "_dashboard") and self._dashboard:
+            self._dashboard.apply_theme()
+        self.update()
+
     def retranslate_ui(self):
         """响应语言切换，重新翻译面板和重绘文字"""
         if hasattr(self, "_dashboard") and self._dashboard:
@@ -1137,16 +1194,16 @@ class FloatingWidget(QWidget):
     def _action_import_custom_image(self):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "选择您喜欢的桌面挂件形象 (推荐透明底 PNG/GIF/WebP)",
+            t("fw_choose_img"),
             "",
-            "图片文件 (*.png *.jpg *.jpeg *.gif *.webp *.bmp *.ico);;所有文件 (*.*)"
+            t("fw_img_filter")
         )
         if file_path and os.path.exists(file_path):
             self.custom_image_path = file_path
             config.set("floating_custom_image", file_path)
             self._load_custom_pixmap()
             self._set_skin("custom_mascot")
-            QMessageBox.information(self, "导入成功", "已成功更换为您导入的挂件形象！")
+            QMessageBox.information(self, t("fw_import_ok_title"), t("fw_import_ok_msg"))
 
     def _action_start_all(self):
         for t in task_manager.get_all_tasks():

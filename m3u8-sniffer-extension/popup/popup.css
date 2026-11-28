@@ -43,7 +43,7 @@ body {
   max-height: 590px;
   background-color: var(--bg-primary);
   color: var(--text-main);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: "Microsoft YaHei UI", "微软雅黑", "PingFang SC", "Segoe UI", Roboto, sans-serif;
   font-size: 13px;
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
@@ -626,7 +626,7 @@ body {
   background-color: var(--bg-secondary);
   padding: 4px 8px;
   border-radius: 4px;
-  font-family: Consolas, monospace;
+  font-family: "Microsoft YaHei UI", "微软雅黑", "PingFang SC", "Segoe UI", sans-serif;
   font-size: 11px;
   color: var(--text-muted);
   overflow: hidden;
@@ -913,7 +913,7 @@ body {
 .series-ep-dur {
   font-size: 10.5px;
   color: #94a3b8;
-  font-family: Consolas, monospace;
+  font-family: "Microsoft YaHei UI", "微软雅黑", "PingFang SC", "Segoe UI", sans-serif;
 }
 .series-loading, .series-empty {
   padding: 36px 14px;

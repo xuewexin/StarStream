@@ -186,25 +186,38 @@ class DownloadRunner(
     private val onProgress: () -> Unit
 ) {
     private val cancelled = AtomicBoolean(false)
+    private val superseded = AtomicBoolean(false)
     private val tokenBoostRequested = AtomicBoolean(false)
     private var job: Job? = null
+    val startedAtMs: Long = System.currentTimeMillis()
 
-    fun cancel() {
+    @Volatile
+    var isFinishing: Boolean = false
+        private set
+
+    fun cancel(supersededByNew: Boolean = false) {
+        if (supersededByNew) superseded.set(true)
         cancelled.set(true)
         job?.cancel()
     }
 
-    fun isAlive(): Boolean = job?.isActive == true
+    fun isAlive(): Boolean = (job?.isActive == true) || (!isFinishing && System.currentTimeMillis() - startedAtMs < 3000L)
 
     fun requestTokenBoost() {
         tokenBoostRequested.set(true)
     }
 
-    fun start(scope: CoroutineScope, onComplete: (Boolean, String) -> Unit) {
+    fun start(scope: CoroutineScope, onComplete: (DownloadRunner, Boolean, String) -> Unit) {
         job = scope.launch(Dispatchers.IO) {
             var completedSuccess = false
             var completionMsg = ""
             try {
+                if (cancelled.get()) {
+                    task.status = TaskStatus.PAUSED
+                    task.speedText = "已暂停"
+                    completionMsg = "任务已暂停"
+                    return@launch
+                }
                 task.status = TaskStatus.DOWNLOADING
                 task.errorMsg = ""
                 onProgress()
@@ -269,18 +282,29 @@ class DownloadRunner(
                 completionMsg = "下载完成"
                 onProgress()
             } catch (e: CancellationException) {
-                task.status = TaskStatus.PAUSED
-                task.speedText = "已暂停"
-                completionMsg = "任务已暂停"
-                onProgress()
+                if (!superseded.get()) {
+                    task.status = TaskStatus.PAUSED
+                    task.speedText = "已暂停"
+                    completionMsg = "任务已暂停"
+                    onProgress()
+                }
             } catch (e: Throwable) {
-                task.status = TaskStatus.ERROR
-                task.errorMsg = e.message ?: "下载异常"
-                task.speedText = "失败"
-                completionMsg = task.errorMsg
-                onProgress()
+                if (!superseded.get()) {
+                    if (cancelled.get()) {
+                        task.status = TaskStatus.PAUSED
+                        task.speedText = "已暂停"
+                        completionMsg = "任务已暂停"
+                    } else {
+                        task.status = TaskStatus.ERROR
+                        task.errorMsg = e.message ?: "下载异常"
+                        task.speedText = "失败"
+                        completionMsg = task.errorMsg
+                    }
+                    onProgress()
+                }
             } finally {
-                onComplete(completedSuccess, completionMsg)
+                isFinishing = true
+                onComplete(this@DownloadRunner, completedSuccess, completionMsg)
             }
         }
     }
