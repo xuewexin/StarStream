@@ -474,6 +474,37 @@ object AppConfig {
         get() = prefs.getInt("saved_active_tab_index", 0)
         set(v) = prefs.edit().putInt("saved_active_tab_index", v).apply()
 
+    var lanUpdateHost: String
+        get() = prefs.getString("lan_update_host", "") ?: ""
+        set(v) = prefs.edit().putString("lan_update_host", v.trim()).apply()
+
+    fun exportAllPrefsJson(): org.json.JSONObject {
+        val obj = org.json.JSONObject()
+        for ((k, v) in prefs.all) {
+            when (v) {
+                is Boolean, is Int, is Long, is Float, is Double, is String -> obj.put(k, v)
+            }
+        }
+        return obj
+    }
+
+    fun importAllPrefsJson(obj: org.json.JSONObject) {
+        val editor = prefs.edit()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.opt(k) ?: continue
+            when (v) {
+                is Boolean -> editor.putBoolean(k, v)
+                is Int -> editor.putInt(k, v)
+                is Long -> editor.putLong(k, v)
+                is Number -> editor.putInt(k, v.toInt())
+                is String -> editor.putString(k, v)
+            }
+        }
+        editor.apply()
+    }
+
     fun saveTabsState(tabs: List<SavedTabState>, activeIdx: Int) {
         val arr = org.json.JSONArray()
         tabs.take(30).forEach { t ->

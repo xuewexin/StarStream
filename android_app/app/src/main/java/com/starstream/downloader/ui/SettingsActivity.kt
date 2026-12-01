@@ -1,7 +1,11 @@
 package com.starstream.downloader.ui
 
+import android.content.ContentValues
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.view.View
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,6 +15,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.documentfile.provider.DocumentFile
 import com.starstream.downloader.R
 import com.starstream.downloader.core.AppConfig
+import com.starstream.downloader.core.TaskManager
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
@@ -77,6 +84,21 @@ class SettingsActivity : AppCompatActivity() {
             AppConfig.customSaveLabel = label
             tvStoragePath.text = "自定义目录：$label"
             Toast.makeText(this, "已选定存储目录：$label", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val pickBackupFileLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                val raw = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                val root = JSONObject(raw)
+                root.optJSONObject("prefs")?.let { AppConfig.importAllPrefsJson(it) }
+                val restoredTasks = root.optJSONArray("tasks")?.let { TaskManager.importTasksArray(this, it) } ?: 0
+                Toast.makeText(this, "恢复成功！已导入配置与 $restoredTasks 条任务记录", Toast.LENGTH_LONG).show()
+                recreate()
+            } catch (e: Exception) {
+                Toast.makeText(this, "读取备份文件失败: ${e.message}", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -311,6 +333,8 @@ class SettingsActivity : AppCompatActivity() {
         swProxy.isChecked = AppConfig.useProxy
         etHost.setText(AppConfig.proxyHost)
         etPort.setText(AppConfig.proxyPort.toString())
+        val etLanUpdateHost = findViewById<EditText>(R.id.et_lan_update_host)
+        etLanUpdateHost.setText(AppConfig.lanUpdateHost)
 
         findViewById<Button>(R.id.btn_save_settings).setOnClickListener {
             AppConfig.uaProfile = selectedUa
@@ -323,15 +347,60 @@ class SettingsActivity : AppCompatActivity() {
             AppConfig.useProxy = swProxy.isChecked
             AppConfig.proxyHost = etHost.text.toString().trim()
             AppConfig.proxyPort = etPort.text.toString().toIntOrNull() ?: 7890
+            AppConfig.lanUpdateHost = etLanUpdateHost.text.toString().trim().trimEnd('/')
             Toast.makeText(this, "全部设置已保存并立即生效", Toast.LENGTH_SHORT).show()
             finish()
         }
+
+        findViewById<Button>(R.id.btn_backup_data).setOnClickListener {
+            exportBackupToDownloads()
+        }
+        findViewById<Button>(R.id.btn_restore_data).setOnClickListener {
+            pickBackupFileLauncher.launch(arrayOf("application/json", "*/*"))
+        }
+
+        val tvFooter = findViewById<TextView>(R.id.tv_settings_footer)
+        val curVer = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.3.2"
+        } catch (_: Exception) { "3.3.2" }
+        tvFooter.text = "星流媒体嗅探与下载器 (StarStream Pro) Android v$curVer\n作者: xuewexin · github.com/xuewexin/StarStream\n内置 FFmpeg 无损混流 · 全站音画合一 · 自定义嗅探扩展名"
 
         findViewById<Button>(R.id.btn_replay_guide).setOnClickListener {
             OnboardingDialog.showIfNeeded(this, force = true)
         }
 
         ThemeManager.applyTheme(this, rootSettingsView)
+    }
+
+    private fun exportBackupToDownloads() {
+        try {
+            val payload = JSONObject().apply {
+                put("version", 1)
+                put("exportedAt", System.currentTimeMillis())
+                put("prefs", AppConfig.exportAllPrefsJson())
+                put("tasks", TaskManager.exportTasksArray(this@SettingsActivity))
+            }.toString(2)
+            val fileName = "StarStream_Backup.json"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val cv = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/StarStream")
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                    ?: throw IllegalStateException("无法创建公共下载目录文件")
+                contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                Toast.makeText(this, "备份已保存至 Download/StarStream/$fileName", Toast.LENGTH_LONG).show()
+            } else {
+                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "StarStream")
+                dir.mkdirs()
+                val out = File(dir, fileName)
+                out.writeText(payload, Charsets.UTF_8)
+                Toast.makeText(this, "备份已保存至: ${out.absolutePath}", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "备份失败: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onResume() {

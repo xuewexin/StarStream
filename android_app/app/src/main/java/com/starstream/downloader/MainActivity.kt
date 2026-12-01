@@ -9,9 +9,12 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.View
 import android.webkit.MimeTypeMap
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -51,6 +54,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
@@ -71,9 +75,25 @@ class MainActivity : AppCompatActivity() {
     private var filterMode = 0 // 0=全部, 1=队列中, 2=已完成
 
     companion object {
-        private const val CURRENT_VERSION = "3.3.0"
         private const val REPO_URL = "https://github.com/xuewexin/StarStream"
         private const val ISSUES_URL = "https://github.com/xuewexin/StarStream/issues"
+    }
+
+    private fun getAppVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.3.2"
+        } catch (_: Exception) {
+            "3.3.2"
+        }
+    }
+
+    private fun getAppVersionCode(): Long {
+        return try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+        } catch (_: Exception) {
+            0L
+        }
     }
 
     private val listener: () -> Unit = {
@@ -298,16 +318,128 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkForUpdates() {
+        val curVer = getAppVersionName()
+        val items = listOf(
+            IconMenuItem(R.drawable.ic_download, "从 PC 局域网 / 直链直接拉取更新 (免 GitHub)", "保留旧数据直接覆盖安装最新版 APK"),
+            IconMenuItem(R.drawable.ic_update, "从 GitHub 检查并应用内覆盖更新", "当前版本：v$curVer")
+        )
+        showIconMenuDialog(this, "软件更新方式 (当前 v$curVer)", items) { which ->
+            when (which) {
+                0 -> promptLanDirectUpdate()
+                1 -> checkGitHubUpdates()
+            }
+        }
+    }
+
+    private fun promptLanDirectUpdate() {
+        val input = EditText(this).apply {
+            setText(AppConfig.lanUpdateHost)
+            hint = "输入 PC 局域网地址 (如 http://192.168.1.5:18910) 或 APK 直链"
+            setPadding(44, 30, 44, 30)
+        }
+        ThemeManager.dialogBuilder(this)
+            .setTitle("直接拉取覆盖更新 (免 GitHub)")
+            .setMessage("可在电脑端「工具 -> 手机局域网连接」查看地址。覆盖安装将完整保留任务、书签与设置。")
+            .setView(input)
+            .setPositiveButton("拉取并检查") { _, _ ->
+                val raw = input.text.toString().trim().trimEnd('/')
+                if (!raw.startsWith("http")) {
+                    Toast.makeText(this, "请输入有效的 http:// 地址", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                AppConfig.lanUpdateHost = raw
+                if (raw.lowercase().endsWith(".apk")) {
+                    downloadAndInstallApk(raw, "直接拉取覆盖包")
+                } else {
+                    fetchLanApkUpdate(raw)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun fetchLanApkUpdate(baseUrl: String) {
+        val curVer = getAppVersionName()
+        val curCode = getAppVersionCode()
+        Toast.makeText(this, "正在连接主机检查更新...", Toast.LENGTH_SHORT).show()
+        mainScope.launch(Dispatchers.IO) {
+            var errMsg = ""
+            var remoteVer = ""
+            var remoteCode = 0L
+            var apkAvailable = false
+            var apkName = ""
+            var dlUrl = "$baseUrl/api/update/android/latest.apk"
+            try {
+                val req = Request.Builder()
+                    .url("$baseUrl/api/update/android/info")
+                    .header("User-Agent", "StarStream-Android/$curVer")
+                    .build()
+                HttpClientProvider.getClient().newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        errMsg = "HTTP ${resp.code}"
+                    } else {
+                        val obj = JSONObject(resp.body?.string() ?: "{}")
+                        remoteVer = obj.optString("versionName", "")
+                        remoteCode = obj.optLong("versionCode", 0L)
+                        apkAvailable = obj.optBoolean("apkAvailable", false)
+                        apkName = obj.optString("apkName", "")
+                        val rel = obj.optString("downloadUrl", "/api/update/android/latest.apk")
+                        dlUrl = if (rel.startsWith("http")) rel else "$baseUrl$rel"
+                    }
+                }
+            } catch (e: Exception) {
+                errMsg = e.message ?: "连接超时"
+            }
+
+            withContext(Dispatchers.Main) {
+                if (isFinishing) return@withContext
+                if (errMsg.isNotEmpty()) {
+                    ThemeManager.dialogBuilder(this@MainActivity)
+                        .setTitle("拉取更新失败")
+                        .setMessage("无法连接到 $baseUrl\n原因：$errMsg\n\n请确认手机与电脑处于同一 Wi-Fi，且电脑端星流软件正在运行。")
+                        .setNegativeButton("关闭", null)
+                        .show()
+                    return@withContext
+                }
+                if (!apkAvailable) {
+                    ThemeManager.dialogBuilder(this@MainActivity)
+                        .setTitle("未检测到 APK 文件")
+                        .setMessage("已连接主机，但电脑端目录尚未找到已打包的新版 APK 文件。")
+                        .setNegativeButton("关闭", null)
+                        .show()
+                    return@withContext
+                }
+                val isNewer = remoteCode > curCode || (remoteVer.isNotBlank() && remoteVer != curVer)
+                val msg = if (isNewer) {
+                    "当前版本：v$curVer ($curCode)\n主机版本：v$remoteVer ($remoteCode)\n安装包：$apkName\n\n点击立即下载并覆盖安装，原有任务与设置将完整保留。"
+                } else {
+                    "当前版本：v$curVer ($curCode)\n主机版本：v$remoteVer ($remoteCode)\n安装包：$apkName\n\n当前已是相同或更新版本，仍可强制拉取覆盖。"
+                }
+                ThemeManager.dialogBuilder(this@MainActivity)
+                    .setTitle(if (isNewer) "发现可拉取版本 v$remoteVer" else "局域网版本一致")
+                    .setMessage(msg)
+                    .setPositiveButton("立即拉取并覆盖安装") { _, _ ->
+                        downloadAndInstallApk(dlUrl, "v$remoteVer")
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun checkGitHubUpdates() {
+        val curVer = getAppVersionName()
         Toast.makeText(this, "正在连接 GitHub 检查最新版本...", Toast.LENGTH_SHORT).show()
         mainScope.launch(Dispatchers.IO) {
             var latestTag = ""
             var notes = ""
             var htmlUrl = "$REPO_URL/releases"
+            var apkDownloadUrl = ""
             var errMsg = ""
             try {
                 val req = Request.Builder()
                     .url("https://api.github.com/repos/xuewexin/StarStream/releases/latest")
-                    .header("User-Agent", "StarStream-Android/$CURRENT_VERSION")
+                    .header("User-Agent", "StarStream-Android/$curVer")
                     .build()
                 HttpClientProvider.getClient().newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
@@ -315,8 +447,19 @@ class MainActivity : AppCompatActivity() {
                         latestTag = obj.optString("tag_name").trim()
                         notes = obj.optString("body").trim().take(600)
                         htmlUrl = obj.optString("html_url", htmlUrl)
+                        val assets = obj.optJSONArray("assets")
+                        if (assets != null) {
+                            for (i in 0 until assets.length()) {
+                                val a = assets.optJSONObject(i) ?: continue
+                                val name = a.optString("name", "").lowercase()
+                                if (name.endsWith(".apk")) {
+                                    apkDownloadUrl = a.optString("browser_download_url", "")
+                                    break
+                                }
+                            }
+                        }
                     } else if (resp.code == 404) {
-                        latestTag = "v$CURRENT_VERSION"
+                        latestTag = "v$curVer"
                     } else {
                         errMsg = "HTTP ${resp.code}"
                     }
@@ -330,22 +473,28 @@ class MainActivity : AppCompatActivity() {
                 if (errMsg.isNotEmpty()) {
                     ThemeManager.dialogBuilder(this@MainActivity)
                         .setTitle("检查更新失败")
-                        .setMessage("当前版本：v$CURRENT_VERSION\n原因：$errMsg\n\n若 GitHub 访问受限，可在设置中心配置 HTTP 代理后重试。")
+                        .setMessage("当前版本：v$curVer\n原因：$errMsg\n\n若 GitHub 访问受限，可使用「从 PC 局域网直接拉取更新」或在设置中心配置 HTTP 代理后重试。")
                         .setPositiveButton("前往发布页") { _, _ -> openUrlExternally(htmlUrl) }
                         .setNegativeButton("关闭", null)
                         .show()
                 } else {
                     val cleanRemote = latestTag.removePrefix("v")
-                    val hasNew = cleanRemote.isNotBlank() && cleanRemote != CURRENT_VERSION
+                    val hasNew = cleanRemote.isNotBlank() && cleanRemote != curVer
                     val msg = if (hasNew) {
-                        "当前版本：v$CURRENT_VERSION\n最新版本：$latestTag\n\n更新说明：\n${notes.ifBlank { "请前往 GitHub Releases 查看完整更新说明。" }}"
+                        "当前版本：v$curVer\n最新版本：$latestTag\n\n更新说明：\n${notes.ifBlank { "请前往 GitHub Releases 查看完整更新说明。" }}"
                     } else {
-                        "当前版本：v$CURRENT_VERSION\n\n已是最新版本，感谢使用星流下载器！"
+                        "当前版本：v$curVer\n\n已是最新版本，感谢使用星流下载器！"
                     }
                     ThemeManager.dialogBuilder(this@MainActivity)
                         .setTitle(if (hasNew) "发现新版本 $latestTag" else "软件更新检查")
                         .setMessage(msg)
-                        .setPositiveButton(if (hasNew) "前往下载更新" else "访问项目主页") { _, _ -> openUrlExternally(htmlUrl) }
+                        .setPositiveButton(if (hasNew && apkDownloadUrl.isNotBlank()) "应用内覆盖更新" else if (hasNew) "前往下载更新" else "访问项目主页") { _, _ ->
+                            if (hasNew && apkDownloadUrl.isNotBlank()) {
+                                downloadAndInstallApk(apkDownloadUrl, latestTag)
+                            } else {
+                                openUrlExternally(htmlUrl)
+                            }
+                        }
                         .setNegativeButton("关闭", null)
                         .show()
                 }
@@ -353,9 +502,119 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun downloadAndInstallApk(apkUrl: String, verLabel: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            ThemeManager.dialogBuilder(this)
+                .setTitle("需要允许应用内安装更新")
+                .setMessage("请先在系统设置中允许「星流下载器」安装未知应用，授权后返回再点击拉取即可直接覆盖安装。")
+                .setPositiveButton("前往授权") { _, _ ->
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    } catch (_: Exception) {}
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(52, 30, 52, 24)
+        }
+        val tvStatus = TextView(this).apply {
+            text = "正在拉取 $verLabel 安装包..."
+            textSize = 13f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+        }
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            setPadding(0, 20, 0, 8)
+        }
+        container.addView(tvStatus)
+        container.addView(progressBar)
+
+        val dlg = ThemeManager.dialogBuilder(this)
+            .setTitle("正在下载更新")
+            .setView(container)
+            .setCancelable(false)
+            .show()
+
+        mainScope.launch(Dispatchers.IO) {
+            val outFile = File(cacheDir, "StarStream_update.apk")
+            var errMsg = ""
+            try {
+                val req = Request.Builder().url(apkUrl).build()
+                HttpClientProvider.getClient().newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        errMsg = "HTTP ${resp.code}"
+                    } else {
+                        val body = resp.body ?: throw IllegalStateException("空响应体")
+                        val total = body.contentLength()
+                        var readTotal = 0L
+                        val buf = ByteArray(64 * 1024)
+                        body.byteStream().use { inp ->
+                            FileOutputStream(outFile).use { fos ->
+                                while (true) {
+                                    val n = inp.read(buf)
+                                    if (n <= 0) break
+                                    fos.write(buf, 0, n)
+                                    readTotal += n
+                                    if (total > 0) {
+                                        val pct = ((readTotal * 100) / total).toInt().coerceIn(0, 100)
+                                        val mbDone = readTotal / (1024.0 * 1024.0)
+                                        val mbTotal = total / (1024.0 * 1024.0)
+                                        withContext(Dispatchers.Main) {
+                                            if (dlg.isShowing) {
+                                                progressBar.progress = pct
+                                                tvStatus.text = String.format("已下载 %.1f MB / %.1f MB (%d%%)", mbDone, mbTotal, pct)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                errMsg = e.message ?: "下载失败"
+            }
+
+            withContext(Dispatchers.Main) {
+                if (dlg.isShowing) dlg.dismiss()
+                if (isFinishing) return@withContext
+                if (errMsg.isNotEmpty() || !outFile.exists() || outFile.length() < 1024 * 1024) {
+                    Toast.makeText(this@MainActivity, "更新包拉取失败: ${errMsg.ifBlank { "文件不完整" }}", Toast.LENGTH_LONG).show()
+                } else {
+                    installApkFile(outFile)
+                }
+            }
+        }
+    }
+
+    private fun installApkFile(apkFile: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "拉起系统覆盖安装失败: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun showAboutDialog() {
+        val curVer = getAppVersionName()
         val msg = "星流媒体嗅探与下载器 (StarStream Pro)\n" +
-            "当前版本：v$CURRENT_VERSION\n" +
+            "当前版本：v$curVer\n" +
             "开发作者：xuewexin\n\n" +
             "项目主页：\n$REPO_URL\n\n" +
             "作者联系方式：\n" +
@@ -376,12 +635,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun shareApp() {
-        val shareText = "推荐「星流下载器 (StarStream v$CURRENT_VERSION)」\n" +
+        val curVer = getAppVersionName()
+        val shareText = "推荐「星流下载器 (StarStream v$curVer)」\n" +
             "支持内置多内核浏览器媒体/文档全类型嗅探、同系列剧集一键连爬与原生无损音画混流：\n" +
             "$REPO_URL"
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "星流下载器 StarStream v$CURRENT_VERSION")
+            putExtra(Intent.EXTRA_SUBJECT, "星流下载器 StarStream v$curVer")
             putExtra(Intent.EXTRA_TEXT, shareText)
         }
         startActivity(Intent.createChooser(intent, "分享星流下载器给好友"))

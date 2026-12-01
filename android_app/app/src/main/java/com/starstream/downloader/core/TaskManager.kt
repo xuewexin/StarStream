@@ -261,35 +261,96 @@ object TaskManager {
         cleanupTempDirs(ctx, task.id)
     }
 
+    private fun serializeTasks(snapshot: List<DownloadTask>): JSONArray {
+        val arr = JSONArray()
+        snapshot.forEach { t ->
+            arr.put(JSONObject().apply {
+                put("id", t.id)
+                put("title", t.title)
+                put("url", t.url)
+                put("audioUrl", t.audioUrl)
+                put("pageUrl", t.pageUrl)
+                put("mediaType", t.mediaType)
+                put("resolution", t.resolution)
+                put("durationSec", t.durationSec)
+                put("subDir", t.subDir)
+                put("headers", JSONObject(t.headers as Map<*, *>))
+                put("status", t.status.name)
+                put("progress", t.progress)
+                put("downloadedBytes", t.downloadedBytes)
+                put("totalBytes", t.totalBytes)
+                put("speedText", t.speedText)
+                put("outputPath", t.outputPath)
+                put("exportedUri", t.exportedUri)
+                put("errorMsg", t.errorMsg)
+                put("threadOverride", t.threadOverride)
+            })
+        }
+        return arr
+    }
+
+    fun exportTasksArray(context: Context): JSONArray {
+        ensureInit(context)
+        return serializeTasks(tasks.take(200))
+    }
+
+    fun importTasksArray(context: Context, arr: JSONArray): Int {
+        ensureInit(context)
+        var added = 0
+        val existingIds = tasks.map { it.id }.toMutableSet()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id").ifBlank { UUID.randomUUID().toString().take(8) }
+            if (existingIds.contains(id)) continue
+            val statusStr = o.optString("status", TaskStatus.PAUSED.name)
+            var st = try { TaskStatus.valueOf(statusStr) } catch (_: Exception) { TaskStatus.PAUSED }
+            if (st == TaskStatus.DOWNLOADING || st == TaskStatus.WAITING || st == TaskStatus.MUXING) {
+                st = TaskStatus.PAUSED
+            }
+            val hMap = mutableMapOf<String, String>()
+            o.optJSONObject("headers")?.let { ho ->
+                val keys = ho.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    hMap[k] = ho.optString(k)
+                }
+            }
+            tasks.add(
+                DownloadTask(
+                    id = id,
+                    title = o.optString("title", "未命名任务"),
+                    url = o.optString("url"),
+                    audioUrl = o.optString("audioUrl"),
+                    pageUrl = o.optString("pageUrl"),
+                    mediaType = o.optString("mediaType", "video"),
+                    resolution = o.optString("resolution"),
+                    durationSec = o.optInt("durationSec", 0),
+                    subDir = o.optString("subDir"),
+                    headers = hMap,
+                    status = st,
+                    progress = o.optInt("progress", 0),
+                    downloadedBytes = o.optLong("downloadedBytes", 0L),
+                    totalBytes = o.optLong("totalBytes", 0L),
+                    speedText = o.optString("speedText"),
+                    outputPath = o.optString("outputPath"),
+                    exportedUri = o.optString("exportedUri"),
+                    errorMsg = o.optString("errorMsg"),
+                    threadOverride = o.optInt("threadOverride", 0)
+                )
+            )
+            existingIds.add(id)
+            added++
+        }
+        if (added > 0) notifyChanged(persist = true)
+        return added
+    }
+
     private fun saveTasksAsync() {
         val ctx = appContext ?: return
         val snapshot = tasks.take(200)
         scope.launch(Dispatchers.IO) {
             try {
-                val arr = JSONArray()
-                snapshot.forEach { t ->
-                    arr.put(JSONObject().apply {
-                        put("id", t.id)
-                        put("title", t.title)
-                        put("url", t.url)
-                        put("audioUrl", t.audioUrl)
-                        put("pageUrl", t.pageUrl)
-                        put("mediaType", t.mediaType)
-                        put("resolution", t.resolution)
-                        put("durationSec", t.durationSec)
-                        put("subDir", t.subDir)
-                        put("headers", JSONObject(t.headers as Map<*, *>))
-                        put("status", t.status.name)
-                        put("progress", t.progress)
-                        put("downloadedBytes", t.downloadedBytes)
-                        put("totalBytes", t.totalBytes)
-                        put("speedText", t.speedText)
-                        put("outputPath", t.outputPath)
-                        put("exportedUri", t.exportedUri)
-                        put("errorMsg", t.errorMsg)
-                        put("threadOverride", t.threadOverride)
-                    })
-                }
+                val arr = serializeTasks(snapshot)
                 File(ctx.filesDir, "tasks_v1.json").writeText(arr.toString())
             } catch (_: Exception) {}
         }

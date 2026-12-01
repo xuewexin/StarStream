@@ -41,7 +41,7 @@ from catcatch_app.ui.notify_dialog import DownloadNotifyDialog
 from catcatch_app.ui.floating_widget import FloatingWidget
 from catcatch_app.ui.shutdown_dialog import ShutdownDialog
 from catcatch_app.ui.mobile_connect_dialog import MobileConnectDialog
-from catcatch_app.ui.update_dialog import UpdateCheckerThread, UpdateDialog
+from catcatch_app.ui.update_dialog import UpdateCheckerThread, UpdateDialog, DirectPullUpdateDialog
 from catcatch_app.core.preview_engine import play_task_preview
 from catcatch_app.core.logger import get_logs_dir, get_master_error_log_path
 from catcatch_app.core.i18n import (
@@ -349,6 +349,9 @@ class MainWindow(QMainWindow):
 
         self.act_view_errors = tools_menu.addAction(get_icon("log", "#38bdf8", 16), t("error_logs"))
         self.act_view_errors.triggered.connect(self._action_open_master_error_log)
+
+        self.act_direct_update = tools_menu.addAction(get_icon("download", "#38bdf8", 16), "直接拉取覆盖更新 (免GitHub)")
+        self.act_direct_update.triggered.connect(self._action_direct_update)
 
         self.act_disclaimer = tools_menu.addAction(get_icon("info", "#d4d4d8", 16), t("disclaimer"))
         self.act_disclaimer.triggered.connect(self._action_show_disclaimer)
@@ -1522,6 +1525,10 @@ class MainWindow(QMainWindow):
 
     def _action_show_mobile_connect(self):
         dlg = MobileConnectDialog(self)
+        dlg.exec_()
+
+    def _action_direct_update(self):
+        dlg = DirectPullUpdateDialog(self)
         dlg.exec_()
 
     def _action_preview_selected(self):

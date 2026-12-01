@@ -4,16 +4,21 @@ CatCatch Downloader - Embedded HTTP IPC & Mobile WebUI Server
 支持手机局域网无线连接、扫码推流与远程任务控制
 默认监听: 0.0.0.0:18910
 """
+import os
 import json
 import re
 import time
+import glob
+import hashlib
+import zipfile
+import io
 import threading
 import socketserver
 import requests
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-from .config import config, detect_local_active_proxies, get_temp_segments_dir, detect_system_proxy
+from .config import config, detect_local_active_proxies, get_temp_segments_dir, detect_system_proxy, ROOT_DIR, APP_VERSION
 from .task_manager import task_manager
 from .ffmpeg_engine import is_ffmpeg_available, get_ffmpeg_path
 from .cache_cleaner import get_fragment_folders, clean_all_fragment_folders
@@ -434,7 +439,138 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             self._send_json_response(200, {"success": True, "reports": reports})
             return
 
+        elif path == "/api/update/android/info":
+            self._send_android_update_info()
+            return
+
+        elif path == "/api/update/android/latest.apk":
+            self._serve_android_latest_apk()
+            return
+
+        elif path == "/api/update/pc/info":
+            self._send_json_response(200, {
+                "success": True,
+                "version": APP_VERSION,
+                "downloadUrl": "/api/update/pc/latest.zip",
+            })
+            return
+
+        elif path == "/api/update/pc/latest.zip":
+            self._serve_pc_latest_zip()
+            return
+
         self._send_json_response(404, {"error": "Not Found"})
+
+    def _find_latest_android_apk(self):
+        """查找本机最新的 StarStream Android APK 并读取版本元信息"""
+        ver_name = "3.3.2"
+        ver_code = 332
+        gradle_path = os.path.join(ROOT_DIR, "android_app", "app", "build.gradle.kts")
+        if os.path.isfile(gradle_path):
+            try:
+                with open(gradle_path, "r", encoding="utf-8", errors="ignore") as f:
+                    gtxt = f.read()
+                m_code = re.search(r'versionCode\s*=\s*(\d+)', gtxt)
+                m_name = re.search(r'versionName\s*=\s*"([^"]+)"', gtxt)
+                if m_code:
+                    ver_code = int(m_code.group(1))
+                if m_name:
+                    ver_name = m_name.group(1).strip()
+            except Exception:
+                pass
+
+        candidates = []
+        for pattern in [
+            os.path.join(ROOT_DIR, "android_app", "app", "build", "outputs", "apk", "release", "*.apk"),
+            os.path.join(ROOT_DIR, "android_app", "app", "build", "outputs", "apk", "debug", "*.apk"),
+            os.path.join(ROOT_DIR, "StarStream-Android-*.apk"),
+        ]:
+            for p in glob.glob(pattern):
+                if os.path.isfile(p) and os.path.getsize(p) > 1024 * 1024:
+                    candidates.append(p)
+        # Prefer newest modified APK (prioritizing Gradle freshly built output if newer)
+        candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        apk_path = candidates[0] if candidates else ""
+        return apk_path, ver_name, ver_code
+
+    def _send_android_update_info(self):
+        apk_path, ver_name, ver_code = self._find_latest_android_apk()
+        info = {
+            "success": True,
+            "versionName": ver_name,
+            "versionCode": ver_code,
+            "apkAvailable": bool(apk_path),
+            "apkName": os.path.basename(apk_path) if apk_path else "",
+            "size": os.path.getsize(apk_path) if apk_path else 0,
+            "downloadUrl": "/api/update/android/latest.apk",
+        }
+        self._send_json_response(200, info)
+
+    def _serve_android_latest_apk(self):
+        apk_path, _, _ = self._find_latest_android_apk()
+        if not apk_path or not os.path.isfile(apk_path):
+            self._send_json_response(404, {"success": False, "error": "本地未找到已编译的 Android APK 文件"})
+            return
+        try:
+            fsize = os.path.getsize(apk_path)
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Disposition", f'attachment; filename="{os.path.basename(apk_path)}"')
+            self.send_header("Content-Length", str(fsize))
+            self.end_headers()
+            with open(apk_path, "rb") as f:
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except Exception:
+            pass
+
+    def _serve_pc_latest_zip(self):
+        pre_zip = os.path.join(ROOT_DIR, "StarStream_Update.zip")
+        if os.path.isfile(pre_zip) and os.path.getsize(pre_zip) > 1024:
+            try:
+                self.send_response(200)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(os.path.getsize(pre_zip)))
+                self.end_headers()
+                with open(pre_zip, "rb") as f:
+                    while True:
+                        chunk = f.read(256 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                return
+            except Exception:
+                return
+        # 动态打包核心源码供局域网客户端直接拉取覆盖
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for rel in ["run_app.py", "requirements.txt", "StarStream.spec"]:
+                fp = os.path.join(ROOT_DIR, rel)
+                if os.path.isfile(fp):
+                    zf.write(fp, rel)
+            for folder in ["catcatch_app", "m3u8-sniffer-extension"]:
+                base_dir = os.path.join(ROOT_DIR, folder)
+                if not os.path.isdir(base_dir):
+                    continue
+                for r, dirs, files in os.walk(base_dir):
+                    dirs[:] = [d for d in dirs if d != "__pycache__"]
+                    for fn in files:
+                        if fn.endswith(".pyc"):
+                            continue
+                        full_p = os.path.join(r, fn)
+                        zf.write(full_p, os.path.relpath(full_p, ROOT_DIR))
+        payload = buf.getvalue()
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def _send_status_json(self):
         ff_ok, ff_msg = _get_cached_ffmpeg()
@@ -443,7 +579,7 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         self._send_json_response(200, {
             "status": "ok",
             "app": "StarStream Downloader",
-            "version": "3.2.4",
+            "version": APP_VERSION,
             "ffmpeg_available": ff_ok,
             "ffmpeg_info": ff_msg,
             "ffmpeg_path": get_ffmpeg_path(),

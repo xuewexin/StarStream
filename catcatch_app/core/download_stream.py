@@ -180,6 +180,7 @@ class StreamDownloadTask:
         self._throttle_break_count = 0
         self._last_throttle_break_time = 0.0
         self._manual_throttle_break_requested = False
+        self._skip_append_params = False
 
     def trigger_throttle_break(self):
         """外部主动触发打破限速与刷新凭证"""
@@ -342,8 +343,9 @@ class StreamDownloadTask:
             # 必须始终强制传递 --auto-select，彻底防止非控制台环境下因交互提示而崩溃
             cmd.append("--auto-select")
             cmd.append("--no-ansi-color")
-            # 关键：将主 M3U8 的 URL 鉴权/Token 参数自动拼接到每个分片中，彻底解决无 Token 分片被 CDN 判定为未授权而限速为 300~400KB/s 的流控问题
-            cmd.append("--append-url-params")
+            # 关键：将主 M3U8 的 URL 鉴权/Token 参数自动拼接到每个分片中；若分片本身已有独立签名导致 403，自愈重试时跳过此参数
+            if not self._skip_append_params:
+                cmd.append("--append-url-params")
             cmd.extend(["--download-retry-count", "3"])
             cmd.extend(["--http-request-timeout", "10"])
 
@@ -948,6 +950,14 @@ class StreamDownloadTask:
                     if self.on_log:
                         self.on_log("[安全风控告警] 目标站点触发安全风控/人机验证！请在客户端右键点击【去浏览器人机验证】并在浏览器中完成认证")
 
+                # 若因 --append-url-params 覆盖了分片/密钥自带的独立 auth_key 导致 403，先取消该参数并用 CLI 重试一次
+                if not self._is_cancelled and is_re and not self._skip_append_params and re.search(r"403|Forbidden|获取KEY失败", all_log, re.I):
+                    self._skip_append_params = True
+                    if self.on_log:
+                        self.on_log("[参数自愈] 检测到分片或密钥请求返回 403 (可能覆盖了分片自带签名参数)，自动保留分片原始参数并重试 CLI 引擎...")
+                    self._run_cli(cli_path)
+                    return
+
                 # 自适应自愈容错降级：当外部 CLI 因 403 / TLS 指纹 / 反爬阻断导致失败时，自动启动内置原生流媒体引擎
                 if not self._is_cancelled:
                     if self.on_log:
@@ -984,6 +994,11 @@ class StreamDownloadTask:
         save_dir = self.task_data.get("save_dir") or config.get("save_dir")
         save_name = self.task_data.get("save_name") or "video"
         save_name = re.sub(r'[\\/*?:"<>|]', '_', save_name).strip()
+        os.makedirs(save_dir, exist_ok=True)
+        # 避免 Windows MAX_PATH (260 字符) 导致 FFmpeg 输出失败
+        max_name_len = max(24, 235 - len(os.path.abspath(save_dir)) - 6)
+        if len(save_name) > max_name_len:
+            save_name = save_name[:max_name_len].rstrip(" ._")
         url = self.task_data.get("url")
 
         headers = dict(self.task_data.get("headers", {}))
@@ -1006,7 +1021,8 @@ class StreamDownloadTask:
             headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
         temp_segments_dir = get_temp_segments_dir()
-        tmp_dir = os.path.join(temp_segments_dir, f".tmp_{save_name}_{int(time.time())}")
+        task_id = self.task_data.get("id") or str(int(time.time()))
+        tmp_dir = os.path.join(temp_segments_dir, f".tmp_py_{re.sub(r'[^a-zA-Z0-9_-]', '_', str(task_id))}")
         os.makedirs(tmp_dir, exist_ok=True)
 
         proxy = self.task_data.get("proxy") or config.get_effective_proxy()
@@ -1116,25 +1132,102 @@ class StreamDownloadTask:
                     if sub_bytes:
                         lines = sub_bytes.decode("utf-8", errors="ignore").strip().splitlines()
 
-            ts_urls = []
-            for line in lines:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                full_ts_url = urljoin(base_url, line)
-                # 将主清单 URL 的 Token 参数追加至分片中 (同 --append-url-params)
-                if "?" in base_url and "?" not in full_ts_url:
-                    full_ts_url = f"{full_ts_url}?{base_url.split('?', 1)[1]}"
-                elif "?" in url and "?" not in full_ts_url:
-                    full_ts_url = f"{full_ts_url}?{url.split('?', 1)[1]}"
-                ts_urls.append(full_ts_url)
+            def append_base_params(target_u: str) -> str:
+                if "?" in base_url and "?" not in target_u:
+                    return f"{target_u}?{base_url.split('?', 1)[1]}"
+                if "?" in url and "?" not in target_u:
+                    return f"{target_u}?{url.split('?', 1)[1]}"
+                return target_u
 
-            if not ts_urls:
+            def parse_attr_val(tag_line: str, attr_name: str) -> str:
+                m = re.search(rf'{attr_name}=(?:"([^"]*)"|\'([^\']*)\'|([^,\s]+))', tag_line, re.I)
+                if not m:
+                    return ""
+                return (m.group(1) or m.group(2) or m.group(3) or "").strip()
+
+            def decrypt_aes128(data: bytes, key_bytes: bytes, iv_bytes: bytes) -> bytes:
+                if not key_bytes or not data:
+                    return data
+                # 确保长度为 16 字节整数倍
+                rem = len(data) % 16
+                enc = data[:len(data) - rem] if rem else data
+                if not enc:
+                    return data
+                try:
+                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                    decryptor = Cipher(algorithms.AES(key_bytes), modes.CBC(iv_bytes)).decryptor()
+                    plain = decryptor.update(enc) + decryptor.finalize()
+                except Exception:
+                    from Crypto.Cipher import AES
+                    plain = AES.new(key_bytes, AES.MODE_CBC, iv_bytes).decrypt(enc)
+                if plain:
+                    pad = plain[-1]
+                    if 1 <= pad <= 16 and plain.endswith(bytes([pad]) * pad):
+                        plain = plain[:-pad]
+                return plain
+
+            media_sequence = 0
+            current_key_cfg = None  # (method, key_url, iv_bytes_or_none)
+            key_cache = {}
+            init_map_bytes = b""
+            ts_entries = []  # (idx, full_ts_url, key_cfg, seg_seq)
+
+            for raw_line in lines:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                    try:
+                        media_sequence = int(line.split(":", 1)[1].strip())
+                    except Exception:
+                        pass
+                    continue
+                if line.startswith("#EXT-X-MAP:"):
+                    map_uri = parse_attr_val(line, "URI")
+                    if map_uri:
+                        full_map_url = append_base_params(urljoin(base_url, map_uri))
+                        fetched_map = smart_fetch(full_map_url, timeout=15)
+                        if fetched_map:
+                            init_map_bytes = unwrap_media_bytes(fetched_map)
+                    continue
+                if line.startswith("#EXT-X-KEY:"):
+                    method = parse_attr_val(line, "METHOD").upper()
+                    if method == "NONE" or not method:
+                        current_key_cfg = None
+                    else:
+                        key_uri = parse_attr_val(line, "URI")
+                        iv_hex = parse_attr_val(line, "IV")
+                        iv_bytes = None
+                        if iv_hex:
+                            clean_hex = iv_hex.lower().replace("0x", "")
+                            try:
+                                iv_bytes = bytes.fromhex(clean_hex.zfill(32))[:16]
+                            except Exception:
+                                iv_bytes = None
+                        full_key_url = append_base_params(urljoin(base_url, key_uri)) if key_uri else ""
+                        if method == "AES-128" and full_key_url:
+                            if full_key_url not in key_cache:
+                                k_data = smart_fetch(full_key_url, timeout=15)
+                                if not k_data or len(k_data) != 16:
+                                    raise Exception(f"无法获取有效的 AES-128 解密密钥 ({full_key_url})")
+                                key_cache[full_key_url] = k_data
+                            current_key_cfg = (method, full_key_url, iv_bytes)
+                        else:
+                            current_key_cfg = None
+                    continue
+                if line.startswith("#"):
+                    continue
+                full_ts_url = append_base_params(urljoin(base_url, line))
+                seg_idx = len(ts_entries)
+                ts_entries.append((seg_idx, full_ts_url, current_key_cfg, media_sequence + seg_idx))
+
+            if not ts_entries:
                 raise Exception("未从 M3U8 中解析到任何分片 TS 地址")
 
-            total_segments = len(ts_urls)
+            total_segments = len(ts_entries)
             if self.on_log:
-                self.on_log(f"解析到 {total_segments} 个媒体分片，开始高并发下载...")
+                enc_note = " (含 AES-128 加密自动解密)" if key_cache else ""
+                self.on_log(f"解析到 {total_segments} 个媒体分片{enc_note}，开始高并发下载...")
 
             downloaded_count = 0
             total_bytes_downloaded = 0
@@ -1143,7 +1236,7 @@ class StreamDownloadTask:
             py_start_time = time.time()
             last_log_t = 0.0
 
-            def download_one(idx, ts_url):
+            def download_one(idx, ts_url, key_cfg, seg_seq):
                 nonlocal downloaded_count, total_bytes_downloaded, last_log_t
                 if self._is_cancelled:
                     return
@@ -1160,6 +1253,10 @@ class StreamDownloadTask:
                     content = smart_fetch(ts_url, timeout=15)
                     if content and len(content) > 0:
                         content = unwrap_media_bytes(content)
+                        if key_cfg and key_cfg[0] == "AES-128":
+                            key_bytes = key_cache.get(key_cfg[1], b"")
+                            iv_bytes = key_cfg[2] if key_cfg[2] is not None else seg_seq.to_bytes(16, "big")
+                            content = decrypt_aes128(content, key_bytes, iv_bytes)
                         with open(ts_filename, "wb") as f:
                             f.write(content)
                         with lock:
@@ -1187,8 +1284,8 @@ class StreamDownloadTask:
             threads = int(self.task_data.get("thread_count") or config.get("max_threads_per_task", 16))
             threads = min(max(threads, 4), 32)
             with ThreadPoolExecutor(max_workers=threads) as executor:
-                for idx, t_url in enumerate(ts_urls):
-                    executor.submit(download_one, idx, t_url)
+                for idx, t_url, k_cfg, s_seq in ts_entries:
+                    executor.submit(download_one, idx, t_url, k_cfg, s_seq)
 
             if self._is_cancelled:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1201,36 +1298,82 @@ class StreamDownloadTask:
 
             # 按序号排序
             ts_files.sort(key=lambda x: x[0])
-            file_list_txt = os.path.join(tmp_dir, "concat_list.txt")
-            with open(file_list_txt, "w", encoding="utf-8") as f:
-                for _, p in ts_files:
-                    f.write(f"file '{p.replace(os.sep, '/')}'\n")
-
             out_mp4 = os.path.join(save_dir, f"{save_name}.mp4")
             if self.on_log:
                 self.on_log(f"分片下载全部完成，正在调用 FFmpeg 无损混流为标准 MP4: {out_mp4}")
 
-            concat_done = threading.Event()
-            concat_result = [False, ""]
+            concat_ok = False
+            concat_err = ""
 
-            def finish_concat(success, msg):
-                concat_result[0] = success
-                concat_result[1] = msg
-                concat_done.set()
+            if init_map_bytes:
+                # fMP4 (#EXT-X-MAP) 直接二进制顺序拼接后再转封装
+                combined_mp4 = os.path.join(tmp_dir, "combined.mp4")
+                with open(combined_mp4, "wb") as out_f:
+                    out_f.write(init_map_bytes)
+                    for _, p in ts_files:
+                        with open(p, "rb") as seg_f:
+                            shutil.copyfileobj(seg_f, out_f)
+                ff_exe = get_ffmpeg_path()
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                if ff_exe:
+                    r_mp4 = subprocess.run([ff_exe, "-y", "-i", combined_mp4, "-c", "copy", "-movflags", "+faststart", out_mp4], stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=300)
+                    if r_mp4.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1024:
+                        concat_ok = True
+                    else:
+                        shutil.copy2(combined_mp4, out_mp4)
+                        concat_ok = True
+            else:
+                file_list_txt = os.path.join(tmp_dir, "concat_list.txt")
+                with open(file_list_txt, "w", encoding="utf-8") as f:
+                    for _, p in ts_files:
+                        safe_p = p.replace(os.sep, "/").replace("'", "'\\''")
+                        f.write(f"file '{safe_p}'\n")
 
-            concat_ts_list(file_list_txt, out_mp4, on_finished=finish_concat)
-            concat_done.wait(timeout=300)
+                concat_done = threading.Event()
+                concat_result = [False, ""]
+
+                def finish_concat(success, msg):
+                    concat_result[0] = success
+                    concat_result[1] = msg
+                    concat_done.set()
+
+                concat_ts_list(file_list_txt, out_mp4, on_log=self.on_log, on_finished=finish_concat)
+                concat_done.wait(timeout=300)
+                concat_ok = bool(concat_result[0] and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1024)
+                concat_err = concat_result[1]
+
+                # 兜底方案：若 concat 分离器失败，先二进制合并为单 TS，再用 FFmpeg (+genpts / aac_adtstoasc) 封装
+                if not concat_ok:
+                    ff_exe = get_ffmpeg_path()
+                    if ff_exe:
+                        if self.on_log:
+                            self.on_log("[混流自愈] concat 分离器未通过，尝试二进制拼接分片并使用 FFmpeg 容错封装...")
+                        combined_ts = os.path.join(tmp_dir, "combined.ts")
+                        with open(combined_ts, "wb") as out_f:
+                            for _, p in ts_files:
+                                with open(p, "rb") as seg_f:
+                                    shutil.copyfileobj(seg_f, out_f)
+                        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                        for extra_args in (["-bsf:a", "aac_adtstoasc"], []):
+                            fb_cmd = [ff_exe, "-y", "-fflags", "+genpts", "-i", combined_ts, "-c", "copy", *extra_args, "-movflags", "+faststart", out_mp4]
+                            fb_res = subprocess.run(fb_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=300)
+                            if fb_res.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1024:
+                                concat_ok = True
+                                break
+                            err_tail = fb_res.stderr.decode("utf-8", errors="ignore").strip().splitlines()
+                            if err_tail:
+                                concat_err = err_tail[-1]
 
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-            if concat_result[0] and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1024:
+            if concat_ok and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1024:
                 if self.on_progress:
                     self.on_progress(100.0, "完成", "", total_bytes_downloaded, total_bytes_downloaded, total_segments, total_segments)
                 if self.on_finished:
                     self.on_finished(True, "内置流媒体引擎下载并合并成功", out_mp4)
             else:
                 if self.on_finished:
-                    self.on_finished(False, f"FFmpeg 合并失败: {concat_result[1]}", "")
+                    self.on_finished(False, f"FFmpeg 合并失败: {concat_err}", "")
 
         except Exception as e:
             shutil.rmtree(tmp_dir, ignore_errors=True)
