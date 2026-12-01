@@ -373,19 +373,125 @@
   }
 
   function resolveBestPageTitle(mediaEl) {
-    const docT = cleanVideoTitle(document.title);
-    if (isGenericFeedTitle(docT)) {
-      return extractActiveVideoTitle(mediaEl) || docT;
+    const cands = collectTitleCandidates(mediaEl);
+    if (cands.length > 0) return cands[0];
+    return cleanVideoTitle(document.title);
+  }
+
+  function collectTitleCandidates(mediaEl, extraTabTitle = '') {
+    const list = [];
+    const seen = new Set();
+
+    function pushCand(raw, cleanSuffix = true) {
+      if (!raw || typeof raw !== 'string') return;
+      let s = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!s || s.length < 2) return;
+      if (s.length > 120) s = s.slice(0, 118).trim();
+      if (isPlayerOrGenericTitle(s) || isGenericFeedTitle(s)) return;
+      if (cleanSuffix) {
+        const stripped = cleanVideoTitle(s);
+        // 优先提取清洗并拆分分隔符后的精简正片标题作为首选，再保留完整原标题供备选
+        const firstSeg = (stripped || s).split(/\s*(?:\||—|–| - | _ )\s*/)[0].trim();
+        if (firstSeg && firstSeg.length >= 2 && firstSeg.length < s.length && !isPlayerOrGenericTitle(firstSeg) && !isGenericFeedTitle(firstSeg)) {
+          const fkey = firstSeg.toLowerCase();
+          if (!seen.has(fkey)) {
+            seen.add(fkey);
+            list.push(firstSeg);
+          }
+        }
+        if (stripped && stripped.length >= 2 && !isPlayerOrGenericTitle(stripped) && !isGenericFeedTitle(stripped)) {
+          const skey = stripped.toLowerCase();
+          if (!seen.has(skey)) {
+            seen.add(skey);
+            list.push(stripped);
+          }
+        }
+      }
+      const key = s.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(s);
+      }
     }
-    return docT;
+
+    // 1. 活跃视频容器 / 播放器上下文标题
+    pushCand(extractActiveVideoTitle(mediaEl), false);
+    if (mediaEl && mediaEl.nodeType === 1) {
+      ['title', 'aria-label', 'data-title', 'alt'].forEach((attr) => {
+        pushCand(mediaEl.getAttribute(attr), true);
+      });
+      const nearContainer = mediaEl.closest('article, section, [class*="player"], [class*="video"], [class*="detail"], [class*="card"]');
+      if (nearContainer) {
+        nearContainer.querySelectorAll('h1, h2, .video-title, .vod-title, .title, [class*="title"]').forEach((el, idx) => {
+          if (idx < 6) pushCand(el.textContent, true);
+        });
+      }
+    }
+
+    // 2. 结构化 Meta 标签 (og:title / twitter:title / itemprop)
+    [
+      'meta[property="og:title"]',
+      'meta[name="twitter:title"]',
+      'meta[itemprop="name"]',
+      'meta[name="title"]',
+      'meta[name="keywords"]'
+    ].forEach((sel) => {
+      try {
+        const el = document.querySelector(sel);
+        if (el) {
+          const content = el.getAttribute('content') || '';
+          if (sel.includes('keywords')) {
+            const kwFirst = content.split(/[,，]/)[0];
+            if (kwFirst && kwFirst.length >= 3) pushCand(kwFirst, false);
+          } else {
+            pushCand(content, true);
+          }
+        }
+      } catch (e) {}
+    });
+
+    // 3. JSON-LD 结构化数据标题
+    try {
+      document.querySelectorAll('script[type="application/ld+json"]').forEach((sc, idx) => {
+        if (idx > 4) return;
+        const txt = (sc.textContent || '').trim();
+        if (!txt || txt.length > 50000) return;
+        try {
+          const obj = JSON.parse(txt);
+          const arr = Array.isArray(obj) ? obj : [obj];
+          arr.forEach((o) => {
+            if (o && typeof o === 'object') {
+              if (o.headline) pushCand(String(o.headline), true);
+              if (o.name) pushCand(String(o.name), true);
+            }
+          });
+        } catch (e) {}
+      });
+    } catch (e) {}
+
+    // 4. 页面主标题 (h1 / h2 / 常见视频标题选择器)
+    try {
+      document.querySelectorAll('h1, h2, .video-title, h1.tit, .vod_name, .detail-title, .entry-title, .post-title').forEach((el, idx) => {
+        if (idx < 8) pushCand(el.textContent, true);
+      });
+    } catch (e) {}
+
+    // 5. 网页 document.title（先加清洗后版本，再保留完整原标题供选择）
+    const cleanedDoc = cleanVideoTitle(document.title);
+    pushCand(cleanedDoc, true);
+    pushCand(document.title, false);
+    if (extraTabTitle) pushCand(extraTabTitle, true);
+
+    return list.slice(0, 12);
   }
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message && message.action === 'GET_ACTIVE_VIDEO_TITLE') {
       try {
-        sendResponse({ success: true, title: resolveBestPageTitle(null) });
+        const candidates = collectTitleCandidates(null);
+        sendResponse({ success: true, title: candidates[0] || cleanVideoTitle(document.title), candidates });
       } catch (e) {
-        sendResponse({ success: false, title: cleanVideoTitle(document.title) });
+        sendResponse({ success: false, title: cleanVideoTitle(document.title), candidates: [] });
       }
       return true;
     }
@@ -407,13 +513,15 @@
       try {
         document.querySelectorAll('video, audio').forEach((el) => {
           const src = el.currentSrc || el.src;
-          const resolvedTitle = resolveBestPageTitle(el);
+          const titleCandidates = collectTitleCandidates(el);
+          const resolvedTitle = titleCandidates[0] || resolveBestPageTitle(el);
           if (src && !src.startsWith('blob:') && !isFragmentUrl(src)) {
             chrome.runtime.sendMessage({
               action: 'SNIFFED_MEDIA',
               data: {
                 url: src,
                 title: resolvedTitle,
+                titleCandidates: titleCandidates,
                 pageUrl: window.location.href,
                 referer: window.location.href,
                 mediaType: el.tagName.toLowerCase() === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
@@ -429,6 +537,7 @@
                 data: {
                   url: sSrc,
                   title: resolvedTitle,
+                  titleCandidates: titleCandidates,
                   pageUrl: window.location.href,
                   referer: window.location.href,
                   mediaType: PLAYLIST_REGEX.test(sSrc) ? 'm3u8' : 'video',
@@ -758,7 +867,8 @@
       return;
     }
 
-    let currentTitle = resolveBestPageTitle(mediaEl);
+    let titleCandidates = collectTitleCandidates(mediaEl);
+    let currentTitle = titleCandidates[0] || resolveBestPageTitle(mediaEl);
     const rect = anchorBtn.getBoundingClientRect();
     const t = (k, def) => (typeof ExtI18n !== 'undefined' ? ExtI18n.t(k) : def);
 
@@ -767,27 +877,53 @@
     panel.style.top = `${window.scrollY + rect.bottom + 6}px`;
     panel.style.right = `${window.innerWidth - (window.scrollX + rect.right)}px`;
 
+    function refreshFloatingTitleUI(cands, preferredTitle) {
+      const titleInp = panel.querySelector('#catcatchTitleInput');
+      const titleSel = panel.querySelector('#catcatchTitleSelect');
+      if (preferredTitle && titleInp && (!titleInp.dataset.userEdited || isPlayerOrGenericTitle(titleInp.value))) {
+        currentTitle = preferredTitle;
+        titleInp.value = preferredTitle;
+        titleInp.title = preferredTitle;
+      }
+      if (titleSel && Array.isArray(cands)) {
+        titleSel.innerHTML = '';
+        if (cands.length > 1) {
+          titleSel.style.display = 'block';
+          cands.forEach((c, idx) => {
+            const opt = document.createElement('option');
+            opt.value = c;
+            opt.textContent = idx === 0 ? `★ 推荐: ${c}` : `备选 ${idx}: ${c}`;
+            if (c === (titleInp ? titleInp.value : currentTitle)) opt.selected = true;
+            titleSel.appendChild(opt);
+          });
+        } else {
+          titleSel.style.display = 'none';
+        }
+      }
+    }
+
     // 若当前在通用播放器 iframe 中，立即向上层标签页请求主网页标题进行标题纠正
     if (!currentTitle || isPlayerOrGenericTitle(document.title)) {
       try {
         chrome.runtime.sendMessage({ action: 'GET_TAB_INFO' }, (res) => {
           if (res && res.title) {
-            const refined = cleanVideoTitle(res.title);
+            const refinedCands = collectTitleCandidates(mediaEl, res.title);
+            const refined = refinedCands[0] || cleanVideoTitle(res.title);
             if (refined && !isPlayerOrGenericTitle(refined)) {
-              currentTitle = refined;
-              const titleEl = panel.querySelector('.catcatch-panel-title');
-              if (titleEl) {
-                titleEl.textContent = currentTitle;
-                titleEl.title = currentTitle;
-              }
+              titleCandidates = refinedCands;
+              refreshFloatingTitleUI(titleCandidates, refined);
             }
           }
         });
       } catch (e) {}
     }
 
+    const escAttr = (s) => String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     panel.innerHTML = `
-      <div class="catcatch-panel-title" title="${currentTitle}">${currentTitle}</div>
+      <div style="display:flex;flex-direction:column;gap:4px;">
+        <input id="catcatchTitleInput" type="text" value="${escAttr(currentTitle)}" title="${escAttr(currentTitle)}" placeholder="输入或修改视频标题..." style="width:100%;box-sizing:border-box;background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:4px;padding:5px 8px;font-size:12.5px;font-weight:600;outline:none;" />
+        <select id="catcatchTitleSelect" style="display:${titleCandidates.length > 1 ? 'block' : 'none'};width:100%;box-sizing:border-box;background:#1f2026;color:#a1a1aa;border:1px solid #30333b;border-radius:4px;padding:3px 6px;font-size:11px;outline:none;"></select>
+      </div>
       <div id="catcatchPanelContent" class="catcatch-panel-info">${t('cap_locating', '正在定位真实视频流...')}</div>
       <div class="catcatch-config-row" style="display:flex;align-items:center;gap:6px;margin:6px 0;font-size:11px;color:#a1a1aa;">
         <span>${t('cap_proxy_label', '下载代理:')}</span>
@@ -811,6 +947,27 @@
 
     document.body.appendChild(panel);
     activePanel = panel;
+
+    const titleInpEl = panel.querySelector('#catcatchTitleInput');
+    const titleSelEl = panel.querySelector('#catcatchTitleSelect');
+    refreshFloatingTitleUI(titleCandidates, currentTitle);
+    if (titleInpEl) {
+      titleInpEl.addEventListener('input', () => {
+        titleInpEl.dataset.userEdited = '1';
+        currentTitle = titleInpEl.value.trim() || currentTitle;
+      });
+    }
+    if (titleSelEl) {
+      titleSelEl.addEventListener('change', () => {
+        const picked = titleSelEl.value;
+        if (picked && titleInpEl) {
+          titleInpEl.value = picked;
+          titleInpEl.title = picked;
+          titleInpEl.dataset.userEdited = '1';
+          currentTitle = picked;
+        }
+      });
+    }
 
     // 解析真实地址
     const mediaInfo = await resolveRealMediaUrl(mediaEl);
@@ -836,12 +993,10 @@
 
     // 智能修正标题: 若在 iframe 中且原标题为 DPlayer 等通用播放器名，替换为主网页真实标题
     if (mediaInfo.tabTitle) {
-      currentTitle = cleanVideoTitle(document.title, mediaInfo.tabTitle);
-      const titleEl = panel.querySelector('.catcatch-panel-title');
-      if (titleEl) {
-        titleEl.textContent = currentTitle;
-        titleEl.title = currentTitle;
-      }
+      const mergedCands = collectTitleCandidates(mediaEl, mediaInfo.tabTitle);
+      const refined = mergedCands[0] || cleanVideoTitle(document.title, mediaInfo.tabTitle);
+      titleCandidates = mergedCands;
+      refreshFloatingTitleUI(titleCandidates, refined);
     }
 
     // 直播流的 duration 可能为 Infinity，先过滤再格式化
@@ -863,7 +1018,8 @@
 
     copyCmdBtn.addEventListener('click', () => {
       const pChoice = proxySelect.value;
-      const safeTitle = (currentTitle || 'video').replace(/[\\/*?:"<>|]/g, '_');
+      const pickedTitle = (titleInpEl && titleInpEl.value.trim()) || currentTitle || 'video';
+      const safeTitle = pickedTitle.replace(/[\\/*?:"<>|]/g, '_');
       let cmd = `N_m3u8DL-RE "${mediaInfo.url}" --save-name "${safeTitle}" --auto-select -M format=mp4`;
       if (pChoice && pChoice !== 'default' && pChoice !== 'direct' && pChoice !== 'auto') {
         cmd += ` --custom-proxy "${pChoice}"`;
@@ -905,13 +1061,14 @@
       const isEdge = /Edg\//i.test(ua);
       const browserName = isEdge ? "Edge" : (/Firefox\//i.test(ua) ? "Firefox" : "Chrome");
 
+      const chosenTitle = (titleInpEl && titleInpEl.value.trim()) || currentTitle || 'video';
       const taskData = {
         url: mediaInfo.url,
         audioUrl: mediaInfo.audioUrl || '',
-        title: currentTitle,
-        saveName: currentTitle,
+        title: chosenTitle,
+        saveName: chosenTitle,
         mediaType: mediaInfo.mediaType,
-        resolution: mediaInfo.resolution || resStr || '',
+        resolution: mediaInfo.resolution || resLabel || '',
         duration: mediaInfo.duration || durSec || 0,
         proxy: finalProxy,
         browserName: browserName,
@@ -927,12 +1084,13 @@
       };
 
       let pushed = false;
+      let timedOut = false;
       try {
         Object.keys(taskData.headers).forEach((k) => {
           if (!taskData.headers[k]) delete taskData.headers[k];
         });
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
+        const timer = setTimeout(() => controller.abort(), 15000);
         const resp = await fetch(`http://127.0.0.1:18910/api/tasks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -947,9 +1105,11 @@
           setTimeout(() => removeFloatingBar(), 1500);
           return;
         }
-      } catch (err) {}
+      } catch (err) {
+        if (err && err.name === 'AbortError') timedOut = true;
+      }
 
-      if (!pushed) {
+      if (!pushed && !timedOut) {
         chrome.runtime.sendMessage({
           action: 'PUSH_TO_CLIENT',
           data: taskData
@@ -962,6 +1122,10 @@
           }
           setTimeout(() => removeFloatingBar(), 1800);
         });
+      } else if (timedOut) {
+        pushBtn.textContent = t('cap_pushed', '已提交');
+        pushBtn.className = 'catcatch-btn success';
+        setTimeout(() => removeFloatingBar(), 1500);
       }
     });
 

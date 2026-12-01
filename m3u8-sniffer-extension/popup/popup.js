@@ -39,6 +39,7 @@
   let clientDetectedProxies = [];
   let clientEffectiveProxy = '';
   let clientTempDir = 'Temp_Segments';
+  let activeTabTitleCandidates = [];
 
   function toBase64(str) {
     if (!str) return '';
@@ -259,6 +260,7 @@
       checkClientStatus(); // 异步探测客户端，更新在线状态标记
       checkAbnormalAccessReports(); // 监测是否存在待人工认证的异常风控
       probeActiveTabSeriesQuietly(); // 静默探测当前页是否存在同系列合集
+      probeActiveTabTitleCandidates(); // 抓取当前网页多来源候选标题
     } catch (e) {}
 
     chrome.storage.onChanged.addListener((changes, area) => {
@@ -605,6 +607,61 @@
   }
 
   let currentDetectedSeries = null;
+
+  async function probeActiveTabTitleCandidates() {
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const activeTab = tabs && tabs[0];
+      if (!activeTab || !activeTab.id || !activeTab.url || !activeTab.url.startsWith('http')) return;
+      chrome.tabs.sendMessage(activeTab.id, { action: 'GET_ACTIVE_VIDEO_TITLE' }, (res) => {
+        if (chrome.runtime.lastError || !res) return;
+        const cands = Array.isArray(res.candidates) ? res.candidates.filter(Boolean) : [];
+        if (res.title && !cands.includes(res.title)) cands.unshift(res.title);
+        if (cands.length > 0) {
+          activeTabTitleCandidates = cands;
+          let updated = false;
+          mediaList.forEach((it) => {
+            if (it.tabId === activeTab.id || it.pageUrl === activeTab.url) {
+              const existing = Array.isArray(it.titleCandidates) ? it.titleCandidates : [];
+              const merged = [...existing];
+              cands.forEach((c) => { if (!merged.includes(c)) merged.push(c); });
+              if (merged.length !== existing.length) {
+                it.titleCandidates = merged.slice(0, 12);
+                updated = true;
+              }
+              const cardEl = mediaListContainer.querySelector(`.media-card[data-id="${it.id}"]`);
+              if (cardEl) {
+                const sel = cardEl.querySelector('.card-title-select');
+                const inp = cardEl.querySelector('.card-title-input');
+                if (sel && inp) populateTitleSelectOptions(sel, it.titleCandidates, inp.value.trim());
+              }
+            }
+          });
+          if (updated) chrome.storage.local.set({ mediaList });
+        }
+      });
+    } catch (e) {}
+  }
+
+  function populateTitleSelectOptions(selEl, candidates, currentVal) {
+    if (!selEl) return;
+    selEl.innerHTML = '';
+    const list = [];
+    if (currentVal && !candidates.includes(currentVal)) list.push(currentVal);
+    candidates.forEach((c) => { if (c && !list.includes(c)) list.push(c); });
+    if (list.length <= 1) {
+      selEl.classList.add('hidden');
+      return;
+    }
+    selEl.classList.remove('hidden');
+    list.forEach((c, idx) => {
+      const opt = document.createElement('option');
+      opt.value = c;
+      opt.textContent = idx === 0 ? `★ 默认推荐: ${c}` : `备选标题 ${idx}: ${c}`;
+      if (c === currentVal) opt.selected = true;
+      selEl.appendChild(opt);
+    });
+  }
 
   async function probeActiveTabSeriesQuietly() {
     try {
@@ -1473,11 +1530,24 @@
     }
     proxyOptionsHtml += `<option value="custom" ${curP === 'custom' ? 'selected' : ''}>${t('cfg_proxy_custom')}</option>`;
 
+    const titleCandidates = (() => {
+      const merged = [];
+      if (title && !merged.includes(title)) merged.push(title);
+      if (Array.isArray(item.titleCandidates)) {
+        item.titleCandidates.forEach((c) => { if (c && !merged.includes(c)) merged.push(c); });
+      }
+      if (item.tabId === currentActiveTabId && Array.isArray(activeTabTitleCandidates)) {
+        activeTabTitleCandidates.forEach((c) => { if (c && !merged.includes(c)) merged.push(c); });
+      }
+      return merged.slice(0, 12);
+    })();
+
     card.innerHTML = `
       <div class="card-top">
         <input type="checkbox" class="card-checkbox" ${isChecked ? 'checked' : ''}>
         <div class="card-title-wrap">
           <input type="text" class="card-title-input" value="${escapeHtml(title)}" title="${t('tip_edit_title', '点击修改保存名称')}">
+          <select class="card-title-select ${titleCandidates.length > 1 ? '' : 'hidden'}" title="切换网页抓取到的其他候选标题"></select>
         </div>
       </div>
       <div class="card-tags">${tagsHtml}</div>
@@ -1529,10 +1599,22 @@
     });
 
     const titleInput = card.querySelector('.card-title-input');
+    const titleSelect = card.querySelector('.card-title-select');
+    populateTitleSelectOptions(titleSelect, titleCandidates, title);
     titleInput.addEventListener('change', (e) => {
       item.pageTitle = e.target.value.trim();
       chrome.storage.local.set({ mediaList });
     });
+    if (titleSelect) {
+      titleSelect.addEventListener('change', (e) => {
+        const picked = e.target.value;
+        if (picked) {
+          titleInput.value = picked;
+          item.pageTitle = picked;
+          chrome.storage.local.set({ mediaList });
+        }
+      });
+    }
 
     const urlBox = card.querySelector('.card-url-box');
     urlBox.addEventListener('click', () => {
@@ -1701,9 +1783,10 @@
 
       let pushed = false;
       let serverErr = '';
+      let timedOut = false;
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
+        const timer = setTimeout(() => controller.abort(), 15000);
         const resp = await fetch(`http://127.0.0.1:${clientPort}/api/tasks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1726,12 +1809,14 @@
             serverErr = `HTTP ${resp.status}`;
           }
         }
-      } catch (err) {}
+      } catch (err) {
+        if (err && err.name === 'AbortError') timedOut = true;
+      }
 
       if (!pushed) {
-        if (serverErr) {
-          pushBtn.textContent = t('push_failed');
-          pushBtn.title = serverErr;
+        if (serverErr || timedOut) {
+          pushBtn.textContent = timedOut ? t('cap_pushed', '已提交(等待解析)') : t('push_failed');
+          if (serverErr) pushBtn.title = serverErr;
           pushBtn.disabled = false;
           return;
         }

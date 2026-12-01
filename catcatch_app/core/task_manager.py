@@ -386,7 +386,19 @@ class TaskManager(QObject):
         media_type = task_info.get("media_type") or self._detect_media_type(task_info.get("url", ""))
 
         url = task_info.get("url", "").strip()
+        audio_url = (task_info.get("audio_url") or task_info.get("audioUrl") or "").strip()
         is_blob = url.startswith("blob:")
+
+        # 防重复入队：若相同链接（含音轨）正在等待或下载中，直接复用已有任务，避免连击或超时重试下载两份
+        if url and not is_blob:
+            with self._lock:
+                for existing in self._tasks:
+                    if (
+                        existing.get("url") == url
+                        and (existing.get("audio_url") or "") == audio_url
+                        and existing.get("status") in ("waiting", "downloading")
+                    ):
+                        return existing["id"]
 
         raw_title = task_info.get("title") or f"video_{task_id}"
         res_raw = task_info.get("resolution", "")
@@ -761,7 +773,7 @@ class TaskManager(QObject):
                             self.task_updated.emit(task_id, dict(task))
 
                             def _on_enh_done(enh_ok, _enh_msg):
-                                if enh_ok and os.path.exists(hd_out):
+                                if enh_ok and os.path.exists(hd_out) and os.path.getsize(hd_out) > 4096:
                                     mi = {}
                                     try:
                                         sz_hd = os.path.getsize(hd_out)
@@ -775,6 +787,12 @@ class TaskManager(QObject):
                                             task["downloaded_bytes"] = sz_hd
                                         if mi.get("resolution") and mi.get("resolution") != "未知":
                                             task["resolution"] = format_resolution(mi.get("resolution"))
+                                    # 增强成功后清理未增强原文件，避免 Downloads 目录同时保留两份视频
+                                    try:
+                                        if output_path and os.path.exists(output_path) and os.path.abspath(hd_out) != os.path.abspath(output_path):
+                                            os.remove(output_path)
+                                    except Exception:
+                                        pass
                                 with self._lock:
                                     task["speed"] = "完成"
                                 self.save_tasks()

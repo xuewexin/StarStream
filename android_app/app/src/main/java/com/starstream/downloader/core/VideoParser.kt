@@ -5,6 +5,7 @@ import android.util.Base64
 import android.webkit.CookieManager
 import kotlinx.coroutines.*
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URL
 import java.net.URLDecoder
@@ -679,6 +680,80 @@ object VideoParser {
         }
     }
 
+    private fun collectHtmlTitleCandidates(html: String, preferred: List<String> = emptyList()): List<String> {
+        val cands = mutableListOf<String>()
+        val seen = HashSet<String>()
+        val genericRe = Regex("^(?:dplayer|ckplayer|artplayer|xgplayer|aliplayer|player|video|iframe|play|mp4|m3u8|media|播放器|视频播放|无标题|untitled|index|default|首页|网页视频)$", RegexOption.IGNORE_CASE)
+
+        fun push(raw: String?, splitSuffix: Boolean = true) {
+            if (raw.isNullOrBlank()) return
+            var s = android.text.Html.fromHtml(raw, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+            s = s.replace(Regex("<[^>]+>"), " ").replace(Regex("[\\r\\n\\t]+"), " ").replace(Regex("\\s+"), " ").trim()
+            if (s.length < 2) return
+            if (s.length > 110) s = s.substring(0, 108).trim()
+            if (genericRe.matches(s)) return
+            if (splitSuffix) {
+                val cleaned = s
+                    .replace(Regex("\\s*[-_—|]\\s*(?:DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\\s*$", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("\\s*[-_—|]\\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                val seg = (cleaned.ifBlank { s }).split(Regex("\\s*(?:\\||—|–| - | _ )\\s*")).firstOrNull()?.trim().orEmpty()
+                if (seg.length in 2 until s.length && !genericRe.matches(seg) && seen.add(seg.lowercase())) {
+                    cands.add(seg)
+                }
+                if (cleaned.length >= 2 && !genericRe.matches(cleaned) && seen.add(cleaned.lowercase())) {
+                    cands.add(cleaned)
+                }
+            }
+            if (seen.add(s.lowercase())) cands.add(s)
+        }
+
+        preferred.forEach { push(it, true) }
+
+        listOf("og:title", "twitter:title", "name", "title").forEach { key ->
+            listOf(
+                Regex("<meta[^>]+(?:property|name|itemprop)=[\"']${Regex.escape(key)}[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE),
+                Regex("<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name|itemprop)=[\"']${Regex.escape(key)}[\"']", RegexOption.IGNORE_CASE)
+            ).forEach { re ->
+                re.findAll(html).take(3).forEach { push(it.groupValues[1], true) }
+            }
+        }
+
+        Regex("<script[^>]+type=[\"']application/ld\\+json[\"'][^>]*>(.*?)</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .findAll(html).take(4).forEach { m ->
+                val rawJson = m.groupValues[1].trim()
+                if (rawJson.length in 2..50000) {
+                    try {
+                        val arr = if (rawJson.startsWith("[")) JSONArray(rawJson) else JSONArray().put(JSONObject(rawJson))
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            push(o.optString("headline"), true)
+                            push(o.optString("name"), true)
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+
+        listOf(
+            Regex("<h1\\b[^>]*>(.*?)</h1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            Regex("<h2\\b[^>]*>(.*?)</h2>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            Regex("<(?:div|span|p)[^>]+class=[\"'][^\"']*(?:video[-_]?title|vod[-_]?name|detail[-_]?title|post[-_]?title|entry[-_]?title)[^\"']*[\"'][^>]*>(.*?)</(?:div|span|p)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        ).forEach { re ->
+            re.findAll(html).take(6).forEach { push(it.groupValues[1], true) }
+        }
+
+        Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(html)?.groupValues?.get(1)?.let { push(it, true) }
+
+        Regex("<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1)?.let { desc ->
+                val first = desc.trim().split(Regex("[。！？\\n]")).firstOrNull()?.trim().orEmpty()
+                if (first.length in 4..60) push(first, false)
+            }
+
+        return cands.take(12)
+    }
+
     fun parseGenericWeb(url: String, extraHeaders: Map<String, String>): ParseResult {
         return try {
             val hdrs = extraHeaders.toMutableMap()
@@ -686,35 +761,38 @@ object VideoParser {
             val finalUrl = pageRes.finalUrl
             val html = unwrapBase64DocumentWrite(pageRes.body)
             val unescapedHtml = html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u0026", "&")
-            val title = Regex("<title>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)?.replace(Regex("[\\r\\n\\t]+"), " ")?.trim() ?: "网页视频"
+            val p4 = extractPlayerAaaa(html, finalUrl)
+            val pref = if (p4 != null && p4.title.isNotBlank()) listOf(p4.title) else emptyList()
+            val titleCandidates = collectHtmlTitleCandidates(html, pref)
+            val title = titleCandidates.firstOrNull() ?: "网页视频"
             val seriesInfo = extractGenericSeries(html, finalUrl, title)
 
-            extractPlayerAaaa(html, finalUrl)?.let { p4 ->
-                val finalTitle = p4.title.ifBlank { title.substringBefore(" - ").trim() }
-                val refinedSeries = if (seriesInfo != null && p4.title.isNotBlank()) seriesInfo.copy(seriesTitle = p4.title) else seriesInfo
-                return ParseResult(true, finalTitle, p4.url, mediaType = p4.mediaType, resolution = "高清", coverUrl = p4.coverUrl, headers = p4.headers, series = refinedSeries)
+            p4?.let {
+                val finalTitle = it.title.ifBlank { title }
+                val refinedSeries = if (seriesInfo != null && it.title.isNotBlank()) seriesInfo.copy(seriesTitle = it.title) else seriesInfo
+                return ParseResult(true, finalTitle, it.url, mediaType = it.mediaType, resolution = "高清", coverUrl = it.coverUrl, headers = it.headers, series = refinedSeries, titleCandidates = titleCandidates)
             }
 
             decodeEmbeddedEvPayload(html, finalUrl)?.let { ev ->
-                return ParseResult(true, title.substringBefore(" - ").trim(), ev.url, mediaType = ev.mediaType, resolution = "高清", headers = ev.headers, series = seriesInfo)
+                return ParseResult(true, title, ev.url, mediaType = ev.mediaType, resolution = "高清", headers = ev.headers, series = seriesInfo, titleCandidates = titleCandidates)
             }
 
             val mM3u8 = Regex("[\"'](https?://[^\"'<>\\s]+\\.m3u8(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
             if (mM3u8 != null) {
-                return ParseResult(true, title, mM3u8.groupValues[1], mediaType = "m3u8", resolution = "自适应", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo)
+                return ParseResult(true, title, mM3u8.groupValues[1], mediaType = "m3u8", resolution = "自适应", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = titleCandidates)
             }
 
             val mVid = Regex("<(?:video|source)[^>]+(?:src|data-src)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)
                 ?: Regex("property=[\"']og:video(?::url|:secure_url)?[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)
                 ?: Regex("[\"'](https?://[^\"'<>\\s]+\\.(?:mp4|webm|mkv)(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
             if (mVid != null) {
-                return ParseResult(true, title, mVid.groupValues[1], mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo)
+                return ParseResult(true, title, mVid.groupValues[1], mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = titleCandidates)
             }
 
             val mAud = Regex("<audio[^>]+src=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)
                 ?: Regex("[\"'](https?://[^\"'<>\\s]+\\.(?:mp3|m4a|aac|flac)(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
             if (mAud != null) {
-                return ParseResult(true, title, mAud.groupValues[1], mediaType = "audio", resolution = "高音质", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo)
+                return ParseResult(true, title, mAud.groupValues[1], mediaType = "audio", resolution = "高音质", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = titleCandidates)
             }
 
             val mSapi = Regex("var\\s+streamApi\\s*=\\s*[\"']([^\"']+)[\"']").find(html)
@@ -735,13 +813,13 @@ object VideoParser {
                         if (sUrl.startsWith("http")) {
                             val uType = first.optString("urlType").lowercase()
                             val mType = if (uType == "m3u8" || sUrl.lowercase().contains(".m3u8") || sUrl.lowercase().contains("/api/hls/")) "m3u8" else "video"
-                            return ParseResult(true, title, sUrl, mediaType = mType, resolution = "高清", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo)
+                            return ParseResult(true, title, sUrl, mediaType = mType, resolution = "高清", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = titleCandidates)
                         }
                     }
                 } catch (_: Exception) {}
             }
 
-            ParseResult(false, title = title, series = seriesInfo, error = if (seriesInfo != null) "已识别合集共 ${seriesInfo.total} 集，可选集批量爬取！" else "该网页通过 JS 动态加载加密流，点击「在内置浏览器中打开」播放即可自动嗅探捕获！")
+            ParseResult(false, title = title, series = seriesInfo, titleCandidates = titleCandidates, error = if (seriesInfo != null) "已识别合集共 ${seriesInfo.total} 集，可选集批量爬取！" else "该网页通过 JS 动态加载加密流，点击「在内置浏览器中打开」播放即可自动嗅探捕获！")
         } catch (e: Exception) {
             ParseResult(false, error = "网页请求失败: ${e.message}")
         }

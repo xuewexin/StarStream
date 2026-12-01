@@ -120,15 +120,27 @@
         android:padding="14dp"
         android:visibility="gone">
 
-        <TextView
-            android:id="@+id/tv_res_title"
+        <EditText
+            android:id="@+id/et_res_title"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:maxLines="2"
+            android:background="@drawable/bg_input"
+            android:hint="提取视频标题（可直接编辑）"
+            android:inputType="text"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="8dp"
             android:textColor="@color/text_primary"
-            android:textSize="14sp"
+            android:textColorHint="@color/text_muted"
+            android:textSize="13.5sp"
             android:textStyle="bold" />
+
+        <Spinner
+            android:id="@+id/spinner_res_title_cands"
+            android:layout_width="match_parent"
+            android:layout_height="36dp"
+            android:layout_marginTop="6dp"
+            android:background="@drawable/bg_input"
+            android:visibility="gone" />
 
         <TextView
             android:id="@+id/tv_res_meta"

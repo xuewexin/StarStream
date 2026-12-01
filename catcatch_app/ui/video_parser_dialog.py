@@ -199,6 +199,20 @@ class VideoParserDialog(QDialog):
         title_row.addWidget(self.title_edit, 1)
         info_col.addLayout(title_row)
 
+        self.title_cand_row = QFrame()
+        cand_row_lay = QHBoxLayout(self.title_cand_row)
+        cand_row_lay.setContentsMargins(0, 0, 0, 0)
+        cand_row_lay.setSpacing(6)
+        cand_lbl = QLabel("备选标题:")
+        cand_lbl.setStyleSheet(f"color: {th['text_muted']}; font-size: 11px;")
+        self.title_cand_combo = QComboBox()
+        self.title_cand_combo.setToolTip("从网页抓取的其他候选标题中快速切换（仍可直接在上方文本框修改）")
+        self.title_cand_combo.currentIndexChanged.connect(self._on_title_cand_picked)
+        cand_row_lay.addWidget(cand_lbl)
+        cand_row_lay.addWidget(self.title_cand_combo, 1)
+        self.title_cand_row.hide()
+        info_col.addWidget(self.title_cand_row)
+
         url_row = QHBoxLayout()
         url_row.addWidget(QLabel(t("vp_field_url")))
         self.url_display = QLineEdit()
@@ -364,12 +378,35 @@ class VideoParserDialog(QDialog):
         self._parse_thread.failed.connect(self._on_parse_failed)
         self._parse_thread.start()
 
+    def _on_title_cand_picked(self, idx: int):
+        if idx < 0:
+            return
+        val = self.title_cand_combo.itemData(idx)
+        if val:
+            self.title_edit.setText(val)
+
     def _on_parse_success(self, res):
         self.parse_btn.setEnabled(True)
         self.pbar.hide()
         self._current_result = res
 
-        self.title_edit.setText(res.get("title", ""))
+        best_title = res.get("title", "")
+        self.title_edit.setText(best_title)
+        cands = list(res.get("title_candidates") or [])
+        if best_title and best_title not in cands:
+            cands.insert(0, best_title)
+        self.title_cand_combo.blockSignals(True)
+        self.title_cand_combo.clear()
+        if len(cands) > 1:
+            for i, c in enumerate(cands):
+                label = f"★ 默认推荐: {c}" if i == 0 else f"备选 {i}: {c}"
+                self.title_cand_combo.addItem(label, c)
+            self.title_cand_combo.setCurrentIndex(0)
+            self.title_cand_row.show()
+        else:
+            self.title_cand_row.hide()
+        self.title_cand_combo.blockSignals(False)
+
         self.url_display.setText(res.get("url", ""))
 
         # 平台识别

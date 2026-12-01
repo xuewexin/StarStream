@@ -33,7 +33,8 @@ class ParserActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var btnBrowserFallback: Button
     private lateinit var cardSingle: View
-    private lateinit var tvResTitle: TextView
+    private lateinit var etResTitle: EditText
+    private lateinit var spinnerTitleCands: Spinner
     private lateinit var tvResMeta: TextView
     private lateinit var cardSeries: View
     private lateinit var tvSeriesTitle: TextView
@@ -64,7 +65,8 @@ class ParserActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tv_parse_status)
         btnBrowserFallback = findViewById(R.id.btn_open_browser_fallback)
         cardSingle = findViewById(R.id.card_single_result)
-        tvResTitle = findViewById(R.id.tv_res_title)
+        etResTitle = findViewById(R.id.et_res_title)
+        spinnerTitleCands = findViewById(R.id.spinner_res_title_cands)
         tvResMeta = findViewById(R.id.tv_res_meta)
         cardSeries = findViewById(R.id.card_series_result)
         tvSeriesTitle = findViewById(R.id.tv_series_title)
@@ -91,9 +93,10 @@ class ParserActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btn_download_single).setOnClickListener {
             val r = currentResult ?: return@setOnClickListener
+            val chosenTitle = etResTitle.text.toString().trim().ifBlank { r.title.ifBlank { "video" } }
             val task = DownloadTask(
                 id = UUID.randomUUID().toString().take(8),
-                title = r.title.ifBlank { "video" },
+                title = chosenTitle,
                 url = r.url,
                 audioUrl = r.audioUrl,
                 pageUrl = lastParsedUrl,
@@ -216,7 +219,29 @@ class ParserActivity : AppCompatActivity() {
             }
             if (res.url.isNotBlank()) {
                 cardSingle.visibility = View.VISIBLE
-                tvResTitle.text = res.title.ifBlank { "提取视频" }
+                val defaultTitle = res.title.ifBlank { res.titleCandidates.firstOrNull() ?: "提取视频" }
+                etResTitle.setText(defaultTitle)
+                val cands = mutableListOf<String>()
+                if (defaultTitle.isNotBlank()) cands.add(defaultTitle)
+                res.titleCandidates.forEach { c -> if (c.isNotBlank() && !cands.contains(c)) cands.add(c) }
+                if (cands.size > 1) {
+                    val labels = cands.mapIndexed { idx, c -> if (idx == 0) "★ 默认推荐: $c" else "备选 $idx: $c" }
+                    spinnerTitleCands.adapter = ArrayAdapter(this@ParserActivity, android.R.layout.simple_spinner_dropdown_item, labels)
+                    var initSkipped = false
+                    spinnerTitleCands.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                        override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                            if (!initSkipped) {
+                                initSkipped = true
+                                return
+                            }
+                            cands.getOrNull(pos)?.let { etResTitle.setText(it) }
+                        }
+                        override fun onNothingSelected(parent: AdapterView<*>?) {}
+                    }
+                    spinnerTitleCands.visibility = View.VISIBLE
+                } else {
+                    spinnerTitleCands.visibility = View.GONE
+                }
                 val audioTag = if (res.audioUrl.isNotBlank()) " · FFmpeg 音画双流混流" else ""
                 tvResMeta.text = "${res.mediaType.uppercase()} · ${res.resolution.ifBlank { "高清" }}$audioTag"
             }
@@ -233,6 +258,7 @@ class ParserActivity : AppCompatActivity() {
         var foundAudioUrl = ""
         var foundMediaType = "video"
         var foundTitle = fallbackTitle
+        val foundTitleCandidates = mutableListOf<String>()
 
         val ua = if (targetUrl.contains("douyin.com") || targetUrl.contains("iesdouyin.com")) {
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
@@ -292,7 +318,8 @@ class ParserActivity : AppCompatActivity() {
                         audioUrl = foundAudioUrl,
                         mediaType = foundMediaType,
                         resolution = "高清",
-                        headers = hdrs
+                        headers = hdrs,
+                        titleCandidates = foundTitleCandidates.toList()
                     )
                 )
             }
@@ -302,6 +329,22 @@ class ParserActivity : AppCompatActivity() {
             @JavascriptInterface
             fun onMediaFound(url: String, mediaType: String, title: String, pageUrl: String, durationSec: Int, resolution: String) {
                 handleHit(url, mediaType, title)
+            }
+
+            @JavascriptInterface
+            fun onTitleCandidatesFound(candidatesJson: String, pageUrl: String) {
+                try {
+                    val arr = org.json.JSONArray(candidatesJson)
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotEmpty() && !foundTitleCandidates.contains(s)) {
+                            foundTitleCandidates.add(s)
+                        }
+                    }
+                    if (foundTitle.isBlank() && foundTitleCandidates.isNotEmpty()) {
+                        foundTitle = foundTitleCandidates[0]
+                    }
+                } catch (_: Throwable) {}
             }
         }, "StarStreamBridge")
 

@@ -86,8 +86,13 @@ class NewTaskDialog(QDialog):
         name_label = QLabel(t("nt_filename"))
         self.name_edit = QLineEdit(initial_title)
         self.name_edit.setPlaceholderText(t("nt_filename_placeholder"))
+        self.name_cand_combo = QComboBox()
+        self.name_cand_combo.setToolTip("从网页抓取到的其他备选标题中快速切换")
+        self.name_cand_combo.currentIndexChanged.connect(self._on_name_cand_picked)
+        self.name_cand_combo.hide()
         name_layout.addWidget(name_label)
         name_layout.addWidget(self.name_edit)
+        name_layout.addWidget(self.name_cand_combo)
         row2.addLayout(name_layout, 3)
 
         type_layout = QVBoxLayout()
@@ -212,6 +217,13 @@ class NewTaskDialog(QDialog):
         self._parse_worker.failed.connect(self._on_parse_failed)
         self._parse_worker.start()
 
+    def _on_name_cand_picked(self, idx: int):
+        if idx < 0:
+            return
+        val = self.name_cand_combo.itemData(idx)
+        if val:
+            self.name_edit.setText(val)
+
     def _on_parse_success(self, res):
         self.parse_btn.setEnabled(True)
         self.url_edit.setText(res.get("url", ""))
@@ -220,6 +232,20 @@ class NewTaskDialog(QDialog):
         title = res.get("title", "")
         if title:
             self.name_edit.setText(title)
+        cands = list(res.get("title_candidates") or [])
+        if title and title not in cands:
+            cands.insert(0, title)
+        self.name_cand_combo.blockSignals(True)
+        self.name_cand_combo.clear()
+        if len(cands) > 1:
+            for i, c in enumerate(cands):
+                lbl = f"★ 默认推荐: {c}" if i == 0 else f"备选 {i}: {c}"
+                self.name_cand_combo.addItem(lbl, c)
+            self.name_cand_combo.setCurrentIndex(0)
+            self.name_cand_combo.show()
+        else:
+            self.name_cand_combo.hide()
+        self.name_cand_combo.blockSignals(False)
 
         mtype = res.get("media_type", "video")
         if mtype == "m3u8":

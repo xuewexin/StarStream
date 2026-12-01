@@ -376,6 +376,12 @@ object TaskManager {
     @Synchronized
     fun addTask(context: Context, task: DownloadTask, autoStart: Boolean = true): DownloadTask {
         ensureInit(context)
+        val activeDup = tasks.find {
+            it.url == task.url &&
+                it.audioUrl == task.audioUrl &&
+                it.status in listOf(TaskStatus.WAITING, TaskStatus.DOWNLOADING, TaskStatus.MUXING)
+        }
+        if (activeDup != null) return activeDup
         tasks.add(0, task)
         notifyChanged()
         if (autoStart) startTask(context, task.id)

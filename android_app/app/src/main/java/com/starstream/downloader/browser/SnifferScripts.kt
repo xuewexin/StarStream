@@ -42,8 +42,89 @@ object SnifferScripts {
 
               function isGenericPageTitle(titleStr) {
                 const s = (titleStr || '').trim();
-                if (!s || /^(video|untitled)$/i.test(s)) return true;
+                if (!s || /^(video|untitled|index|dplayer|ckplayer|artplayer|xgplayer|aliplayer|player|播放器|视频播放|无标题|首页)$/i.test(s)) return true;
                 return /^[^\-—|]{1,12}\s*[-—|]\s*(记录美好生活|首页|推荐|发现|精选|热门)${'$'}/.test(s);
+              }
+
+              function cleanCandidateText(raw) {
+                if (!raw) return '';
+                let s = String(raw).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+                s = s.replace(/\s*[-_—|]\s*(DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\s*${'$'}/i, '');
+                s = s.replace(/\s*[-_—|]\s*(在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*${'$'}/i, '').trim();
+                if (s.length > 110) s = s.slice(0, 108).trim();
+                return s;
+              }
+
+              function collectTitleCandidates() {
+                const cands = [];
+                const seen = new Set();
+                function push(raw, splitSuffix) {
+                  if (!raw) return;
+                  let s = String(raw).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+                  if (s.length < 2) return;
+                  if (s.length > 110) s = s.slice(0, 108).trim();
+                  if (isGenericPageTitle(s)) return;
+                  if (splitSuffix) {
+                    const cleaned = cleanCandidateText(s);
+                    const seg = (cleaned || s).split(/\s*(?:\||—|–| - | _ )\s*/)[0].trim();
+                    if (seg && seg.length >= 2 && seg.length < s.length && !isGenericPageTitle(seg) && !seen.has(seg.toLowerCase())) {
+                      seen.add(seg.toLowerCase());
+                      cands.push(seg);
+                    }
+                    if (cleaned && cleaned.length >= 2 && !isGenericPageTitle(cleaned) && !seen.has(cleaned.toLowerCase())) {
+                      seen.add(cleaned.toLowerCase());
+                      cands.push(cleaned);
+                    }
+                  }
+                  const k = s.toLowerCase();
+                  if (!seen.has(k)) { seen.add(k); cands.push(s); }
+                }
+                push(pickActiveVideoTitle(), false);
+                document.querySelectorAll('video').forEach(function(v, i) {
+                  if (i < 3) {
+                    push(v.getAttribute('title'), true);
+                    push(v.getAttribute('aria-label'), true);
+                    push(v.getAttribute('data-title'), true);
+                  }
+                });
+                ['meta[property="og:title"]', 'meta[name="twitter:title"]', 'meta[itemprop="name"]', 'meta[name="title"]'].forEach(function(sel) {
+                  try {
+                    const el = document.querySelector(sel);
+                    if (el) push(el.getAttribute('content'), true);
+                  } catch (e) {}
+                });
+                try {
+                  document.querySelectorAll('script[type="application/ld+json"]').forEach(function(sc, idx) {
+                    if (idx > 3) return;
+                    try {
+                      const obj = JSON.parse((sc.textContent || '').trim());
+                      (Array.isArray(obj) ? obj : [obj]).forEach(function(o) {
+                        if (o && typeof o === 'object') {
+                          push(o.headline, true);
+                          push(o.name, true);
+                        }
+                      });
+                    } catch (e) {}
+                  });
+                } catch (e) {}
+                try {
+                  document.querySelectorAll('h1, h2, .video-title, h1.tit, .vod_name, .detail-title, .entry-title, .post-title').forEach(function(el, idx) {
+                    if (idx < 6) push(el.textContent, true);
+                  });
+                } catch (e) {}
+                push(cleanCandidateText(document.title || ''), true);
+                push(document.title || '', false);
+                return cands.slice(0, 12);
+              }
+
+              function syncTitleCandidates() {
+                try {
+                  const cands = collectTitleCandidates();
+                  if (cands.length > 0 && window.StarStreamBridge && window.StarStreamBridge.onTitleCandidatesFound) {
+                    window.StarStreamBridge.onTitleCandidatesFound(JSON.stringify(cands), window.location.href);
+                  }
+                  return cands;
+                } catch (e) { return []; }
               }
 
               function cleanFeedTitle(raw) {
@@ -113,9 +194,9 @@ object SnifferScripts {
                   const resolvedType = mediaType || (matchedAudio ? 'audio' : '');
                   const finalDur = durSec || (isVid ? lastDomDur : 0);
                   const finalRes = resStr || (isVid ? lastDomRes : '');
+                  const cands = syncTitleCandidates();
                   const rawDocTitle = document.title || '';
-                  const feedTitle = pickActiveVideoTitle();
-                  const bestTitle = (feedTitle && (isGenericPageTitle(rawDocTitle) || feedTitle.length >= 3)) ? feedTitle : rawDocTitle;
+                  const bestTitle = cands[0] || rawDocTitle;
                   try {
                     window.StarStreamBridge.onMediaFound(
                       absUrl,
@@ -167,6 +248,7 @@ object SnifferScripts {
                 try { report(url, '', 0, ''); } catch (e) {}
                 return origOpen.apply(this, arguments);
               };
+              syncTitleCandidates();
               scanDomMedia();
               setInterval(scanDomMedia, 1800);
             })();

@@ -7,6 +7,7 @@ CatCatch Downloader - Universal Web Video Parser Engine (全网视频一键提�
 import os
 import re
 import json
+import html as html_lib
 import time
 import threading
 import urllib.parse
@@ -1143,6 +1144,104 @@ def _fetch_with_proxy_fallback(session, url: str, timeout: int = 10):
         raise first_err
 
 
+_GENERIC_TITLE_RE = re.compile(
+    r"^(?:dplayer|ckplayer|artplayer|xgplayer|aliplayer|player|video|iframe|play|mp4|m3u8|media|播放器|视频播放|全屏视频播放器|无标题|untitled|index|default|首页|在线网络视频)$",
+    re.I,
+)
+
+
+def _collect_html_title_candidates(html_text: str, page_url: str = "", preferred_titles=None) -> list:
+    """从网页 HTML 多维度抓取并去重排序相关标题（首选最可能是正片标题，保留其余供用户切换）"""
+    cands = []
+    seen = set()
+
+    def push(raw: str, split_suffix: bool = True):
+        if not raw or not isinstance(raw, str):
+            return
+        s = html_lib.unescape(raw)
+        s = re.sub(r"<[^>]+>", " ", s)
+        s = re.sub(r"[\r\n\t]+", " ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        if not s or len(s) < 2:
+            return
+        if len(s) > 120:
+            s = s[:118].strip()
+        if _GENERIC_TITLE_RE.match(s):
+            return
+        if split_suffix:
+            cleaned = re.sub(r"\s*[-_—|]\s*(?:DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\s*$", "", s, flags=re.I)
+            cleaned = re.sub(r"\s*[-_—|]\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$", "", cleaned, flags=re.I).strip()
+            first_seg = re.split(r"\s*(?:\||—|–| - | _ )\s*", cleaned or s)[0].strip()
+            if first_seg and 2 <= len(first_seg) < len(s) and not _GENERIC_TITLE_RE.match(first_seg) and first_seg.lower() not in seen:
+                seen.add(first_seg.lower())
+                cands.append(first_seg)
+            if cleaned and len(cleaned) >= 2 and not _GENERIC_TITLE_RE.match(cleaned) and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                cands.append(cleaned)
+        key = s.lower()
+        if key not in seen:
+            seen.add(key)
+            cands.append(s)
+
+    for pt in (preferred_titles or []):
+        push(pt, split_suffix=True)
+
+    if html_text:
+        # 1. Meta 标签 (og:title, twitter:title, itemprop=name, name=title)
+        for attr_key in ("og:title", "twitter:title", "name", "title"):
+            for pat in (
+                rf'<meta[^>]+(?:property|name|itemprop)=["\']{re.escape(attr_key)}["\'][^>]+content=["\']([^"\']+)["\']',
+                rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name|itemprop)=["\']{re.escape(attr_key)}["\']',
+            ):
+                for m in re.finditer(pat, html_text, re.I):
+                    push(m.group(1), split_suffix=True)
+
+        # 2. JSON-LD 结构化数据
+        for m in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html_text, re.I | re.S):
+            raw_json = m.group(1).strip()
+            if not raw_json or len(raw_json) > 50000:
+                continue
+            try:
+                obj = json.loads(raw_json)
+                items = obj if isinstance(obj, list) else [obj]
+                for it in items:
+                    if isinstance(it, dict):
+                        push(str(it.get("headline") or ""), split_suffix=True)
+                        push(str(it.get("name") or ""), split_suffix=True)
+            except Exception:
+                pass
+
+        # 3. 页面 H1 / H2 及常见视频标题容器
+        for pat in (
+            r'<h1\b[^>]*>(.*?)</h1>',
+            r'<h2\b[^>]*>(.*?)</h2>',
+            r'<(?:div|span|p)[^>]+class=["\'][^"\']*(?:video[-_]?title|vod[-_]?name|detail[-_]?title|post[-_]?title|entry[-_]?title)[^"\']*["\'][^>]*>(.*?)</(?:div|span|p)>',
+        ):
+            for idx, m in enumerate(re.finditer(pat, html_text, re.I | re.S)):
+                if idx >= 6:
+                    break
+                push(m.group(1), split_suffix=True)
+
+        # 4. <title> 标签（清洗版优先 + 原始完整版保留备选）
+        m_title = re.search(r'<title[^>]*>(.*?)</title>', html_text, re.I | re.S)
+        if m_title:
+            push(m_title.group(1), split_suffix=True)
+
+        # 5. 短 meta description 首句作为最后参考
+        for pat in (
+            r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']description["\']',
+        ):
+            m_desc = re.search(pat, html_text, re.I)
+            if m_desc:
+                first_line = re.split(r"[。！？\n]", m_desc.group(1).strip())[0].strip()
+                if 4 <= len(first_line) <= 60:
+                    push(first_line, split_suffix=False)
+                break
+
+    return cands[:12]
+
+
 def _parse_generic_web(url, session):
     """通用网页 HTML5 视频、Base64脱壳、MacCMS播放器、ev 加密流及同系列选集探测"""
     try:
@@ -1150,20 +1249,21 @@ def _parse_generic_web(url, session):
         html = _unwrap_base64_document_write(resp.text)
         final_page_url = resp.url or url
 
-        m_title = re.search(r'<title>([^<]+)</title>', html, re.I)
-        title = m_title.group(1).strip() if m_title else "在线网络视频"
-        title = re.sub(r'[\r\n\t]+', ' ', title).strip()
+        p4_info = _extract_player_aaaa(html, final_page_url)
+        preferred = [p4_info.get("title")] if (p4_info and p4_info.get("title")) else []
+        title_candidates = _collect_html_title_candidates(html, final_page_url, preferred_titles=preferred)
+        title = title_candidates[0] if title_candidates else "在线网络视频"
 
         series_info = _extract_generic_series(html, final_page_url, title)
 
         # 0. 提取嵌入的 MacCMS player_aaaa={...}
-        p4_info = _extract_player_aaaa(html, final_page_url)
         if p4_info and p4_info.get("url"):
             if p4_info.get("title") and series_info:
                 series_info["series_title"] = p4_info["title"]
             return {
                 "success": True,
-                "title": p4_info.get("title") or title.split(" - ")[0].strip() or title,
+                "title": p4_info.get("title") or title,
+                "title_candidates": title_candidates,
                 "url": p4_info["url"],
                 "media_type": p4_info["media_type"],
                 "duration": 0,
@@ -1187,7 +1287,8 @@ def _parse_generic_web(url, session):
                     pass
             return {
                 "success": True,
-                "title": title.split(" - ")[0].strip() or title,
+                "title": title,
+                "title_candidates": title_candidates,
                 "url": ev_info["url"],
                 "media_type": ev_info["media_type"],
                 "duration": dur_val,
@@ -1204,6 +1305,7 @@ def _parse_generic_web(url, session):
             return {
                 "success": True,
                 "title": title,
+                "title_candidates": title_candidates,
                 "url": m_m3u8.group(1),
                 "media_type": "m3u8",
                 "duration": 0,
@@ -1225,6 +1327,7 @@ def _parse_generic_web(url, session):
             return {
                 "success": True,
                 "title": title,
+                "title_candidates": title_candidates,
                 "url": m_video.group(1),
                 "media_type": "video",
                 "duration": 0,
@@ -1240,6 +1343,7 @@ def _parse_generic_web(url, session):
             return {
                 "success": True,
                 "title": title,
+                "title_candidates": title_candidates,
                 "url": m_audio.group(1),
                 "media_type": "audio",
                 "duration": 0,
@@ -1273,6 +1377,7 @@ def _parse_generic_web(url, session):
                         return {
                             "success": True,
                             "title": title,
+                            "title_candidates": title_candidates,
                             "url": s_url,
                             "media_type": m_type,
                             "duration": 0,
@@ -1288,6 +1393,7 @@ def _parse_generic_web(url, session):
         return {
             "success": False,
             "title": title,
+            "title_candidates": title_candidates,
             "url": "",
             "series": series_info,
             "used_proxy": used_proxy,

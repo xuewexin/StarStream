@@ -321,18 +321,27 @@ async function captureMediaRequest(details, respInfo) {
     } catch (e) {}
   }
 
-  if (tabId > 0 && (!pageTitle || isGenericSiteTitle(pageTitle))) {
+  let titleCandidates = Array.isArray(details.titleCandidates) ? details.titleCandidates.filter(Boolean) : [];
+  if (tabId > 0 && (!pageTitle || isGenericSiteTitle(pageTitle) || titleCandidates.length === 0)) {
     try {
       const titleRes = await new Promise((resolve) => {
         chrome.tabs.sendMessage(tabId, { action: "GET_ACTIVE_VIDEO_TITLE" }, (res) => {
-          if (chrome.runtime.lastError || !res) resolve("");
-          else resolve(res.title || "");
+          if (chrome.runtime.lastError || !res) resolve(null);
+          else resolve(res);
         });
       });
-      if (titleRes && !isGenericSiteTitle(titleRes)) {
-        pageTitle = titleRes;
+      if (titleRes) {
+        if (Array.isArray(titleRes.candidates) && titleRes.candidates.length > 0 && titleCandidates.length === 0) {
+          titleCandidates = titleRes.candidates;
+        }
+        if (titleRes.title && !isGenericSiteTitle(titleRes.title) && (!pageTitle || isGenericSiteTitle(pageTitle))) {
+          pageTitle = titleRes.title;
+        }
       }
     } catch (e) {}
+  }
+  if (pageTitle && !isGenericSiteTitle(pageTitle) && !titleCandidates.includes(pageTitle)) {
+    titleCandidates = [pageTitle, ...titleCandidates].slice(0, 12);
   }
 
   // 提取请求头
@@ -532,6 +541,7 @@ async function captureMediaRequest(details, respInfo) {
     audioUrl: details.audioUrl || "",
     tabId: tabId,
     pageTitle: pageTitle,
+    titleCandidates: titleCandidates,
     pageUrl: pageUrl,
     mediaType: mediaType,
     referer: referer,
@@ -632,6 +642,13 @@ async function insertIntoStorage(entry) {
       if (!old.pageTitle || old.pageTitle.includes("未命名") || old.pageTitle === "B站视频" || isGenericSiteTitle(old.pageTitle) || entry.sourceType === "event_play") {
         old.pageTitle = entry.pageTitle;
       }
+    }
+    if (Array.isArray(entry.titleCandidates) && entry.titleCandidates.length > 0) {
+      const merged = [...(Array.isArray(old.titleCandidates) ? old.titleCandidates : [])];
+      entry.titleCandidates.forEach((c) => {
+        if (c && !merged.includes(c)) merged.push(c);
+      });
+      old.titleCandidates = merged.slice(0, 12);
     }
     if (entry.resolution && (!old.resolution || old.resolution === "720P")) {
       old.resolution = entry.resolution;
@@ -1040,6 +1057,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           url: req.data.url,
           audioUrl: req.data.audioUrl || "",
           pageTitle: req.data.title || "",
+          titleCandidates: Array.isArray(req.data.titleCandidates) ? req.data.titleCandidates : [],
           pageUrl: req.data.pageUrl || "",
           mediaType: req.data.mediaType || "",
           tabId: sender.tab ? sender.tab.id : -1,

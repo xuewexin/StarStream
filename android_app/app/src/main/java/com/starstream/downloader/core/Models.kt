@@ -43,6 +43,7 @@ data class SniffedMedia(
     var codecHint: String = "",
     val pageUrl: String = "",
     val headers: MutableMap<String, String> = mutableMapOf(),
+    val titleCandidates: MutableList<String> = mutableListOf(),
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -80,6 +81,7 @@ data class ParseResult(
     val coverUrl: String = "",
     val headers: MutableMap<String, String> = mutableMapOf(),
     val series: SeriesInfo? = null,
+    val titleCandidates: List<String> = emptyList(),
     val error: String = ""
 )
 

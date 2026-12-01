@@ -45,7 +45,8 @@ class BrowserActivity : AppCompatActivity() {
         @Volatile var currentTitle: String = "新标签页",
         var isStartPage: Boolean = true,
         val sniffedList: CopyOnWriteArrayList<SniffedMedia> = CopyOnWriteArrayList(),
-        val seenKeys: MutableSet<String> = mutableSetOf()
+        val seenKeys: MutableSet<String> = mutableSetOf(),
+        val titleCandidates: CopyOnWriteArrayList<String> = CopyOnWriteArrayList()
     )
 
     private lateinit var drawerLayout: DrawerLayout
@@ -472,6 +473,29 @@ class BrowserActivity : AppCompatActivity() {
             ) {
                 recordCandidate(tab, url, mediaType, title, pageUrl, durationSec, resolution, 0L)
             }
+
+            @JavascriptInterface
+            fun onTitleCandidatesFound(candidatesJson: String, pageUrl: String) {
+                try {
+                    val arr = org.json.JSONArray(candidatesJson)
+                    val parsed = mutableListOf<String>()
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotEmpty() && !parsed.contains(s)) parsed.add(s)
+                    }
+                    if (parsed.isNotEmpty()) {
+                        tab.titleCandidates.clear()
+                        tab.titleCandidates.addAll(parsed.take(12))
+                        tab.sniffedList.forEach { item ->
+                            if (pageUrl.isBlank() || item.pageUrl.isBlank() || item.pageUrl == pageUrl) {
+                                parsed.forEach { c ->
+                                    if (!item.titleCandidates.contains(c)) item.titleCandidates.add(c)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
         }, "StarStreamBridge")
 
         wv.setDownloadListener { url, _, contentDisposition, mimetype, contentLength ->
@@ -520,6 +544,7 @@ class BrowserActivity : AppCompatActivity() {
                     updateBookmarkIcon(safeUrl)
                 }
                 tab.sniffedList.clear()
+                tab.titleCandidates.clear()
                 synchronized(tab.seenKeys) { tab.seenKeys.clear() }
                 if (currentTab() === tab) updateSniffBadge()
             }
@@ -1224,12 +1249,20 @@ class BrowserActivity : AppCompatActivity() {
             }
         }
 
-        val cleanTitle = pageTitle.ifBlank { "网页捕获媒体" }
+        val bestFromTab = tab.titleCandidates.firstOrNull().orEmpty()
+        val cleanTitle = when {
+            pageTitle.isNotBlank() && !Regex("^(video|untitled|index|dplayer|ckplayer|artplayer|xgplayer|网页捕获媒体)$", RegexOption.IGNORE_CASE).matches(pageTitle.trim()) -> pageTitle
+            bestFromTab.isNotBlank() -> bestFromTab
+            else -> pageTitle.ifBlank { "网页捕获媒体" }
+        }
         val displayTitle = when {
             pairedAudio.isNotBlank() && !cleanTitle.startsWith("[音画合一]") -> "[音画合一] $cleanTitle"
             isAudio -> "[独立音频] $cleanTitle"
             else -> cleanTitle
         }
+        val itemCands = mutableListOf<String>()
+        if (cleanTitle.isNotBlank() && cleanTitle != "网页捕获媒体") itemCands.add(cleanTitle)
+        tab.titleCandidates.forEach { c -> if (c.isNotBlank() && !itemCands.contains(c)) itemCands.add(c) }
 
         val item = SniffedMedia(
             id = UUID.randomUUID().toString().take(8),
@@ -1242,7 +1275,8 @@ class BrowserActivity : AppCompatActivity() {
             contentLength = contentLength,
             fileExt = fileExt,
             pageUrl = pageUrl,
-            headers = headers
+            headers = headers,
+            titleCandidates = itemCands.take(12).toMutableList()
         )
         if (isAudio) {
             tab.sniffedList.add(item)
@@ -1325,7 +1359,55 @@ class BrowserActivity : AppCompatActivity() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(getColor(R.color.bg_panel))
-            setPadding(44, 38, 44, 24)
+            setPadding(44, 34, 44, 24)
+        }
+
+        val etTitle = EditText(this).apply {
+            setText(item.title)
+            hint = "输入或修改保存标题..."
+            setTextColor(getColor(R.color.text_primary))
+            setHintTextColor(getColor(R.color.text_muted))
+            setBackgroundResource(R.drawable.bg_input)
+            setPadding(24, 18, 24, 18)
+            textSize = 13.5f
+        }
+        box.addView(TextView(this).apply {
+            text = "媒体标题 (可直接编辑或在下方切换网页候选标题)："
+            setTextColor(getColor(R.color.accent_cyan))
+            textSize = 11.5f
+            setPadding(0, 0, 0, 8)
+        })
+        box.addView(etTitle)
+
+        val candList = mutableListOf<String>()
+        if (item.title.isNotBlank()) candList.add(item.title)
+        item.titleCandidates.forEach { c -> if (c.isNotBlank() && !candList.contains(c)) candList.add(c) }
+        currentTab().titleCandidates.forEach { c -> if (c.isNotBlank() && !candList.contains(c)) candList.add(c) }
+        if (candList.size > 1) {
+            val labels = candList.mapIndexed { idx, c -> if (idx == 0) "★ 当前/推荐: $c" else "备选 $idx: $c" }
+            val spinner = Spinner(this).apply {
+                adapter = ArrayAdapter(this@BrowserActivity, android.R.layout.simple_spinner_dropdown_item, labels)
+                var initSkipped = false
+                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                        if (!initSkipped) {
+                            initSkipped = true
+                            return
+                        }
+                        val chosen = candList.getOrNull(pos) ?: return
+                        etTitle.setText(chosen)
+                        item.title = chosen
+                        onMetadataUpdated()
+                    }
+                    override fun onNothingSelected(parent: AdapterView<*>?) {}
+                }
+            }
+            box.addView(spinner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = 10
+                bottomMargin = 14
+            })
+        } else {
+            (etTitle.layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = 14
         }
 
         val typeName = when {
@@ -1371,11 +1453,21 @@ class BrowserActivity : AppCompatActivity() {
             .setTitle("资源详细信息")
             .setView(box)
             .setPositiveButton("立即下载") { _, _ ->
+                val edited = etTitle.text.toString().trim()
+                if (edited.isNotEmpty()) {
+                    item.title = edited
+                    onMetadataUpdated()
+                }
                 TaskManager.addFromSniffed(this, item)
                 Toast.makeText(this, "已加入下载队列: ${item.title}", Toast.LENGTH_SHORT).show()
                 finish()
             }
             .setNeutralButton(if (item.mediaType == "file") "复制链接" else "外部在线预览") { _, _ ->
+                val edited = etTitle.text.toString().trim()
+                if (edited.isNotEmpty()) {
+                    item.title = edited
+                    onMetadataUpdated()
+                }
                 if (item.mediaType == "file") {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     cm.setPrimaryClip(ClipData.newPlainText("url", item.url))
@@ -1384,7 +1476,13 @@ class BrowserActivity : AppCompatActivity() {
                     launchExternalPreview(item)
                 }
             }
-            .setNegativeButton("关闭", null)
+            .setNegativeButton("关闭") { _, _ ->
+                val edited = etTitle.text.toString().trim()
+                if (edited.isNotEmpty() && edited != item.title) {
+                    item.title = edited
+                    onMetadataUpdated()
+                }
+            }
             .create()
         dlg.show()
 
