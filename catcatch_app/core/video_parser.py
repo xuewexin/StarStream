@@ -1145,12 +1145,73 @@ def _fetch_with_proxy_fallback(session, url: str, timeout: int = 10):
 
 
 _GENERIC_TITLE_RE = re.compile(
-    r"^(?:dplayer|ckplayer|artplayer|xgplayer|aliplayer|player|video|iframe|play|mp4|m3u8|media|播放器|视频播放|全屏视频播放器|无标题|untitled|index|default|首页|在线网络视频)$",
+    r"^(?:dplayer|ckplayer|artplayer|xgplayer|aliplayer|player|video|iframe|play|mp4|m3u8|media|91porn|chinese\s+homemade\s+video|播放器|视频播放|全屏视频播放器|无标题|untitled|index|default|首页|在线网络视频)$",
     re.I,
 )
 
 
-def _collect_html_title_candidates(html_text: str, page_url: str = "", preferred_titles=None) -> list:
+def _clean_site_title_suffix(text: str) -> str:
+    s = html_lib.unescape(text or "")
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r"[\r\n\t]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s*[-_—|]\s*(?:DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\s*$", "", s, flags=re.I)
+    s = re.sub(r"\s*[-_—|]\s*(?:Chinese\s+homemade\s+video|91\s*Porn|91视频|国产自拍).*$", "", s, flags=re.I)
+    s = re.sub(r"\s*[-_—|]\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$", "", s, flags=re.I).strip()
+    return s
+
+
+def _extract_stream_context_titles(html_text: str, stream_url: str) -> list:
+    """在多视频页面中，根据流地址或文件名定位所属卡片/区块的专属标题，避免全部落到页面第一个标题。"""
+    if not html_text or not stream_url:
+        return []
+    from urllib.parse import urlparse
+    out = []
+    try:
+        parsed = urlparse(stream_url)
+        fname = (parsed.path or "").rstrip("/").split("/")[-1]
+        stem = re.sub(r"\.[a-z0-9]{1,6}$", "", fname, flags=re.I)
+        tokens = [stream_url]
+        if parsed.path and len(parsed.path) > 6:
+            tokens.append(parsed.path)
+        if len(stem) >= 6 and not re.match(r"^(?:index|playlist|master|video|stream|chunklist)$", stem, re.I):
+            tokens.append(stem)
+
+        for tk in tokens:
+            idx = html_text.find(tk)
+            if idx == -1:
+                continue
+            win_start = max(0, idx - 600)
+            win_end = min(len(html_text), idx + 600)
+            win = html_text[win_start:win_end]
+            local_pos = idx - win_start
+            lbrace = win.rfind("{", 0, local_pos)
+            rbrace = win.find("}", local_pos)
+            if lbrace != -1 and rbrace != -1 and (rbrace - lbrace) < 900:
+                win = win[lbrace:rbrace + 1]
+                local_pos -= lbrace
+            scored = []
+            for pat in (
+                r'["\'](?:title|video_title|vod_name|name|caption)["\']\s*:\s*["\']([^"\'\\]{2,120})["\']',
+                r'(?:title|aria-label|data-title|alt)=["\']([^"\']{2,120})["\']',
+                r'<h[1-5][^>]*>(.*?)</h[1-5]>',
+            ):
+                for m in re.finditer(pat, win, re.I | re.S):
+                    val = _clean_site_title_suffix(m.group(1))
+                    if val and len(val) >= 2 and not _GENERIC_TITLE_RE.match(val):
+                        scored.append((abs(m.start() - local_pos), val))
+            scored.sort(key=lambda x: x[0])
+            for _, val in scored:
+                if val not in out:
+                    out.append(val)
+            if out:
+                break
+    except Exception:
+        pass
+    return out[:4]
+
+
+def _collect_html_title_candidates(html_text: str, page_url: str = "", preferred_titles=None, target_stream_url: str = "") -> list:
     """从网页 HTML 多维度抓取并去重排序相关标题（首选最可能是正片标题，保留其余供用户切换）"""
     cands = []
     seen = set()
@@ -1169,8 +1230,7 @@ def _collect_html_title_candidates(html_text: str, page_url: str = "", preferred
         if _GENERIC_TITLE_RE.match(s):
             return
         if split_suffix:
-            cleaned = re.sub(r"\s*[-_—|]\s*(?:DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\s*$", "", s, flags=re.I)
-            cleaned = re.sub(r"\s*[-_—|]\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$", "", cleaned, flags=re.I).strip()
+            cleaned = _clean_site_title_suffix(s)
             first_seg = re.split(r"\s*(?:\||—|–| - | _ )\s*", cleaned or s)[0].strip()
             if first_seg and 2 <= len(first_seg) < len(s) and not _GENERIC_TITLE_RE.match(first_seg) and first_seg.lower() not in seen:
                 seen.add(first_seg.lower())
@@ -1183,10 +1243,25 @@ def _collect_html_title_candidates(html_text: str, page_url: str = "", preferred
             seen.add(key)
             cands.append(s)
 
+    if target_stream_url and html_text:
+        for st_title in _extract_stream_context_titles(html_text, target_stream_url):
+            push(st_title, split_suffix=True)
+
     for pt in (preferred_titles or []):
         push(pt, split_suffix=True)
 
     if html_text:
+        # 0. 高优站点视频详情标题容器 (如 91Porn #videodetails h4 / login_register_header)
+        for pat in (
+            r'<div[^>]+id=["\']videodetails["\'][^>]*>.*?<h4[^>]*>(.*?)</h4>',
+            r'<h4[^>]+class=["\'][^"\']*login_register_header[^"\']*["\'][^>]*>(.*?)</h4>',
+            r'<(?:div|span|p)[^>]+class=["\'][^"\']*(?:video[-_]?title|vod[-_]?name|detail[-_]?title|post[-_]?title|entry[-_]?title)[^"\']*["\'][^>]*>(.*?)</(?:div|span|p)>',
+        ):
+            for idx, m in enumerate(re.finditer(pat, html_text, re.I | re.S)):
+                if idx >= 4:
+                    break
+                push(m.group(1), split_suffix=True)
+
         # 1. Meta 标签 (og:title, twitter:title, itemprop=name, name=title)
         for attr_key in ("og:title", "twitter:title", "name", "title"):
             for pat in (
@@ -1211,11 +1286,11 @@ def _collect_html_title_candidates(html_text: str, page_url: str = "", preferred
             except Exception:
                 pass
 
-        # 3. 页面 H1 / H2 及常见视频标题容器
+        # 3. 页面 H1 / H2 / 独立 H4
         for pat in (
             r'<h1\b[^>]*>(.*?)</h1>',
             r'<h2\b[^>]*>(.*?)</h2>',
-            r'<(?:div|span|p)[^>]+class=["\'][^"\']*(?:video[-_]?title|vod[-_]?name|detail[-_]?title|post[-_]?title|entry[-_]?title)[^"\']*["\'][^>]*>(.*?)</(?:div|span|p)>',
+            r'<h4\b[^>]*>(.*?)</h4>',
         ):
             for idx, m in enumerate(re.finditer(pat, html_text, re.I | re.S)):
                 if idx >= 6:
@@ -1242,28 +1317,52 @@ def _collect_html_title_candidates(html_text: str, page_url: str = "", preferred
     return cands[:12]
 
 
+def _unescape_web_html(html: str) -> str:
+    """还原常见 JS/JSON 斜杠与 Unicode/URI 转义及 strencode2 显式编码字面量。"""
+    from urllib.parse import unquote
+    s = html or ""
+    if "strencode2(" in s:
+        def _dec_strencode(m):
+            inner = m.group(1)
+            try:
+                dec = unquote(inner)
+                if "<source" in dec or "<video" in dec or "http" in dec:
+                    return dec
+            except Exception:
+                pass
+            return inner
+        s = re.sub(r'strencode2\(\s*["\']([^"\']{20,4000})["\']', _dec_strencode, s)
+    s = s.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/").replace("\\u0026", "&")
+    return html_lib.unescape(s)
+
+
 def _parse_generic_web(url, session):
-    """通用网页 HTML5 视频、Base64脱壳、MacCMS播放器、ev 加密流及同系列选集探测"""
+    """通用网页 HTML5 视频、Base64脱壳、MacCMS播放器、ev 加密流、JS播放器及同系列选集探测"""
     try:
         resp, used_proxy = _fetch_with_proxy_fallback(session, url, timeout=10)
         html = _unwrap_base64_document_write(resp.text)
         final_page_url = resp.url or url
+        unescaped_html = _unescape_web_html(html)
 
         p4_info = _extract_player_aaaa(html, final_page_url)
         preferred = [p4_info.get("title")] if (p4_info and p4_info.get("title")) else []
-        title_candidates = _collect_html_title_candidates(html, final_page_url, preferred_titles=preferred)
-        title = title_candidates[0] if title_candidates else "在线网络视频"
 
+        def _build_titles(stream_u=""):
+            cands = _collect_html_title_candidates(html, final_page_url, preferred_titles=preferred, target_stream_url=stream_u)
+            return cands, (cands[0] if cands else "在线网络视频")
+
+        title_candidates, title = _build_titles("")
         series_info = _extract_generic_series(html, final_page_url, title)
 
         # 0. 提取嵌入的 MacCMS player_aaaa={...}
         if p4_info and p4_info.get("url"):
+            tc, t0 = _build_titles(p4_info["url"])
             if p4_info.get("title") and series_info:
                 series_info["series_title"] = p4_info["title"]
             return {
                 "success": True,
-                "title": p4_info.get("title") or title,
-                "title_candidates": title_candidates,
+                "title": p4_info.get("title") or t0,
+                "title_candidates": tc,
                 "url": p4_info["url"],
                 "media_type": p4_info["media_type"],
                 "duration": 0,
@@ -1278,6 +1377,7 @@ def _parse_generic_web(url, session):
         # 1. 提取嵌入的 ev:{d,k} 加密媒体地址 (TanStack/SPA 视频站点)
         ev_info = _decode_embedded_ev_payload(html, final_page_url)
         if ev_info and ev_info.get("url"):
+            tc, t0 = _build_titles(ev_info["url"])
             dur_val = 0
             m_dur = re.search(r'"duration"\s*:\s*"PT(\d+)S"|duration\s*:\s*([\d\.]+)', html)
             if m_dur:
@@ -1287,8 +1387,8 @@ def _parse_generic_web(url, session):
                     pass
             return {
                 "success": True,
-                "title": title,
-                "title_candidates": title_candidates,
+                "title": t0,
+                "title_candidates": tc,
                 "url": ev_info["url"],
                 "media_type": ev_info["media_type"],
                 "duration": dur_val,
@@ -1299,14 +1399,16 @@ def _parse_generic_web(url, session):
                 "error": ""
             }
 
-        # 2. 优先检索 M3U8 清单地址
-        m_m3u8 = re.search(r'["\'](https?://[^"\']+\.m3u8(?:\?[^"\']*)?)["\']', html, re.I)
+        # 2. 优先检索 M3U8 清单地址（支持转义 \/ 与脚本配置中的完整直链）
+        m_m3u8 = re.search(r'["\'](https?://[^"\'<>\s]+\.m3u8(?:\?[^"\'<>\s]*)?)["\']', unescaped_html, re.I)
         if m_m3u8:
+            su = m_m3u8.group(1)
+            tc, t0 = _build_titles(su)
             return {
                 "success": True,
-                "title": title,
-                "title_candidates": title_candidates,
-                "url": m_m3u8.group(1),
+                "title": t0,
+                "title_candidates": tc,
+                "url": su,
                 "media_type": "m3u8",
                 "duration": 0,
                 "resolution": "自适应",
@@ -1316,20 +1418,22 @@ def _parse_generic_web(url, session):
                 "error": ""
             }
 
-        # 3. 检索 HTML5 <video src="..."> 或 <source src="..."> 或音频标签
-        m_video = re.search(r'<video[^>]+src=["\'](https?://[^"\']+\.(?:mp4|webm|mkv)[^"\']*)["\']', html, re.I)
+        # 3. 检索 HTML5 <video>/<source> (含 data-src)、og:video、以及页面脚本直链 (.mp4/.webm/.mkv)
+        m_video = re.search(r'<(?:video|source)[^>]+(?:src|data-src)=["\'](https?://[^"\']+)["\']', unescaped_html, re.I)
         if not m_video:
-            m_video = re.search(r'<source[^>]+src=["\'](https?://[^"\']+\.(?:mp4|webm|mkv)[^"\']*)["\']', html, re.I)
+            m_video = re.search(r'property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']', unescaped_html, re.I)
         if not m_video:
-            m_video = re.search(r'property="og:video"[^>]+content=["\'](https?://[^"\']+)["\']', html, re.I)
+            m_video = re.search(r'["\'](https?://[^"\'<>\s]+\.(?:mp4|webm|mkv|flv)(?:\?[^"\'<>\s]*)?)["\']', unescaped_html, re.I)
 
         if m_video:
+            su = m_video.group(1)
+            tc, t0 = _build_titles(su)
             return {
                 "success": True,
-                "title": title,
-                "title_candidates": title_candidates,
-                "url": m_video.group(1),
-                "media_type": "video",
+                "title": t0,
+                "title_candidates": tc,
+                "url": su,
+                "media_type": "m3u8" if ".m3u8" in su.lower() else "video",
                 "duration": 0,
                 "resolution": "高清",
                 "headers": {"Referer": final_page_url},

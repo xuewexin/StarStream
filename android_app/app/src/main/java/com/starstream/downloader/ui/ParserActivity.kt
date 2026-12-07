@@ -40,6 +40,7 @@ class ParserActivity : AppCompatActivity() {
     private lateinit var tvSeriesTitle: TextView
     private lateinit var rvSeries: RecyclerView
     private lateinit var btnDownloadSeries: Button
+    private lateinit var btnDownloadSegments: Button
 
     private var currentResult: ParseResult? = null
     private var lastParsedUrl: String = ""
@@ -72,6 +73,7 @@ class ParserActivity : AppCompatActivity() {
         tvSeriesTitle = findViewById(R.id.tv_series_title)
         rvSeries = findViewById(R.id.rv_series_episodes)
         btnDownloadSeries = findViewById(R.id.btn_download_series)
+        btnDownloadSegments = findViewById(R.id.btn_download_segments)
 
         rvSeries.layoutManager = LinearLayoutManager(this)
 
@@ -106,8 +108,39 @@ class ParserActivity : AppCompatActivity() {
                 headers = HashMap(r.headers)
             )
             TaskManager.addTask(this, task, autoStart = true)
-            Toast.makeText(this, "已加入下载队列: ${task.title}", Toast.LENGTH_SHORT).show()
-            finish()
+            Toast.makeText(this, "已加入后台下载队列（停留在当前页面）: ${task.title}", Toast.LENGTH_SHORT).show()
+        }
+
+        btnDownloadSegments.setOnClickListener {
+            val r = currentResult ?: return@setOnClickListener
+            val chosenTitle = etResTitle.text.toString().trim().ifBlank { r.title.ifBlank { "video" } }
+            SegmentPickerDialog.show(
+                activity = this,
+                scope = scope,
+                initialTitle = chosenTitle,
+                m3u8Url = r.url,
+                headers = r.headers
+            ) { editedTitle, startIdx, endIdx, transcodeMp4, keepSegs ->
+                etResTitle.setText(editedTitle)
+                val rangeTag = if (startIdx > 0 && endIdx >= startIdx) " [分片${startIdx}-${endIdx}]" else ""
+                val task = DownloadTask(
+                    id = UUID.randomUUID().toString().take(8),
+                    title = if (rangeTag.isNotEmpty() && !editedTitle.contains("[分片")) "$editedTitle$rangeTag" else editedTitle,
+                    url = r.url,
+                    audioUrl = r.audioUrl,
+                    pageUrl = lastParsedUrl,
+                    mediaType = "m3u8",
+                    resolution = r.resolution,
+                    durationSec = r.durationSec,
+                    headers = HashMap(r.headers),
+                    segmentStart = startIdx,
+                    segmentEnd = endIdx,
+                    transcodeMp4 = transcodeMp4,
+                    keepSegments = keepSegs
+                )
+                TaskManager.addTask(this, task, autoStart = true)
+                Toast.makeText(this, "已开始分片区间下载（停留在当前页面）: ${task.title}", Toast.LENGTH_SHORT).show()
+            }
         }
 
         findViewById<Button>(R.id.btn_ser_all).setOnClickListener {
@@ -131,7 +164,6 @@ class ParserActivity : AppCompatActivity() {
             VideoParser.submitSeriesDownloads(this, chosen, s.seriesTitle, true, true, currentResult?.headers ?: emptyMap()) { msg ->
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
-            finish()
         }
 
         val initialUrl = intent?.getStringExtra("initial_url") ?: ""
@@ -219,6 +251,8 @@ class ParserActivity : AppCompatActivity() {
             }
             if (res.url.isNotBlank()) {
                 cardSingle.visibility = View.VISIBLE
+                val isM3u8Res = res.mediaType == "m3u8" || res.url.lowercase().contains(".m3u8")
+                btnDownloadSegments.visibility = if (isM3u8Res) View.VISIBLE else View.GONE
                 val defaultTitle = res.title.ifBlank { res.titleCandidates.firstOrNull() ?: "提取视频" }
                 etResTitle.setText(defaultTitle)
                 val cands = mutableListOf<String>()

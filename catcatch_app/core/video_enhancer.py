@@ -235,6 +235,11 @@ def enhance_video_fast(
                     on_finished(False, "任务已手动取消")
                 return
 
+            if total_frames > 100 and idx < total_frames * 0.9:
+                if on_finished:
+                    on_finished(False, f"视频读取提前中断 ({idx}/{total_frames} 帧)，已保留原文件防止时长截断")
+                return
+
             if on_progress:
                 on_progress(95.0, "音轨封装", "2s")
             if on_log:

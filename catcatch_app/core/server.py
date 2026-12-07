@@ -12,16 +12,18 @@ import glob
 import hashlib
 import zipfile
 import io
+import shutil
 import threading
 import socketserver
 import requests
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote, urljoin
 
-from .config import config, detect_local_active_proxies, get_temp_segments_dir, detect_system_proxy, ROOT_DIR, APP_VERSION
+from .config import config, detect_local_active_proxies, get_temp_segments_dir, detect_system_proxy, ROOT_DIR, APP_VERSION, clean_filename
 from .task_manager import task_manager
-from .ffmpeg_engine import is_ffmpeg_available, get_ffmpeg_path
-from .cache_cleaner import get_fragment_folders, clean_all_fragment_folders
+from .ffmpeg_engine import is_ffmpeg_available, get_ffmpeg_path, merge_segments_to_mp4, probe_media_info
+from .cache_cleaner import get_fragment_folders, clean_all_fragment_folders, delete_fragment_folder
+from .download_file import format_size
 
 # 浏览器爬取端会话凭证与 Token 刷新共享池 (跟随爬取视频的真实浏览器特征)
 BROWSER_COOKIE_POOL = {}
@@ -386,11 +388,21 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/fragments":
             frags = get_fragment_folders()
+            total_sz = sum(f.get("size", 0) for f in frags)
+            enriched = []
+            for f in frags:
+                item_f = dict(f)
+                item_f["size_formatted"] = format_size(f.get("size", 0))
+                item_f["file_count"] = f.get("ts_count", 0)
+                enriched.append(item_f)
             self._send_json_response(200, {
                 "success": True,
                 "temp_segments_dir": get_temp_segments_dir(),
-                "count": len(frags),
-                "folders": frags
+                "count": len(enriched),
+                "folder_count": len(enriched),
+                "total_size": total_sz,
+                "total_size_formatted": format_size(total_sz),
+                "folders": enriched
             })
             return
 
@@ -463,8 +475,8 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
 
     def _find_latest_android_apk(self):
         """查找本机最新的 StarStream Android APK 并读取版本元信息"""
-        ver_name = "3.3.2"
-        ver_code = 332
+        ver_name = "3.3.3"
+        ver_code = 333
         gradle_path = os.path.join(ROOT_DIR, "android_app", "app", "build.gradle.kts")
         if os.path.isfile(gradle_path):
             try:
@@ -598,6 +610,25 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
 
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length) if content_length > 0 else b""
+
+        # 二进制分片直传接口（供浏览器扩展流式上传分片到本地目录）
+        if path == "/api/segments/session/upload":
+            qs = parse_qs(parsed.query)
+            sess_id = re.sub(r"[^a-zA-Z0-9_-]", "_", (qs.get("session_id", [""])[0] or ""))
+            seg_idx = int(qs.get("index", ["0"])[0] or 0)
+            is_init = (qs.get("is_init", ["0"])[0] in ("1", "true", "True"))
+            if not sess_id:
+                self._send_json_response(400, {"success": False, "error": "缺少 session_id"})
+                return
+            sess_dir = os.path.join(get_temp_segments_dir(), f"ext_seg_{sess_id}")
+            os.makedirs(sess_dir, exist_ok=True)
+            fname = "init_map.bin" if is_init else f"segment_{seg_idx:05d}.ts"
+            fpath = os.path.join(sess_dir, fname)
+            with open(fpath, "wb") as wf:
+                wf.write(body)
+            self._send_json_response(200, {"success": True, "file": fname, "size": len(body)})
+            return
+
         data = {}
         if body:
             try:
@@ -768,6 +799,18 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 self._send_json_response(500, {"success": False, "error": str(e)})
             return
 
+        elif path == "/api/segments/parse":
+            self._handle_parse_segments(data)
+            return
+
+        elif path == "/api/segments/session/merge":
+            self._handle_session_merge(data)
+            return
+
+        elif path == "/api/fragments/merge":
+            self._handle_fragment_folder_merge(data)
+            return
+
         self._send_json_response(404, {"error": "Not Found"})
 
     def do_DELETE(self):
@@ -782,7 +825,312 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 "message": f"已清空 {res['deleted_count']} 个残留分片文件夹"
             })
             return
+        if path.startswith("/api/fragments/"):
+            folder_name = unquote(path[len("/api/fragments/"):]).strip("/")
+            if not folder_name or "/" in folder_name or "\\" in folder_name or ".." in folder_name:
+                self._send_json_response(400, {"success": False, "error": "非法文件夹名称"})
+                return
+            folders = get_fragment_folders()
+            target = next((f for f in folders if f.get("name") == folder_name), None)
+            if target and delete_fragment_folder(target["path"]):
+                self._send_json_response(200, {"success": True, "deleted": folder_name})
+            else:
+                self._send_json_response(404, {"success": False, "error": "未找到目标分片目录"})
+            return
         self._send_json_response(404, {"error": "Not Found"})
+
+    def _handle_parse_segments(self, data):
+        """服务端解析 M3U8 清单并返回完整变体列表与分片列表（供浏览器扩展跨域兜底）"""
+        url = (data.get("url") or "").strip()
+        if not url:
+            self._send_json_response(400, {"success": False, "error": "缺少 M3U8 URL"})
+            return
+        headers = dict(data.get("headers") or {})
+        if not headers.get("User-Agent"):
+            headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        proxy = (data.get("proxy") or "").strip()
+        proxies = None
+        if proxy and proxy.lower() not in ("none", "direct", "auto", "default"):
+            proxies = {"http": proxy, "https": proxy}
+        elif not proxy or proxy.lower() in ("auto", "default"):
+            eff = config.get_effective_proxy(validate=True)
+            if eff:
+                proxies = {"http": eff, "https": eff}
+
+        sess = requests.Session()
+        if proxies:
+            sess.proxies = proxies
+        else:
+            sess.trust_env = False
+
+        try:
+            resp = sess.get(url, headers=headers, timeout=15, verify=False)
+            if resp.status_code >= 400:
+                self._send_json_response(502, {"success": False, "error": f"HTTP {resp.status_code}"})
+                return
+            text = resp.text.strip()
+            if "#EXTM3U" not in text[:512]:
+                self._send_json_response(400, {"success": False, "error": "返回内容并非有效 M3U8 清单"})
+                return
+
+            base_url = url
+            lines = text.splitlines()
+            variants = []
+            if any(l.strip().startswith("#EXT-X-STREAM-INF") for l in lines):
+                for i, raw_l in enumerate(lines):
+                    ls = raw_l.strip()
+                    if ls.startswith("#EXT-X-STREAM-INF"):
+                        cand = ""
+                        for j in range(i + 1, len(lines)):
+                            cl = lines[j].strip()
+                            if cl and not cl.startswith("#"):
+                                cand = cl
+                                break
+                        if cand:
+                            rm = re.search(r"RESOLUTION=\s*(\d+x\d+)", ls, re.I)
+                            bm = re.search(r"(?:AVERAGE-)?BANDWIDTH=\s*(\d+)", ls, re.I)
+                            variants.append({
+                                "url": urljoin(base_url, cand),
+                                "resolution": rm.group(1) if rm else "",
+                                "bandwidth": int(bm.group(1)) if bm else 0
+                            })
+                variants.sort(key=lambda v: (int(v["resolution"].split("x")[1]) if "x" in v["resolution"] else 0, v["bandwidth"]), reverse=True)
+                chosen_var = (data.get("variantUrl") or "").strip() or (variants[0]["url"] if variants else "")
+                if chosen_var:
+                    r_sub = sess.get(chosen_var, headers=headers, timeout=15, verify=False)
+                    if r_sub.status_code < 400 and "#EXTM3U" in r_sub.text[:512]:
+                        base_url = chosen_var
+                        lines = r_sub.text.splitlines()
+
+            def _parse_attr(tag_line, attr_name):
+                m = re.search(rf'{attr_name}=(?:"([^"]*)"|\'([^\']*)\'|([^,\s]+))', tag_line, re.I)
+                return (m.group(1) or m.group(2) or m.group(3) or "").strip() if m else ""
+
+            media_seq = 0
+            disc_grp = 0
+            cur_dur = 0.0
+            elapsed = 0.0
+            cur_key = None
+            map_url = ""
+            segments = []
+            for raw_l in lines:
+                ls = raw_l.strip()
+                if not ls:
+                    continue
+                if ls.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                    try:
+                        media_seq = int(ls.split(":", 1)[1].strip())
+                    except Exception:
+                        pass
+                elif ls.startswith("#EXT-X-DISCONTINUITY"):
+                    if segments:
+                        disc_grp += 1
+                elif ls.startswith("#EXTINF:"):
+                    try:
+                        cur_dur = float(ls.split(":", 1)[1].split(",", 1)[0].strip())
+                    except Exception:
+                        cur_dur = 0.0
+                elif ls.startswith("#EXT-X-MAP:"):
+                    mu = _parse_attr(ls, "URI")
+                    if mu:
+                        map_url = urljoin(base_url, mu)
+                elif ls.startswith("#EXT-X-KEY:"):
+                    method = _parse_attr(ls, "METHOD").upper()
+                    if method == "NONE" or not method:
+                        cur_key = None
+                    else:
+                        ku = _parse_attr(ls, "URI")
+                        iv = _parse_attr(ls, "IV")
+                        cur_key = {
+                            "method": method,
+                            "keyUrl": urljoin(base_url, ku) if ku else "",
+                            "iv": iv
+                        }
+                elif not ls.startswith("#"):
+                    idx = len(segments) + 1
+                    seg_url = urljoin(base_url, ls)
+                    segments.append({
+                        "index": idx,
+                        "seq": media_seq + idx - 1,
+                        "url": seg_url,
+                        "duration": cur_dur,
+                        "startTime": round(elapsed, 2),
+                        "endTime": round(elapsed + cur_dur, 2),
+                        "discGroup": disc_grp,
+                        "key": cur_key
+                    })
+                    elapsed += cur_dur
+                    cur_dur = 0.0
+
+            self._send_json_response(200, {
+                "success": True,
+                "playlistUrl": base_url,
+                "variants": variants,
+                "mapUrl": map_url,
+                "totalSegments": len(segments),
+                "totalDuration": round(elapsed, 2),
+                "hasKey": any(s.get("key") for s in segments),
+                "segments": segments
+            })
+        except Exception as e:
+            self._send_json_response(500, {"success": False, "error": str(e)})
+
+    def _handle_session_merge(self, data):
+        """将浏览器扩展上传到本地会话临时目录的分片合成/转码为完整 MP4"""
+        sess_id = re.sub(r"[^a-zA-Z0-9_-]", "_", (data.get("session_id") or data.get("sessionId") or ""))
+        if not sess_id:
+            self._send_json_response(400, {"success": False, "error": "缺少 session_id"})
+            return
+        sess_dir = os.path.join(get_temp_segments_dir(), f"ext_seg_{sess_id}")
+        if not os.path.isdir(sess_dir):
+            self._send_json_response(404, {"success": False, "error": "分片会话目录不存在"})
+            return
+
+        out_name = clean_filename(data.get("output_name") or data.get("outputName") or f"merged_{sess_id}")
+        if out_name.lower().endswith(".mp4"):
+            out_name = out_name[:-4]
+        save_dir = (data.get("save_dir") or data.get("saveDir") or "").strip() or config.get("save_dir")
+        os.makedirs(save_dir, exist_ok=True)
+        out_mp4 = os.path.join(save_dir, f"{out_name}.mp4")
+        transcode = bool(data.get("transcode", False))
+        keep_segments = bool(data.get("keep_segments", data.get("keepSegments", False)))
+        expected_dur = float(data.get("expected_duration") or data.get("expectedDuration") or 0.0)
+        disc_map = data.get("disc_groups") or data.get("discGroups") or {}
+
+        init_bytes = b""
+        init_path = os.path.join(sess_dir, "init_map.bin")
+        if os.path.isfile(init_path):
+            try:
+                with open(init_path, "rb") as rf:
+                    init_bytes = rf.read()
+            except Exception:
+                pass
+
+        seg_files = []
+        for fn in os.listdir(sess_dir):
+            if fn.lower().endswith((".ts", ".m4s", ".mp4")) and not fn.startswith(("_", "combined")):
+                seg_files.append(os.path.join(sess_dir, fn))
+
+        def _seg_sort_key(p):
+            nums = re.findall(r"\d+", os.path.basename(p))
+            return (int(nums[-1]) if nums else 0, os.path.basename(p))
+
+        seg_files.sort(key=_seg_sort_key)
+        if not seg_files:
+            self._send_json_response(400, {"success": False, "error": "会话目录中未找到有效分片文件"})
+            return
+
+        groups = []
+        if isinstance(disc_map, dict) and disc_map:
+            cur_g = None
+            for sp in seg_files:
+                nums = re.findall(r"\d+", os.path.basename(sp))
+                idx_key = str(int(nums[-1])) if nums else ""
+                grp_val = disc_map.get(idx_key, 0)
+                if cur_g is None or grp_val != cur_g:
+                    groups.append([sp])
+                    cur_g = grp_val
+                else:
+                    groups[-1].append(sp)
+        else:
+            groups = [seg_files]
+
+        ok, msg = merge_segments_to_mp4(
+            groups,
+            out_mp4,
+            init_map_bytes=init_bytes,
+            transcode=transcode,
+            expected_duration=expected_dur,
+            work_dir=sess_dir
+        )
+        if ok and os.path.isfile(out_mp4):
+            if not keep_segments:
+                try:
+                    shutil.rmtree(sess_dir, ignore_errors=True)
+                except Exception:
+                    pass
+            info = probe_media_info(out_mp4)
+            sz = os.path.getsize(out_mp4)
+            self._send_json_response(200, {
+                "success": True,
+                "output_file": out_mp4,
+                "filename": os.path.basename(out_mp4),
+                "duration": info.get("duration", 0.0),
+                "duration_str": info.get("duration_str", "未知"),
+                "resolution": info.get("resolution", "未知"),
+                "size": sz,
+                "size_formatted": format_size(sz),
+                "message": msg
+            })
+        else:
+            self._send_json_response(500, {"success": False, "error": msg})
+
+    def _handle_fragment_folder_merge(self, data):
+        """将 Temp_Segments 中已存在的分片目录直接合成/转码为完整 MP4"""
+        from .download_stream import _inspect_tmp_m3u8_and_segments
+        folder_name = (data.get("folder_name") or data.get("folderName") or "").strip()
+        if not folder_name or "/" in folder_name or "\\" in folder_name or ".." in folder_name:
+            self._send_json_response(400, {"success": False, "error": "非法目录名"})
+            return
+        folders = get_fragment_folders()
+        target = next((f for f in folders if f.get("name") == folder_name), None)
+        if not target or not os.path.isdir(target["path"]):
+            self._send_json_response(404, {"success": False, "error": "未找到对应分片目录"})
+            return
+
+        folder_path = target["path"]
+        out_name = clean_filename(data.get("output_name") or data.get("outputName") or f"merged_{folder_name.lstrip('.')}")
+        if out_name.lower().endswith(".mp4"):
+            out_name = out_name[:-4]
+        save_dir = (data.get("save_dir") or data.get("saveDir") or "").strip() or config.get("save_dir")
+        os.makedirs(save_dir, exist_ok=True)
+        out_mp4 = os.path.join(save_dir, f"{out_name}.mp4")
+        transcode = bool(data.get("transcode", False))
+        delete_after = bool(data.get("delete_after", data.get("deleteAfter", False)))
+
+        expected_dur, _, seg_groups = _inspect_tmp_m3u8_and_segments(folder_path)
+        if not seg_groups:
+            self._send_json_response(400, {"success": False, "error": "该目录下未发现可合并的 .ts/.m4s 分片文件"})
+            return
+
+        init_bytes = b""
+        for cand_init in ("init.mp4", "init.m4s", "init_map.bin"):
+            for r, _, files in os.walk(folder_path):
+                if cand_init in files:
+                    try:
+                        with open(os.path.join(r, cand_init), "rb") as rf:
+                            init_bytes = rf.read()
+                        break
+                    except Exception:
+                        pass
+            if init_bytes:
+                break
+
+        ok, msg = merge_segments_to_mp4(
+            seg_groups,
+            out_mp4,
+            init_map_bytes=init_bytes,
+            transcode=transcode,
+            expected_duration=expected_dur,
+            work_dir=folder_path
+        )
+        if ok and os.path.isfile(out_mp4):
+            if delete_after:
+                delete_fragment_folder(folder_path)
+            info = probe_media_info(out_mp4)
+            sz = os.path.getsize(out_mp4)
+            self._send_json_response(200, {
+                "success": True,
+                "output_file": out_mp4,
+                "filename": os.path.basename(out_mp4),
+                "duration": info.get("duration", 0.0),
+                "duration_str": info.get("duration_str", "未知"),
+                "size": sz,
+                "size_formatted": format_size(sz),
+                "message": msg
+            })
+        else:
+            self._send_json_response(500, {"success": False, "error": msg})
 
     def _process_single_task(self, item):
         url = (item.get("url") or "").strip()
@@ -897,6 +1245,17 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         if not audio_url and 'p_res' in locals() and p_res.get("audio_url"):
             audio_url = p_res.get("audio_url")
 
+        seg_start = item.get("segmentStart") or item.get("segment_start")
+        seg_end = item.get("segmentEnd") or item.get("segment_end")
+        try:
+            seg_start = int(seg_start) if seg_start else None
+        except Exception:
+            seg_start = None
+        try:
+            seg_end = int(seg_end) if seg_end else None
+        except Exception:
+            seg_end = None
+
         task_info = {
             "url": url,
             "audio_url": audio_url,
@@ -914,10 +1273,18 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             "pageUrl": page_url,
             "referer": ref_url,
             "browser_name": browser_name,
-            "user_agent": user_agent or headers.get("User-Agent", "")
+            "user_agent": user_agent or headers.get("User-Agent", ""),
+            "segment_start": seg_start,
+            "segment_end": seg_end,
+            "transcode_mp4": bool(item.get("transcodeMp4") or item.get("transcode_mp4")),
         }
+        if "keepSegments" in item or "keep_segments" in item:
+            task_info["del_after_done"] = not bool(item.get("keepSegments") or item.get("keep_segments"))
+        elif "delAfterDone" in item or "del_after_done" in item:
+            task_info["del_after_done"] = bool(item.get("delAfterDone", item.get("del_after_done")))
 
-        task_id = task_manager.add_task(task_info, auto_start=True)
+        auto_start = bool(item.get("auto_start")) if "auto_start" in item else bool(config.get("auto_start_tasks", True))
+        task_id = task_manager.add_task(task_info, auto_start=auto_start)
         return task_id
 
 

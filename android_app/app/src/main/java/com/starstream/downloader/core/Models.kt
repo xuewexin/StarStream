@@ -27,7 +27,11 @@ data class DownloadTask(
     var exportedUri: String = "",
     var errorMsg: String = "",
     var logSummary: String = "",
-    var threadOverride: Int = 0
+    var threadOverride: Int = 0,
+    var segmentStart: Int = 0,
+    var segmentEnd: Int = 0,
+    var transcodeMp4: Boolean = false,
+    var keepSegments: Boolean = false
 )
 
 data class SniffedMedia(
@@ -44,6 +48,7 @@ data class SniffedMedia(
     val pageUrl: String = "",
     val headers: MutableMap<String, String> = mutableMapOf(),
     val titleCandidates: MutableList<String> = mutableListOf(),
+    var titleMatched: Boolean = false,
     val timestamp: Long = System.currentTimeMillis()
 )
 

@@ -10,7 +10,7 @@ import uuid
 import re
 import urllib.request
 
-APP_VERSION = "v3.3.2"
+APP_VERSION = "v3.3.3"
 
 if getattr(sys, 'frozen', False):
     ROOT_DIR = os.path.dirname(os.path.abspath(sys.executable))

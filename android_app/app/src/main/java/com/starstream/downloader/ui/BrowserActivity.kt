@@ -475,6 +475,28 @@ class BrowserActivity : AppCompatActivity() {
             }
 
             @JavascriptInterface
+            fun onMediaFoundDetailed(
+                url: String,
+                mediaType: String,
+                title: String,
+                pageUrl: String,
+                durationSec: Int,
+                resolution: String,
+                candidatesJson: String,
+                titleMatched: Boolean
+            ) {
+                val parsed = mutableListOf<String>()
+                try {
+                    val arr = org.json.JSONArray(candidatesJson)
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotEmpty() && !parsed.contains(s)) parsed.add(s)
+                    }
+                } catch (_: Throwable) {}
+                recordCandidate(tab, url, mediaType, title, pageUrl, durationSec, resolution, 0L, parsed, titleMatched)
+            }
+
+            @JavascriptInterface
             fun onTitleCandidatesFound(candidatesJson: String, pageUrl: String) {
                 try {
                     val arr = org.json.JSONArray(candidatesJson)
@@ -1124,7 +1146,7 @@ class BrowserActivity : AppCompatActivity() {
         }
         if (ext == "ts" && "ts" !in customExts) return null
         if (path.endsWith("init.mp4") || path.endsWith("init.m4s")) return null
-        if (clean.contains("/bfs/") || clean.contains("bvc_preview") || clean.contains("sprite") || clean.contains("avatar") || clean.contains("thumb")) {
+        if (clean.contains("/bfs/") || clean.contains("bvc_preview") || clean.contains("sprite") || clean.contains("avatar") || Regex("thumb\\.(jpg|png|webp|gif)").containsMatchIn(clean)) {
             return null
         }
 
@@ -1176,7 +1198,9 @@ class BrowserActivity : AppCompatActivity() {
         pageUrl: String,
         durationSec: Int,
         resolution: String,
-        contentLength: Long
+        contentLength: Long,
+        explicitCandidates: List<String> = emptyList(),
+        isTitleMatched: Boolean = false
     ) {
         val (mType, fileExt) = classifyCandidate(url, hintType) ?: return
         val key = normalizeDedupKey(url)
@@ -1188,6 +1212,21 @@ class BrowserActivity : AppCompatActivity() {
                     if (durationSec > 0 && existing.durationSec == 0) existing.durationSec = durationSec
                     if (resolution.isNotBlank() && existing.resolution.isBlank()) existing.resolution = resolution
                     if (contentLength > 0 && existing.contentLength == 0L) existing.contentLength = contentLength
+                    if (isTitleMatched && !existing.titleMatched && pageTitle.isNotBlank()) {
+                        val prefixTag = when {
+                            existing.title.startsWith("[音画合一] ") -> "[音画合一] "
+                            existing.title.startsWith("[独立音频] ") -> "[独立音频] "
+                            else -> ""
+                        }
+                        existing.title = "$prefixTag$pageTitle"
+                        existing.titleMatched = true
+                        val merged = mutableListOf<String>()
+                        merged.add(pageTitle)
+                        explicitCandidates.forEach { if (it.isNotBlank() && !merged.contains(it)) merged.add(it) }
+                        existing.titleCandidates.forEach { if (it.isNotBlank() && !merged.contains(it)) merged.add(it) }
+                        existing.titleCandidates.clear()
+                        existing.titleCandidates.addAll(merged.take(12))
+                    }
                 }
                 return
             }
@@ -1251,7 +1290,8 @@ class BrowserActivity : AppCompatActivity() {
 
         val bestFromTab = tab.titleCandidates.firstOrNull().orEmpty()
         val cleanTitle = when {
-            pageTitle.isNotBlank() && !Regex("^(video|untitled|index|dplayer|ckplayer|artplayer|xgplayer|网页捕获媒体)$", RegexOption.IGNORE_CASE).matches(pageTitle.trim()) -> pageTitle
+            isTitleMatched && pageTitle.isNotBlank() -> pageTitle
+            pageTitle.isNotBlank() && !Regex("^(video|untitled|index|dplayer|ckplayer|artplayer|xgplayer|91porn|chinese homemade video|网页捕获媒体)$", RegexOption.IGNORE_CASE).matches(pageTitle.trim()) -> pageTitle
             bestFromTab.isNotBlank() -> bestFromTab
             else -> pageTitle.ifBlank { "网页捕获媒体" }
         }
@@ -1262,6 +1302,7 @@ class BrowserActivity : AppCompatActivity() {
         }
         val itemCands = mutableListOf<String>()
         if (cleanTitle.isNotBlank() && cleanTitle != "网页捕获媒体") itemCands.add(cleanTitle)
+        explicitCandidates.forEach { c -> if (c.isNotBlank() && !itemCands.contains(c)) itemCands.add(c) }
         tab.titleCandidates.forEach { c -> if (c.isNotBlank() && !itemCands.contains(c)) itemCands.add(c) }
 
         val item = SniffedMedia(
@@ -1276,7 +1317,8 @@ class BrowserActivity : AppCompatActivity() {
             fileExt = fileExt,
             pageUrl = pageUrl,
             headers = headers,
-            titleCandidates = itemCands.take(12).toMutableList()
+            titleCandidates = itemCands.take(12).toMutableList(),
+            titleMatched = isTitleMatched
         )
         if (isAudio) {
             tab.sniffedList.add(item)
@@ -1325,6 +1367,17 @@ class BrowserActivity : AppCompatActivity() {
             setTypeface(null, android.graphics.Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        headerRow.addView(Button(this).apply {
+            text = "本地分片"
+            textSize = 11.5f
+            setTextColor(getColor(R.color.accent_purple))
+            setBackgroundResource(R.drawable.bg_input)
+            setPadding(18, 0, 18, 0)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 80)
+            setOnClickListener {
+                SegmentPickerDialog.showCachedSegmentsManager(this@BrowserActivity, scope)
+            }
+        })
         root.addView(headerRow)
 
         lateinit var sniffAdapter: SniffedAdapter
@@ -1340,9 +1393,29 @@ class BrowserActivity : AppCompatActivity() {
             },
             onDownload = { item ->
                 TaskManager.addFromSniffed(this@BrowserActivity, item)
-                Toast.makeText(this@BrowserActivity, "已加入下载队列: ${item.title}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@BrowserActivity, "已加入后台下载队列（停留在当前页面）: ${item.title}", Toast.LENGTH_SHORT).show()
                 dlg.dismiss()
-                finish()
+            },
+            onSegments = { item ->
+                SegmentPickerDialog.show(
+                    activity = this@BrowserActivity,
+                    scope = scope,
+                    initialTitle = item.title,
+                    m3u8Url = item.url,
+                    headers = item.headers
+                ) { editedTitle, startIdx, endIdx, transcodeMp4, keepSegs ->
+                    item.title = editedTitle
+                    sniffAdapter.notifyDataSetChanged()
+                    TaskManager.addFromSniffed(
+                        context = this@BrowserActivity,
+                        m = item,
+                        segmentStart = startIdx,
+                        segmentEnd = endIdx,
+                        transcodeMp4 = transcodeMp4,
+                        keepSegments = keepSegs
+                    )
+                    Toast.makeText(this@BrowserActivity, "已开始分片下载（停留在当前页面）: $editedTitle", Toast.LENGTH_SHORT).show()
+                }
             }
         )
 
@@ -1449,6 +1522,41 @@ class BrowserActivity : AppCompatActivity() {
         renderDetailText(probing = true)
         box.addView(tvInfo)
 
+        if (item.mediaType == "m3u8" || item.url.lowercase().contains(".m3u8")) {
+            val btnSeg = Button(this).apply {
+                text = "分片下载 / 指定区间合成转码 MP4"
+                setBackgroundResource(R.drawable.bg_input)
+                setTextColor(getColor(R.color.accent_purple))
+                textSize = 13f
+            }
+            box.addView(btnSeg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 102).apply {
+                topMargin = 16
+            })
+            btnSeg.setOnClickListener {
+                val edited = etTitle.text.toString().trim().ifBlank { item.title }
+                SegmentPickerDialog.show(
+                    activity = this,
+                    scope = scope,
+                    initialTitle = edited,
+                    m3u8Url = item.url,
+                    headers = item.headers
+                ) { finalTitle, startIdx, endIdx, transcodeMp4, keepSegs ->
+                    item.title = finalTitle
+                    etTitle.setText(finalTitle)
+                    onMetadataUpdated()
+                    TaskManager.addFromSniffed(
+                        context = this,
+                        m = item,
+                        segmentStart = startIdx,
+                        segmentEnd = endIdx,
+                        transcodeMp4 = transcodeMp4,
+                        keepSegments = keepSegs
+                    )
+                    Toast.makeText(this, "已开始分片下载（停留在当前页面）: $finalTitle", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
         val dlg = ThemeManager.dialogBuilder(this)
             .setTitle("资源详细信息")
             .setView(box)
@@ -1459,8 +1567,7 @@ class BrowserActivity : AppCompatActivity() {
                     onMetadataUpdated()
                 }
                 TaskManager.addFromSniffed(this, item)
-                Toast.makeText(this, "已加入下载队列: ${item.title}", Toast.LENGTH_SHORT).show()
-                finish()
+                Toast.makeText(this, "已加入后台下载队列（停留在当前页面）: ${item.title}", Toast.LENGTH_SHORT).show()
             }
             .setNeutralButton(if (item.mediaType == "file") "复制链接" else "外部在线预览") { _, _ ->
                 val edited = etTitle.text.toString().trim()
@@ -1661,7 +1768,6 @@ class BrowserActivity : AppCompatActivity() {
                     if (!isFinishing) Toast.makeText(this@BrowserActivity, msg, Toast.LENGTH_SHORT).show()
                 }
                 dlg.dismiss()
-                finish()
             }
         }
         val lpBtn = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 114).apply { topMargin = 20 }

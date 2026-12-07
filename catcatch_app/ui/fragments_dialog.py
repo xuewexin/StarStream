@@ -11,11 +11,13 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QTimer
 
-from catcatch_app.core.config import get_temp_segments_dir
+from catcatch_app.core.config import config, get_temp_segments_dir, clean_filename
 from catcatch_app.core.cache_cleaner import (
     get_fragment_folders, delete_fragment_folder, clean_all_fragment_folders
 )
 from catcatch_app.core.download_file import format_size
+from catcatch_app.core.ffmpeg_engine import merge_segments_to_mp4, probe_media_info
+from catcatch_app.core.download_stream import _inspect_tmp_m3u8_and_segments
 from catcatch_app.core.i18n import t
 from catcatch_app.ui.icons import get_icon, get_app_icon
 from catcatch_app.ui.styles import get_current_theme
@@ -96,6 +98,12 @@ class FragmentsDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
+
+        self.btn_merge_mp4 = QPushButton("合成转码 MP4")
+        self.btn_merge_mp4.setIcon(get_icon("video", "#ffffff", 16))
+        self.btn_merge_mp4.setStyleSheet("background-color: #2563eb; color: #ffffff; font-weight: bold; padding: 6px 14px;")
+        self.btn_merge_mp4.clicked.connect(self._merge_selected_to_mp4)
+        btn_row.addWidget(self.btn_merge_mp4)
 
         self.btn_del_selected = QPushButton(t("frag_del_sel"))
         self.btn_del_selected.setIcon(get_icon("delete", "#ffffff", 16))
@@ -209,3 +217,76 @@ class FragmentsDialog(QDialog):
         res = clean_all_fragment_folders()
         self.refresh_list()
         QMessageBox.information(self, t("frag_clr_ok_title"), t("frag_clr_ok_msg", count=res["deleted_count"], size=format_size(res["freed_bytes"])))
+
+    def _merge_selected_to_mp4(self):
+        selected_rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
+        if not selected_rows:
+            QMessageBox.information(self, t("notice"), "请先在列表中选中一个分片文件夹！")
+            return
+        item = self.table.item(selected_rows[0], 0)
+        if not item:
+            return
+        folder_path = item.data(Qt.UserRole)
+        folder_name = item.text()
+        if not folder_path or not os.path.isdir(folder_path):
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "合成转码 MP4",
+            f"是否将分片目录「{folder_name}」合成为完整 MP4？\n\n点击「Yes」使用 H.264/AAC 标准转码兼容模式（修复花屏/断流）；\n点击「No」使用极速无损混流封装模式（-c copy）。",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.No
+        )
+        if reply == QMessageBox.Cancel:
+            return
+        use_transcode = (reply == QMessageBox.Yes)
+
+        expected_dur, _, seg_groups = _inspect_tmp_m3u8_and_segments(folder_path)
+        if not seg_groups:
+            QMessageBox.warning(self, t("notice"), "该目录下未发现有效的 .ts / .m4s 分片文件。")
+            return
+
+        init_bytes = b""
+        for cand_init in ("init.mp4", "init.m4s", "init_map.bin"):
+            for r, _, files in os.walk(folder_path):
+                if cand_init in files:
+                    try:
+                        with open(os.path.join(r, cand_init), "rb") as rf:
+                            init_bytes = rf.read()
+                        break
+                    except Exception:
+                        pass
+            if init_bytes:
+                break
+
+        save_dir = config.get("save_dir")
+        os.makedirs(save_dir, exist_ok=True)
+        out_name = clean_filename(f"merged_{folder_name.lstrip('.')}")
+        out_mp4 = os.path.join(save_dir, f"{out_name}.mp4")
+
+        self.btn_merge_mp4.setEnabled(False)
+        self.btn_merge_mp4.setText("正在合成中...")
+        from PyQt5.QtWidgets import QApplication
+        QApplication.processEvents()
+        try:
+            ok, msg = merge_segments_to_mp4(
+                seg_groups,
+                out_mp4,
+                init_map_bytes=init_bytes,
+                transcode=use_transcode,
+                expected_duration=expected_dur,
+                work_dir=folder_path
+            )
+            if ok and os.path.isfile(out_mp4):
+                info = probe_media_info(out_mp4)
+                QMessageBox.information(
+                    self,
+                    "合成完成",
+                    f"已成功合成完整 MP4：\n{out_mp4}\n\n时长: {info.get('duration_str', '未知')} | 大小: {format_size(os.path.getsize(out_mp4))}"
+                )
+            else:
+                QMessageBox.warning(self, "合成失败", f"FFmpeg 合成失败：{msg}")
+        finally:
+            self.btn_merge_mp4.setEnabled(True)
+            self.btn_merge_mp4.setText("合成转码 MP4")

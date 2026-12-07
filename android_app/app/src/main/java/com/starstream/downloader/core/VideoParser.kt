@@ -680,10 +680,66 @@ object VideoParser {
         }
     }
 
-    private fun collectHtmlTitleCandidates(html: String, preferred: List<String> = emptyList()): List<String> {
+    private fun cleanSiteTitleSuffix(raw: String): String {
+        var s = android.text.Html.fromHtml(raw, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+        s = s.replace(Regex("<[^>]+>"), " ").replace(Regex("[\\r\\n\\t]+"), " ").replace(Regex("\\s+"), " ").trim()
+        s = s.replace(Regex("\\s*[-_—|]\\s*(?:DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\\s*$", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("\\s*[-_—|]\\s*(?:Chinese\\s+homemade\\s+video|91\\s*Porn|91视频|国产自拍).*$", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("\\s*[-_—|]\\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$", RegexOption.IGNORE_CASE), "")
+        return s.trim()
+    }
+
+    private fun extractStreamContextTitles(html: String, streamUrl: String, genericRe: Regex): List<String> {
+        if (html.isBlank() || streamUrl.isBlank()) return emptyList()
+        val out = mutableListOf<String>()
+        try {
+            val u = URL(streamUrl)
+            val fname = u.path.trimEnd('/').substringAfterLast('/')
+            val stem = fname.replace(Regex("\\.[a-z0-9]{1,6}$", RegexOption.IGNORE_CASE), "")
+            val tokens = mutableListOf(streamUrl)
+            if (u.path.length > 6) tokens.add(u.path)
+            if (stem.length >= 6 && !Regex("^(?:index|playlist|master|video|stream|chunklist)$", RegexOption.IGNORE_CASE).matches(stem)) {
+                tokens.add(stem)
+            }
+            for (tk in tokens) {
+                val idx = html.indexOf(tk)
+                if (idx == -1) continue
+                val winStart = maxOf(0, idx - 600)
+                val winEnd = minOf(html.length, idx + 600)
+                var win = html.substring(winStart, winEnd)
+                var localPos = idx - winStart
+                val lbrace = win.lastIndexOf('{', localPos.coerceAtMost(win.length - 1).coerceAtLeast(0))
+                val rbrace = win.indexOf('}', localPos)
+                if (lbrace != -1 && rbrace != -1 && rbrace - lbrace < 900) {
+                    win = win.substring(lbrace, rbrace + 1)
+                    localPos -= lbrace
+                }
+                val scored = mutableListOf<Pair<Int, String>>()
+                listOf(
+                    Regex("[\"'](?:title|video_title|vod_name|name|caption)[\"']\\s*:\\s*[\"']([^\"'\\\\]{2,120})[\"']", RegexOption.IGNORE_CASE),
+                    Regex("(?:title|aria-label|data-title|alt)=[\"']([^\"']{2,120})[\"']", RegexOption.IGNORE_CASE),
+                    Regex("<h[1-5][^>]*>(.*?)</h[1-5]>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                ).forEach { pat ->
+                    pat.findAll(win).forEach { m ->
+                        val cleaned = cleanSiteTitleSuffix(m.groupValues[1])
+                        if (cleaned.length >= 2 && !genericRe.matches(cleaned)) {
+                            scored.add(kotlin.math.abs(m.range.first - localPos) to cleaned)
+                        }
+                    }
+                }
+                scored.sortedBy { it.first }.forEach { (_, cleaned) ->
+                    if (!out.contains(cleaned)) out.add(cleaned)
+                }
+                if (out.isNotEmpty()) break
+            }
+        } catch (_: Exception) {}
+        return out.take(4)
+    }
+
+    private fun collectHtmlTitleCandidates(html: String, preferred: List<String> = emptyList(), targetStreamUrl: String = ""): List<String> {
         val cands = mutableListOf<String>()
         val seen = HashSet<String>()
-        val genericRe = Regex("^(?:dplayer|ckplayer|artplayer|xgplayer|aliplayer|player|video|iframe|play|mp4|m3u8|media|播放器|视频播放|无标题|untitled|index|default|首页|网页视频)$", RegexOption.IGNORE_CASE)
+        val genericRe = Regex("^(?:dplayer|ckplayer|artplayer|xgplayer|aliplayer|player|video|iframe|play|mp4|m3u8|media|91porn|chinese\\s+homemade\\s+video|播放器|视频播放|无标题|untitled|index|default|首页|网页视频)$", RegexOption.IGNORE_CASE)
 
         fun push(raw: String?, splitSuffix: Boolean = true) {
             if (raw.isNullOrBlank()) return
@@ -693,10 +749,7 @@ object VideoParser {
             if (s.length > 110) s = s.substring(0, 108).trim()
             if (genericRe.matches(s)) return
             if (splitSuffix) {
-                val cleaned = s
-                    .replace(Regex("\\s*[-_—|]\\s*(?:DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\\s*$", RegexOption.IGNORE_CASE), "")
-                    .replace(Regex("\\s*[-_—|]\\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$", RegexOption.IGNORE_CASE), "")
-                    .trim()
+                val cleaned = cleanSiteTitleSuffix(s)
                 val seg = (cleaned.ifBlank { s }).split(Regex("\\s*(?:\\||—|–| - | _ )\\s*")).firstOrNull()?.trim().orEmpty()
                 if (seg.length in 2 until s.length && !genericRe.matches(seg) && seen.add(seg.lowercase())) {
                     cands.add(seg)
@@ -708,7 +761,19 @@ object VideoParser {
             if (seen.add(s.lowercase())) cands.add(s)
         }
 
+        if (targetStreamUrl.isNotBlank()) {
+            extractStreamContextTitles(html, targetStreamUrl, genericRe).forEach { push(it, true) }
+        }
         preferred.forEach { push(it, true) }
+
+        // 高优详情标题容器（适配 91Porn #videodetails h4 / login_register_header）
+        listOf(
+            Regex("<div[^>]+id=[\"']videodetails[\"'][^>]*>.*?<h4[^>]*>(.*?)</h4>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            Regex("<h4[^>]+class=[\"'][^\"']*login_register_header[^\"']*[\"'][^>]*>(.*?)</h4>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            Regex("<(?:div|span|p)[^>]+class=[\"'][^\"']*(?:video[-_]?title|vod[-_]?name|detail[-_]?title|post[-_]?title|entry[-_]?title)[^\"']*[\"'][^>]*>(.*?)</(?:div|span|p)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        ).forEach { re ->
+            re.findAll(html).take(4).forEach { push(it.groupValues[1], true) }
+        }
 
         listOf("og:title", "twitter:title", "name", "title").forEach { key ->
             listOf(
@@ -737,7 +802,7 @@ object VideoParser {
         listOf(
             Regex("<h1\\b[^>]*>(.*?)</h1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
             Regex("<h2\\b[^>]*>(.*?)</h2>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
-            Regex("<(?:div|span|p)[^>]+class=[\"'][^\"']*(?:video[-_]?title|vod[-_]?name|detail[-_]?title|post[-_]?title|entry[-_]?title)[^\"']*[\"'][^>]*>(.*?)</(?:div|span|p)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            Regex("<h4\\b[^>]*>(.*?)</h4>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         ).forEach { re ->
             re.findAll(html).take(6).forEach { push(it.groupValues[1], true) }
         }
@@ -754,13 +819,28 @@ object VideoParser {
         return cands.take(12)
     }
 
+    private fun unescapeWebHtml(html: String): String {
+        var s = html
+        if (s.contains("strencode2(")) {
+            s = Regex("strencode2\\(\\s*[\"']([^\"']{20,4000})[\"']").replace(s) { mr ->
+                try {
+                    val dec = URLDecoder.decode(mr.groupValues[1], "UTF-8")
+                    if (dec.contains("<source") || dec.contains("<video") || dec.contains("http")) dec else mr.value
+                } catch (_: Exception) {
+                    mr.value
+                }
+            }
+        }
+        return s.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/").replace("\\u0026", "&").replace("&amp;", "&")
+    }
+
     fun parseGenericWeb(url: String, extraHeaders: Map<String, String>): ParseResult {
         return try {
             val hdrs = extraHeaders.toMutableMap()
             val pageRes = httpGetWithCookies(url, hdrs)
             val finalUrl = pageRes.finalUrl
             val html = unwrapBase64DocumentWrite(pageRes.body)
-            val unescapedHtml = html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u0026", "&")
+            val unescapedHtml = unescapeWebHtml(html)
             val p4 = extractPlayerAaaa(html, finalUrl)
             val pref = if (p4 != null && p4.title.isNotBlank()) listOf(p4.title) else emptyList()
             val titleCandidates = collectHtmlTitleCandidates(html, pref)
@@ -768,25 +848,31 @@ object VideoParser {
             val seriesInfo = extractGenericSeries(html, finalUrl, title)
 
             p4?.let {
-                val finalTitle = it.title.ifBlank { title }
+                val cands = collectHtmlTitleCandidates(html, pref, it.url)
+                val finalTitle = it.title.ifBlank { cands.firstOrNull() ?: title }
                 val refinedSeries = if (seriesInfo != null && it.title.isNotBlank()) seriesInfo.copy(seriesTitle = it.title) else seriesInfo
-                return ParseResult(true, finalTitle, it.url, mediaType = it.mediaType, resolution = "高清", coverUrl = it.coverUrl, headers = it.headers, series = refinedSeries, titleCandidates = titleCandidates)
+                return ParseResult(true, finalTitle, it.url, mediaType = it.mediaType, resolution = "高清", coverUrl = it.coverUrl, headers = it.headers, series = refinedSeries, titleCandidates = cands)
             }
 
             decodeEmbeddedEvPayload(html, finalUrl)?.let { ev ->
-                return ParseResult(true, title, ev.url, mediaType = ev.mediaType, resolution = "高清", headers = ev.headers, series = seriesInfo, titleCandidates = titleCandidates)
+                val cands = collectHtmlTitleCandidates(html, pref, ev.url)
+                return ParseResult(true, cands.firstOrNull() ?: title, ev.url, mediaType = ev.mediaType, resolution = "高清", headers = ev.headers, series = seriesInfo, titleCandidates = cands)
             }
 
             val mM3u8 = Regex("[\"'](https?://[^\"'<>\\s]+\\.m3u8(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
             if (mM3u8 != null) {
-                return ParseResult(true, title, mM3u8.groupValues[1], mediaType = "m3u8", resolution = "自适应", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = titleCandidates)
+                val su = mM3u8.groupValues[1]
+                val cands = collectHtmlTitleCandidates(html, pref, su)
+                return ParseResult(true, cands.firstOrNull() ?: title, su, mediaType = "m3u8", resolution = "自适应", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = cands)
             }
 
-            val mVid = Regex("<(?:video|source)[^>]+(?:src|data-src)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)
-                ?: Regex("property=[\"']og:video(?::url|:secure_url)?[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)
-                ?: Regex("[\"'](https?://[^\"'<>\\s]+\\.(?:mp4|webm|mkv)(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
+            val mVid = Regex("<(?:video|source)[^>]+(?:src|data-src)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
+                ?: Regex("property=[\"']og:video(?::url|:secure_url)?[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
+                ?: Regex("[\"'](https?://[^\"'<>\\s]+\\.(?:mp4|webm|mkv|flv)(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
             if (mVid != null) {
-                return ParseResult(true, title, mVid.groupValues[1], mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = titleCandidates)
+                val su = mVid.groupValues[1]
+                val cands = collectHtmlTitleCandidates(html, pref, su)
+                return ParseResult(true, cands.firstOrNull() ?: title, su, mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = cands)
             }
 
             val mAud = Regex("<audio[^>]+src=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)

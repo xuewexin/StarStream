@@ -81,7 +81,7 @@ def _cleanup_task_temp_dirs(task_id, save_dir="", save_name=""):
     removed = 0
     tmp_root = get_temp_segments_dir()
     if task_id and os.path.isdir(tmp_root):
-        for prefix in (f".tmp_{task_id}", f"dual_{task_id}", f"tmp_{task_id}"):
+        for prefix in (f".tmp_{task_id}", f".tmp_py_{task_id}", f"dual_{task_id}", f"tmp_{task_id}"):
             p = os.path.join(tmp_root, prefix)
             if os.path.exists(p):
                 try:
@@ -149,7 +149,8 @@ class TaskManager(QObject):
                                         item["downloaded_bytes"] = sz
                                 except Exception:
                                     pass
-                                _cleanup_task_temp_dirs(item.get("id", ""), item.get("save_dir", ""), item.get("save_name", ""))
+                                if item.get("del_after_done", config.get("del_tmp_files", True)):
+                                    _cleanup_task_temp_dirs(item.get("id", ""), item.get("save_dir", ""), item.get("save_name", ""))
                                 self._tasks.append(item)
                                 continue
 
@@ -232,9 +233,10 @@ class TaskManager(QObject):
                     for t in self._tasks
                 ]
 
+            allow_cleanup = bool(force_cleanup and config.get("del_tmp_files", True))
             for tid, task, st in snapshot:
                 if st == "completed":
-                    if force_cleanup:
+                    if allow_cleanup and task.get("del_after_done", True):
                         cleaned_count += _cleanup_task_temp_dirs(tid, task.get("save_dir", ""), task.get("save_name", ""))
                     continue
 
@@ -262,7 +264,8 @@ class TaskManager(QObject):
                         if promoted:
                             self._promote_task_completed(task, found_out)
                             fixed_count += 1
-                            cleaned_count += _cleanup_task_temp_dirs(tid, task.get("save_dir", ""), task.get("save_name", ""))
+                            if allow_cleanup and task.get("del_after_done", True):
+                                cleaned_count += _cleanup_task_temp_dirs(tid, task.get("save_dir", ""), task.get("save_name", ""))
                             changed = True
                         continue
 
@@ -277,8 +280,8 @@ class TaskManager(QObject):
                             kicked_count += 1
                             changed = True
 
-            # 清理已完成或已不存在任务的孤儿临时分片目录
-            if force_cleanup:
+            # 清理已完成或已不存在任务的孤儿临时分片目录 (仅在用户开启自动清理时执行)
+            if allow_cleanup:
                 tmp_root = get_temp_segments_dir()
                 if os.path.isdir(tmp_root):
                     now_ts = time.time()
@@ -288,13 +291,15 @@ class TaskManager(QObject):
                             if not os.path.isdir(epath):
                                 continue
                             tid_match = None
-                            for pfx in (".tmp_", "dual_", "tmp_"):
+                            for pfx in (".tmp_py_", ".tmp_", "dual_", "tmp_"):
                                 if entry.startswith(pfx):
                                     tid_match = entry[len(pfx):]
                                     break
                             if tid_match:
                                 owner = self.get_task(tid_match)
-                                if (owner is None and now_ts - os.path.getmtime(epath) > 45) or (owner and owner.get("status") == "completed"):
+                                if (owner is None and now_ts - os.path.getmtime(epath) > 45) or (
+                                    owner and owner.get("status") == "completed" and owner.get("del_after_done", True)
+                                ):
                                     shutil.rmtree(epath, ignore_errors=True)
                                     cleaned_count += 1
                     except Exception:
@@ -339,7 +344,8 @@ class TaskManager(QObject):
                 task["resolution"] = format_resolution(media_info.get("resolution"))
             if not task.get("duration") and media_info.get("duration_str", "未知") != "未知":
                 task["duration"] = media_info.get("duration_str")
-        _cleanup_task_temp_dirs(tid, task.get("save_dir", ""), task.get("save_name", ""))
+        if task.get("del_after_done", config.get("del_tmp_files", True)):
+            _cleanup_task_temp_dirs(tid, task.get("save_dir", ""), task.get("save_name", ""))
         self.task_status_changed.emit(tid, "completed")
         self.task_updated.emit(tid, task)
 
@@ -389,13 +395,18 @@ class TaskManager(QObject):
         audio_url = (task_info.get("audio_url") or task_info.get("audioUrl") or "").strip()
         is_blob = url.startswith("blob:")
 
-        # 防重复入队：若相同链接（含音轨）正在等待或下载中，直接复用已有任务，避免连击或超时重试下载两份
+        seg_start = task_info.get("segment_start")
+        seg_end = task_info.get("segment_end")
+
+        # 防重复入队：若相同链接（含音轨与分片区间）正在等待或下载中，直接复用已有任务，避免连击或超时重试下载两份
         if url and not is_blob:
             with self._lock:
                 for existing in self._tasks:
                     if (
                         existing.get("url") == url
                         and (existing.get("audio_url") or "") == audio_url
+                        and existing.get("segment_start") == seg_start
+                        and existing.get("segment_end") == seg_end
                         and existing.get("status") in ("waiting", "downloading")
                     ):
                         return existing["id"]
@@ -441,6 +452,9 @@ class TaskManager(QObject):
             "user_agent": task_info.get("user_agent") or "",
             "verification_required": task_info.get("verification_required", False),
             "verification_url": task_info.get("verification_url", ""),
+            "segment_start": seg_start,
+            "segment_end": seg_end,
+            "transcode_mp4": bool(task_info.get("transcode_mp4", False)),
             "status": "error" if is_blob else ("waiting" if auto_start else "paused"),
             "progress": 0.0,
             "speed": "失败" if is_blob else "",
@@ -454,6 +468,8 @@ class TaskManager(QObject):
             "created_at": now,
             "logs": [f"[{now}] 任务初始化", f"[{now}] 检测到 blob: 内存流地址，已标记错误"] if is_blob else []
         }
+        if "del_after_done" in task_info and task_info["del_after_done"] is not None:
+            task["del_after_done"] = bool(task_info["del_after_done"])
 
         if is_blob:
             diag_title, diag_hint, log_p = record_download_error(task, blob_err, task["logs"])
@@ -717,11 +733,15 @@ class TaskManager(QObject):
             final_status = task.get("status", "paused")
             try:
                 if success:
-                    if (not output_path or not os.path.exists(output_path)):
+                    if not output_path or not os.path.exists(output_path) or os.path.getsize(output_path) <= 0:
                         found_fallback = _find_completed_output_on_disk(task)
-                        if found_fallback:
+                        if found_fallback and os.path.exists(found_fallback) and os.path.getsize(found_fallback) > 0:
                             output_path = found_fallback
+                        else:
+                            success = False
+                            message = message if (message and message != "下载并合并成功") else "下载结束但未生成有效视频文件（可能因站点限流 429、分片缺失或合并失败）"
 
+                if success:
                     file_sz = 0
                     media_info = {}
                     if output_path and os.path.exists(output_path):
@@ -753,7 +773,8 @@ class TaskManager(QObject):
                         self._active_workers.pop(task_id, None)
                         final_status = "completed"
 
-                    _cleanup_task_temp_dirs(task_id, task.get("save_dir", ""), task.get("save_name", ""))
+                    if task.get("del_after_done", config.get("del_tmp_files", True)):
+                        _cleanup_task_temp_dirs(task_id, task.get("save_dir", ""), task.get("save_name", ""))
 
                     # 可选后处理：若用户手动开启了"下载完成后自动高清画质增强" (默认关闭)
                     if (
@@ -775,24 +796,34 @@ class TaskManager(QObject):
                             def _on_enh_done(enh_ok, _enh_msg):
                                 if enh_ok and os.path.exists(hd_out) and os.path.getsize(hd_out) > 4096:
                                     mi = {}
+                                    orig_mi = {}
                                     try:
                                         sz_hd = os.path.getsize(hd_out)
                                         mi = probe_media_info(hd_out)
+                                        orig_mi = probe_media_info(output_path)
                                     except Exception:
                                         sz_hd = 0
-                                    with self._lock:
-                                        task["output_file"] = hd_out
-                                        if sz_hd > 0:
-                                            task["total_bytes"] = sz_hd
-                                            task["downloaded_bytes"] = sz_hd
-                                        if mi.get("resolution") and mi.get("resolution") != "未知":
-                                            task["resolution"] = format_resolution(mi.get("resolution"))
-                                    # 增强成功后清理未增强原文件，避免 Downloads 目录同时保留两份视频
-                                    try:
-                                        if output_path and os.path.exists(output_path) and os.path.abspath(hd_out) != os.path.abspath(output_path):
-                                            os.remove(output_path)
-                                    except Exception:
-                                        pass
+                                    hd_dur = float(mi.get("duration") or 0)
+                                    orig_dur = float(orig_mi.get("duration") or 0)
+                                    if orig_dur > 10.0 and (hd_dur <= 0 or hd_dur < orig_dur * 0.9):
+                                        try:
+                                            os.remove(hd_out)
+                                        except Exception:
+                                            pass
+                                    else:
+                                        with self._lock:
+                                            task["output_file"] = hd_out
+                                            if sz_hd > 0:
+                                                task["total_bytes"] = sz_hd
+                                                task["downloaded_bytes"] = sz_hd
+                                            if mi.get("resolution") and mi.get("resolution") != "未知":
+                                                task["resolution"] = format_resolution(mi.get("resolution"))
+                                        # 增强成功后清理未增强原文件，避免 Downloads 目录同时保留两份视频
+                                        try:
+                                            if output_path and os.path.exists(output_path) and os.path.abspath(hd_out) != os.path.abspath(output_path):
+                                                os.remove(output_path)
+                                        except Exception:
+                                            pass
                                 with self._lock:
                                     task["speed"] = "完成"
                                 self.save_tasks()

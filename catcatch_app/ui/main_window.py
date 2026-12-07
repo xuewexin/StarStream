@@ -1240,14 +1240,14 @@ class MainWindow(QMainWindow):
                 4000
             )
 
-        # 屏幕右下角现代化桌面弹窗提醒
-        if task:
-            try:
-                notifier = DownloadNotifyDialog(task, is_success=True, parent=self)
-                self._active_notifiers.append(notifier)
-                notifier.show()
-            except Exception as e:
-                print(f"[Notifier] 弹窗展示异常: {e}")
+            # 屏幕右下角现代化桌面弹窗提醒
+            if task:
+                try:
+                    notifier = DownloadNotifyDialog(task, is_success=True, parent=self)
+                    self._active_notifiers.append(notifier)
+                    notifier.show()
+                except Exception as e:
+                    print(f"[Notifier] 弹窗展示异常: {e}")
 
         # 检查是否全部下载完成并触发计划关机
         if hasattr(self, "chk_auto_shutdown") and self.chk_auto_shutdown.isChecked():
@@ -1274,14 +1274,14 @@ class MainWindow(QMainWindow):
                 5000
             )
 
-        # 屏幕右下角现代化桌面弹窗提醒
-        if task:
-            try:
-                notifier = DownloadNotifyDialog(task, is_success=False, parent=self)
-                self._active_notifiers.append(notifier)
-                notifier.show()
-            except Exception as e:
-                print(f"[Notifier] 弹窗展示异常: {e}")
+            # 屏幕右下角现代化桌面弹窗提醒
+            if task:
+                try:
+                    notifier = DownloadNotifyDialog(task, is_success=False, parent=self)
+                    self._active_notifiers.append(notifier)
+                    notifier.show()
+                except Exception as e:
+                    print(f"[Notifier] 弹窗展示异常: {e}")
 
     def _on_task_removed(self, task_id):
         self.refresh_table()
@@ -1513,12 +1513,11 @@ class MainWindow(QMainWindow):
 
     def _toggle_floating_widget(self):
         if self.floating_widget.isVisible():
-            if hasattr(self.floating_widget, '_dashboard') and self.floating_widget._dashboard.isVisible():
-                self.floating_widget._dashboard.hide()
-            self.floating_widget.hide()
-            config.set("show_floating_widget", False)
+            self.floating_widget._action_close_floating()
             self.statusBar().showMessage(t("mw_float_hidden"), 2000)
         else:
+            self.floating_widget.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+            self.floating_widget.setEnabled(True)
             self.floating_widget.show()
             config.set("show_floating_widget", True)
             self.statusBar().showMessage(t("mw_float_shown"), 3000)

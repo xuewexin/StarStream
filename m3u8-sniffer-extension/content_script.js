@@ -68,7 +68,7 @@
       'dplayer', 'ckplayer', 'artplayer', 'xgplayer', 'aliplayer', 'player',
       'video', 'iframe', 'play', 'mp4', 'm3u8', 'media', '播放器', '视频播放',
       '全屏视频播放器', '全屏播放器', 'html5视频播放器', '网页视频播放器',
-      '无标题', 'untitled', 'index', 'default'
+      '无标题', 'untitled', 'index', 'default', '91porn', 'chinese homemade video'
     ];
     if (generic.includes(t) || generic.some(g => t === `${g}.html` || t === `${g}.php`)) return true;
     if (t.includes('播放器') || t.includes('player') || t === '全屏视频' || t === '视频播放') return true;
@@ -76,7 +76,7 @@
   }
 
   function cleanVideoTitle(raw, fallbackTabTitle) {
-    let title = (raw || '').trim();
+    let title = (raw || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
     if (isPlayerOrGenericTitle(title)) {
       if (fallbackTabTitle && !isPlayerOrGenericTitle(fallbackTabTitle)) {
         title = fallbackTabTitle.trim();
@@ -84,8 +84,9 @@
         title = '';
       }
     }
-    // 移除末尾播放器标识与盗版影视网站后缀
+    // 移除末尾播放器标识与站点噪声后缀（含 91Porn / Chinese homemade video / 常见影视站）
     title = title.replace(/\s*[-_—|]\s*(DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\s*$/i, '');
+    title = title.replace(/\s*[-_—|]\s*(?:Chinese\s+homemade\s+video|91\s*Porn|91视频|国产自拍).*$/i, '');
     title = title.replace(/\s*[-_—|]\s*(在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$/i, '');
     const defaultTitle = typeof ExtI18n !== 'undefined' ? ExtI18n.t('cap_default_video_title') : '网页视频';
     return title.trim() || fallbackTabTitle || defaultTitle;
@@ -96,6 +97,25 @@
     if (event.source !== window || !event.data || event.data.source !== 'CATCATCH_INJECTOR') return;
     const payload = event.data.payload;
     if (!payload || !payload.url || payload.url.startsWith('blob:') || isFragmentUrl(payload.url)) return;
+
+    try {
+      const ctx = collectTitleContext(null, '', payload.url);
+      if (ctx.matchedSpecific) {
+        if (!payload.titleMatched || isPlayerOrGenericTitle(payload.title)) {
+          payload.title = ctx.candidates[0] || payload.title;
+        }
+        payload.titleMatched = true;
+        const merged = [];
+        if (payload.title && !merged.includes(payload.title)) merged.push(payload.title);
+        ctx.candidates.forEach((c) => { if (c && !merged.includes(c)) merged.push(c); });
+        payload.titleCandidates = merged.slice(0, 12);
+      } else if (!Array.isArray(payload.titleCandidates) || payload.titleCandidates.length === 0) {
+        payload.titleCandidates = ctx.candidates;
+        if (payload.titleCandidates.length > 0 && isPlayerOrGenericTitle(payload.title)) {
+          payload.title = payload.titleCandidates[0];
+        }
+      }
+    } catch (e) {}
 
     chrome.runtime.sendMessage({
       action: 'SNIFFED_MEDIA',
@@ -323,10 +343,133 @@
 
   function cleanFeedTitle(raw) {
     if (!raw) return '';
-    let s = String(raw).replace(/\s+/g, ' ').trim();
+    let s = String(raw).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
     s = s.replace(/\s+#[^\s#]+/g, '').trim();
-    if (s.length > 64) s = s.slice(0, 62).trim();
+    if (s.length > 96) s = s.slice(0, 94).trim();
     return s;
+  }
+
+  function extractUrlTokensForMatch(u) {
+    if (!u || typeof u !== 'string') return [];
+    const tokens = [];
+    try {
+      const parsed = new URL(u, window.location.href);
+      tokens.push(u.split('#')[0]);
+      if (parsed.pathname && parsed.pathname.length > 6) tokens.push(parsed.pathname);
+      const fname = parsed.pathname.split('/').pop() || '';
+      const stem = fname.replace(/\.[a-z0-9]{1,6}$/i, '');
+      if (stem.length >= 6 && !/^(index|playlist|master|video|stream|chunklist)$/i.test(stem)) tokens.push(stem);
+      const vk = parsed.searchParams.get('viewkey') || parsed.searchParams.get('vid') || parsed.searchParams.get('id');
+      if (vk && vk.length >= 4) tokens.push(vk);
+    } catch (e) {}
+    return tokens;
+  }
+
+  function walkElementsDeep(root, fn) {
+    try {
+      root.querySelectorAll('video, audio, source, a[href], [data-src], [data-video], [data-hls], [data-mp4]').forEach(fn);
+      root.querySelectorAll('*').forEach((el) => {
+        if (el.shadowRoot) walkElementsDeep(el.shadowRoot, fn);
+      });
+    } catch (e) {}
+  }
+
+  function findElementByStreamUrl(streamUrl) {
+    if (!streamUrl) return null;
+    const tokens = extractUrlTokensForMatch(streamUrl);
+    let bestEl = null;
+    walkElementsDeep(document, (el) => {
+      if (bestEl) return;
+      const vals = [
+        el.currentSrc, el.src,
+        el.getAttribute && el.getAttribute('src'),
+        el.getAttribute && el.getAttribute('href'),
+        el.getAttribute && el.getAttribute('data-src'),
+        el.getAttribute && el.getAttribute('data-video'),
+        el.getAttribute && el.getAttribute('data-hls'),
+        el.getAttribute && el.getAttribute('data-mp4')
+      ].filter(Boolean);
+      if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') {
+        el.querySelectorAll('source').forEach((s) => {
+          if (s.src) vals.push(s.src);
+          const ds = s.getAttribute('data-src');
+          if (ds) vals.push(ds);
+        });
+      }
+      for (const v of vals) {
+        if (v === streamUrl || tokens.some((tk) => tk && v.includes(tk))) {
+          bestEl = el.tagName === 'SOURCE' ? (el.closest('video, audio') || el) : el;
+          return;
+        }
+      }
+    });
+    return bestEl;
+  }
+
+  function extractExclusiveContainerTitles(targetEl) {
+    const out = [];
+    if (!targetEl || targetEl.nodeType !== 1) return out;
+    const addTxt = (raw) => {
+      if (raw && typeof raw === 'string') out.push(raw);
+    };
+    ['title', 'aria-label', 'data-title', 'data-name', 'alt'].forEach((attr) => {
+      addTxt(targetEl.getAttribute(attr));
+    });
+    let cur = targetEl.parentElement;
+    for (let depth = 0; depth < 8 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+      // 如果此祖先包含多个 video，停止继续向上以防止跨卡片串用同一个标题
+      if (cur.querySelectorAll && cur.querySelectorAll('video').length > 1) break;
+      const descEl = cur.querySelector('[data-e2e="video-desc"], [data-e2e*="video-info"] h1, [data-e2e*="detail"] h1, [class*="video-info-detail"] [class*="title"]');
+      if (descEl) addTxt(cleanFeedTitle(descEl.textContent));
+      cur.querySelectorAll('#videodetails h4, .login_register_header, h1, h2, h3, h4, h5, .video-title, .vod-title, .vod_name, .title, figcaption, [class*="title"], a[title], img[alt]').forEach((node, idx) => {
+        if (idx < 8) {
+          addTxt(node.getAttribute('title') || node.getAttribute('alt') || node.textContent);
+        }
+      });
+      if (out.some((x) => x && !isPlayerOrGenericTitle(x) && !isGenericFeedTitle(x))) break;
+      cur = cur.parentElement;
+    }
+    return out;
+  }
+
+  function extractInlineScriptTitleForUrl(streamUrl) {
+    if (!streamUrl) return '';
+    const tokens = extractUrlTokensForMatch(streamUrl);
+    if (!tokens.length) return '';
+    try {
+      const scripts = document.querySelectorAll('script:not([src])');
+      for (const sc of scripts) {
+        const txt = sc.textContent || '';
+        if (!txt || txt.length > 350000) continue;
+        for (const tk of tokens) {
+          const idx = txt.indexOf(tk);
+          if (idx === -1) continue;
+          const winStart = Math.max(0, idx - 500);
+          let slice = txt.slice(winStart, Math.min(txt.length, idx + 500));
+          let localPos = idx - winStart;
+          const lb = slice.lastIndexOf('{', localPos);
+          const rb = slice.indexOf('}', localPos);
+          if (lb !== -1 && rb !== -1 && rb - lb < 800) {
+            slice = slice.slice(lb, rb + 1);
+            localPos -= lb;
+          }
+          const re = /["'](?:title|video_title|vod_name|name|desc|caption)["']\s*:\s*["']([^"'\\]{2,120})["']/gi;
+          let m;
+          let bestDist = 1e9;
+          let bestTitle = '';
+          while ((m = re.exec(slice)) !== null) {
+            const t = cleanVideoTitle(m[1]);
+            const d = Math.abs(m.index - localPos);
+            if (t && !isPlayerOrGenericTitle(t) && d < bestDist) {
+              bestDist = d;
+              bestTitle = t;
+            }
+          }
+          if (bestTitle) return bestTitle;
+        }
+      }
+    } catch (e) {}
+    return '';
   }
 
   function extractActiveVideoTitle(mediaEl) {
@@ -350,8 +493,9 @@
       const scopes = [];
       if (target) {
         let cur = target;
-        for (let i = 0; i < 9 && cur; i++) {
-          if (cur.matches && cur.matches('[data-e2e*="feed"], [data-e2e*="video"], [class*="swiper-slide-active"], [class*="xgplayer"], [class*="player"], [class*="feed"], article')) {
+        for (let i = 0; i < 8 && cur && cur !== document.body; i++) {
+          if (cur.querySelectorAll && cur.querySelectorAll('video').length > 1) break;
+          if (cur.matches && cur.matches('[data-e2e*="feed"], [data-e2e*="video"], [class*="swiper-slide-active"], [class*="xgplayer"], [class*="player"], [class*="feed"], article, .well, .item, .card')) {
             scopes.push(cur);
           }
           cur = cur.parentElement;
@@ -372,22 +516,24 @@
     return '';
   }
 
-  function resolveBestPageTitle(mediaEl) {
-    const cands = collectTitleCandidates(mediaEl);
+  function resolveBestPageTitle(mediaEl, streamUrl) {
+    const cands = collectTitleCandidates(mediaEl, '', streamUrl);
     if (cands.length > 0) return cands[0];
     return cleanVideoTitle(document.title);
   }
 
-  function collectTitleCandidates(mediaEl, extraTabTitle = '') {
+  function collectTitleContext(mediaEl, extraTabTitle = '', streamUrl = '') {
     const list = [];
     const seen = new Set();
+    let matchedSpecific = false;
 
-    function pushCand(raw, cleanSuffix = true) {
+    function pushCand(raw, cleanSuffix = true, isSpecific = false) {
       if (!raw || typeof raw !== 'string') return;
       let s = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
       if (!s || s.length < 2) return;
       if (s.length > 120) s = s.slice(0, 118).trim();
       if (isPlayerOrGenericTitle(s) || isGenericFeedTitle(s)) return;
+      if (isSpecific) matchedSpecific = true;
       if (cleanSuffix) {
         const stripped = cleanVideoTitle(s);
         // 优先提取清洗并拆分分隔符后的精简正片标题作为首选，再保留完整原标题供备选
@@ -414,21 +560,29 @@
       }
     }
 
-    // 1. 活跃视频容器 / 播放器上下文标题
-    pushCand(extractActiveVideoTitle(mediaEl), false);
-    if (mediaEl && mediaEl.nodeType === 1) {
-      ['title', 'aria-label', 'data-title', 'alt'].forEach((attr) => {
-        pushCand(mediaEl.getAttribute(attr), true);
-      });
-      const nearContainer = mediaEl.closest('article, section, [class*="player"], [class*="video"], [class*="detail"], [class*="card"]');
-      if (nearContainer) {
-        nearContainer.querySelectorAll('h1, h2, .video-title, .vod-title, .title, [class*="title"]').forEach((el, idx) => {
-          if (idx < 6) pushCand(el.textContent, true);
-        });
-      }
+    // 0. 若传入 streamUrl，优先精准定位该流所属的 DOM 节点 / 卡片容器 / 内联 JSON，实现多视频页面一视频一标题！
+    let resolvedEl = (mediaEl && mediaEl.nodeType === 1) ? mediaEl : null;
+    if (!resolvedEl && streamUrl) {
+      resolvedEl = findElementByStreamUrl(streamUrl);
+      const inlineT = extractInlineScriptTitleForUrl(streamUrl);
+      if (inlineT) pushCand(inlineT, true, true);
+    }
+    if (resolvedEl) {
+      const containerTitles = extractExclusiveContainerTitles(resolvedEl);
+      containerTitles.forEach((ct) => pushCand(ct, true, true));
     }
 
-    // 2. 结构化 Meta 标签 (og:title / twitter:title / itemprop)
+    // 1. 活跃视频容器 / 播放器上下文标题
+    pushCand(extractActiveVideoTitle(resolvedEl), false, Boolean(resolvedEl));
+
+    // 2. 视频详情页高优先级标题节点（适配 91Porn #videodetails h4 等 H4 详情站点，优先于整页 <title>）
+    try {
+      document.querySelectorAll('#videodetails h4, h4.login_register_header, #videodetails .login_register_header, .video_title, #video_title').forEach((el, idx) => {
+        if (idx < 3) pushCand(el.textContent, true, true);
+      });
+    } catch (e) {}
+
+    // 3. 结构化 Meta 标签 (og:title / twitter:title / itemprop)
     [
       'meta[property="og:title"]',
       'meta[name="twitter:title"]',
@@ -450,7 +604,7 @@
       } catch (e) {}
     });
 
-    // 3. JSON-LD 结构化数据标题
+    // 4. JSON-LD 结构化数据标题
     try {
       document.querySelectorAll('script[type="application/ld+json"]').forEach((sc, idx) => {
         if (idx > 4) return;
@@ -469,29 +623,38 @@
       });
     } catch (e) {}
 
-    // 4. 页面主标题 (h1 / h2 / 常见视频标题选择器)
+    // 5. 页面主标题 (h1 / h2 / h4 / 常见视频标题选择器)
     try {
       document.querySelectorAll('h1, h2, .video-title, h1.tit, .vod_name, .detail-title, .entry-title, .post-title').forEach((el, idx) => {
         if (idx < 8) pushCand(el.textContent, true);
       });
     } catch (e) {}
 
-    // 5. 网页 document.title（先加清洗后版本，再保留完整原标题供选择）
+    // 6. 网页 document.title（先加清洗后版本，再保留完整原标题供选择）
     const cleanedDoc = cleanVideoTitle(document.title);
     pushCand(cleanedDoc, true);
     pushCand(document.title, false);
     if (extraTabTitle) pushCand(extraTabTitle, true);
 
-    return list.slice(0, 12);
+    return { candidates: list.slice(0, 12), matchedSpecific };
+  }
+
+  function collectTitleCandidates(mediaEl, extraTabTitle = '', streamUrl = '') {
+    return collectTitleContext(mediaEl, extraTabTitle, streamUrl).candidates;
   }
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message && message.action === 'GET_ACTIVE_VIDEO_TITLE') {
       try {
-        const candidates = collectTitleCandidates(null);
-        sendResponse({ success: true, title: candidates[0] || cleanVideoTitle(document.title), candidates });
+        const ctx = collectTitleContext(null, '', message.streamUrl || '');
+        sendResponse({
+          success: true,
+          title: ctx.candidates[0] || cleanVideoTitle(document.title),
+          candidates: ctx.candidates,
+          matchedSpecific: ctx.matchedSpecific
+        });
       } catch (e) {
-        sendResponse({ success: false, title: cleanVideoTitle(document.title), candidates: [] });
+        sendResponse({ success: false, title: cleanVideoTitle(document.title), candidates: [], matchedSpecific: false });
       }
       return true;
     }
@@ -512,15 +675,17 @@
       } catch (e) {}
       try {
         document.querySelectorAll('video, audio').forEach((el) => {
-          const src = el.currentSrc || el.src;
-          const titleCandidates = collectTitleCandidates(el);
-          const resolvedTitle = titleCandidates[0] || resolveBestPageTitle(el);
+          const src = el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-video');
+          const ctx = collectTitleContext(el, '', src || '');
+          const titleCandidates = ctx.candidates;
+          const resolvedTitle = titleCandidates[0] || resolveBestPageTitle(el, src || '');
           if (src && !src.startsWith('blob:') && !isFragmentUrl(src)) {
             chrome.runtime.sendMessage({
               action: 'SNIFFED_MEDIA',
               data: {
                 url: src,
                 title: resolvedTitle,
+                titleMatched: ctx.matchedSpecific,
                 titleCandidates: titleCandidates,
                 pageUrl: window.location.href,
                 referer: window.location.href,
@@ -530,14 +695,16 @@
             }).catch(() => {});
           }
           el.querySelectorAll('source').forEach((s) => {
-            const sSrc = s.src || s.getAttribute('src');
+            const sSrc = s.src || s.getAttribute('src') || s.getAttribute('data-src');
             if (sSrc && !sSrc.startsWith('blob:') && !isFragmentUrl(sSrc)) {
+              const sCtx = collectTitleContext(el, '', sSrc);
               chrome.runtime.sendMessage({
                 action: 'SNIFFED_MEDIA',
                 data: {
                   url: sSrc,
-                  title: resolvedTitle,
-                  titleCandidates: titleCandidates,
+                  title: (sCtx.candidates[0] || resolvedTitle),
+                  titleMatched: sCtx.matchedSpecific || ctx.matchedSpecific,
+                  titleCandidates: sCtx.candidates.length ? sCtx.candidates : titleCandidates,
                   pageUrl: window.location.href,
                   referer: window.location.href,
                   mediaType: PLAYLIST_REGEX.test(sSrc) ? 'm3u8' : 'video',

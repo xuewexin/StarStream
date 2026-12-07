@@ -283,9 +283,17 @@ chrome.webRequest.onHeadersReceived.addListener(
 );
 
 // 3. 核心嗅探记录处理
+function cleanSniffedTitle(title) {
+  let s = String(title || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  s = s.replace(/\s*[-_—|]\s*(?:DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\s*$/i, "");
+  s = s.replace(/\s*[-_—|]\s*(?:Chinese\s+homemade\s+video|91\s*Porn|91视频|国产自拍).*$/i, "");
+  s = s.replace(/\s*[-_—|]\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$/i, "");
+  return s.trim();
+}
+
 function isGenericSiteTitle(title) {
   const s = (title || "").trim();
-  if (!s || /^(video|untitled|index)$/i.test(s) || s.includes("未命名")) return true;
+  if (!s || /^(video|untitled|index|dplayer|ckplayer|artplayer|xgplayer|aliplayer|player|91porn|chinese homemade video)$/i.test(s) || s.includes("未命名")) return true;
   return /^[^\-—|]{1,12}\s*[-—|]\s*(记录美好生活|首页|推荐|发现|精选|热门)$/.test(s);
 }
 
@@ -299,7 +307,8 @@ async function captureMediaRequest(details, respInfo) {
   }
 
   let tabId = details.tabId;
-  let pageTitle = details.pageTitle || "";
+  let pageTitle = cleanSniffedTitle(details.pageTitle || "");
+  let titleMatched = Boolean(details.titleMatched);
   let pageUrl = details.pageUrl || "";
 
   if (tabId === undefined || tabId === null || tabId < 0) {
@@ -307,7 +316,7 @@ async function captureMediaRequest(details, respInfo) {
       const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
       if (activeTabs && activeTabs[0]) {
         tabId = activeTabs[0].id;
-        pageTitle = pageTitle || activeTabs[0].title || "";
+        pageTitle = pageTitle || cleanSniffedTitle(activeTabs[0].title || "");
         pageUrl = pageUrl || activeTabs[0].url || "";
       }
     } catch (e) {}
@@ -315,27 +324,37 @@ async function captureMediaRequest(details, respInfo) {
     try {
       const tab = await chrome.tabs.get(tabId);
       if (tab) {
-        pageTitle = pageTitle || tab.title || "";
+        pageTitle = pageTitle || cleanSniffedTitle(tab.title || "");
         pageUrl = pageUrl || tab.url || "";
       }
     } catch (e) {}
   }
 
   let titleCandidates = Array.isArray(details.titleCandidates) ? details.titleCandidates.filter(Boolean) : [];
-  if (tabId > 0 && (!pageTitle || isGenericSiteTitle(pageTitle) || titleCandidates.length === 0)) {
+  if (tabId > 0 && (!titleMatched || !pageTitle || isGenericSiteTitle(pageTitle) || titleCandidates.length === 0)) {
     try {
       const titleRes = await new Promise((resolve) => {
-        chrome.tabs.sendMessage(tabId, { action: "GET_ACTIVE_VIDEO_TITLE" }, (res) => {
+        chrome.tabs.sendMessage(tabId, { action: "GET_ACTIVE_VIDEO_TITLE", streamUrl: url }, (res) => {
           if (chrome.runtime.lastError || !res) resolve(null);
           else resolve(res);
         });
       });
       if (titleRes) {
-        if (Array.isArray(titleRes.candidates) && titleRes.candidates.length > 0 && titleCandidates.length === 0) {
-          titleCandidates = titleRes.candidates;
-        }
-        if (titleRes.title && !isGenericSiteTitle(titleRes.title) && (!pageTitle || isGenericSiteTitle(pageTitle))) {
-          pageTitle = titleRes.title;
+        if (titleRes.matchedSpecific && titleRes.title && !isGenericSiteTitle(titleRes.title)) {
+          pageTitle = cleanSniffedTitle(titleRes.title) || titleRes.title;
+          titleMatched = true;
+          if (Array.isArray(titleRes.candidates) && titleRes.candidates.length > 0) {
+            const mergedCands = [...titleRes.candidates];
+            titleCandidates.forEach((c) => { if (c && !mergedCands.includes(c)) mergedCands.push(c); });
+            titleCandidates = mergedCands.slice(0, 12);
+          }
+        } else {
+          if (Array.isArray(titleRes.candidates) && titleRes.candidates.length > 0 && titleCandidates.length === 0) {
+            titleCandidates = titleRes.candidates;
+          }
+          if (titleRes.title && !isGenericSiteTitle(titleRes.title) && (!pageTitle || isGenericSiteTitle(pageTitle))) {
+            pageTitle = cleanSniffedTitle(titleRes.title) || titleRes.title;
+          }
         }
       }
     } catch (e) {}
@@ -541,6 +560,7 @@ async function captureMediaRequest(details, respInfo) {
     audioUrl: details.audioUrl || "",
     tabId: tabId,
     pageTitle: pageTitle,
+    titleMatched: titleMatched,
     titleCandidates: titleCandidates,
     pageUrl: pageUrl,
     mediaType: mediaType,
@@ -639,16 +659,23 @@ async function insertIntoStorage(entry) {
       old.mediaType = entry.mediaType;
     }
     if (entry.pageTitle && !isGenericSiteTitle(entry.pageTitle)) {
-      if (!old.pageTitle || old.pageTitle.includes("未命名") || old.pageTitle === "B站视频" || isGenericSiteTitle(old.pageTitle) || entry.sourceType === "event_play") {
+      if (entry.titleMatched) {
+        old.pageTitle = entry.pageTitle;
+        old.titleMatched = true;
+      } else if (!old.titleMatched && (!old.pageTitle || old.pageTitle.includes("未命名") || old.pageTitle === "B站视频" || isGenericSiteTitle(old.pageTitle) || entry.sourceType === "event_play")) {
         old.pageTitle = entry.pageTitle;
       }
     }
     if (Array.isArray(entry.titleCandidates) && entry.titleCandidates.length > 0) {
-      const merged = [...(Array.isArray(old.titleCandidates) ? old.titleCandidates : [])];
-      entry.titleCandidates.forEach((c) => {
-        if (c && !merged.includes(c)) merged.push(c);
+      const existing = Array.isArray(old.titleCandidates) ? old.titleCandidates : [];
+      const merged = entry.titleMatched && !old.titleMatched
+        ? [...entry.titleCandidates, ...existing]
+        : [...existing, ...entry.titleCandidates];
+      const dedup = [];
+      merged.forEach((c) => {
+        if (c && !dedup.includes(c)) dedup.push(c);
       });
-      old.titleCandidates = merged.slice(0, 12);
+      old.titleCandidates = dedup.slice(0, 12);
     }
     if (entry.resolution && (!old.resolution || old.resolution === "720P")) {
       old.resolution = entry.resolution;
@@ -1057,6 +1084,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           url: req.data.url,
           audioUrl: req.data.audioUrl || "",
           pageTitle: req.data.title || "",
+          titleMatched: Boolean(req.data.titleMatched),
           titleCandidates: Array.isArray(req.data.titleCandidates) ? req.data.titleCandidates : [],
           pageUrl: req.data.pageUrl || "",
           mediaType: req.data.mediaType || "",

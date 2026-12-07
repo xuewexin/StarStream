@@ -37,64 +37,215 @@
 
   function isGenericFeedTitle(title) {
     const s = (title || '').trim();
-    if (!s || /^(video|untitled|index)$/i.test(s) || s.includes('未命名')) return true;
+    if (!s || /^(video|untitled|index|dplayer|ckplayer|artplayer|xgplayer|aliplayer|player|91porn|chinese homemade video)$/i.test(s) || s.includes('未命名')) return true;
     return /^[^\-—|]{1,12}\s*[-—|]\s*(记录美好生活|首页|推荐|发现|精选|热门)$/.test(s);
   }
 
   function cleanFeedTitle(raw) {
     if (!raw) return '';
-    let s = String(raw).replace(/\s+/g, ' ').trim();
+    let s = String(raw).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
     s = s.replace(/\s+#[^\s#]+/g, '').trim();
-    if (s.length > 64) s = s.slice(0, 62).trim();
+    s = s.replace(/\s*[-_—|]\s*(?:Chinese\s+homemade\s+video|91\s*Porn|91视频|DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器).*$/i, '').trim();
+    if (s.length > 96) s = s.slice(0, 94).trim();
     return s;
   }
 
-  function extractActiveVideoTitle(mediaEl) {
+  function walkDomDeep(root, visitor) {
     try {
-      const vw = window.innerWidth || 1280;
-      const vh = window.innerHeight || 720;
-      let target = (mediaEl && mediaEl.nodeType === 1) ? mediaEl : null;
-      if (!target) {
-        const videos = Array.from(document.querySelectorAll('video'));
-        let bestScore = -1;
-        for (const v of videos) {
-          const rect = v.getBoundingClientRect();
-          if (rect.width < 120 || rect.height < 120) continue;
-          const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
-          const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
-          let score = visW * visH;
-          if (!v.paused) score *= 3;
-          if (score > bestScore) { bestScore = score; target = v; }
+      const els = root.querySelectorAll('video, audio, source, iframe, [data-src], [data-video], [data-hls], [data-mp4]');
+      els.forEach((el) => visitor(el));
+      root.querySelectorAll('*').forEach((el) => {
+        if (el.shadowRoot) walkDomDeep(el.shadowRoot, visitor);
+      });
+    } catch (e) {}
+  }
+
+  function extractUrlMatchTokens(u) {
+    if (!u || typeof u !== 'string') return [];
+    const tokens = [];
+    try {
+      const parsed = new URL(u, window.location.href);
+      tokens.push(u.split('#')[0]);
+      if (parsed.pathname && parsed.pathname.length > 6) tokens.push(parsed.pathname);
+      const fname = parsed.pathname.split('/').pop() || '';
+      const stem = fname.replace(/\.[a-z0-9]{1,6}$/i, '');
+      if (stem.length >= 6 && !/^(index|playlist|master|video|stream|chunklist)$/i.test(stem)) tokens.push(stem);
+      const vk = parsed.searchParams.get('viewkey') || parsed.searchParams.get('vid') || parsed.searchParams.get('id');
+      if (vk && vk.length >= 4) tokens.push(vk);
+    } catch (e) {}
+    return tokens;
+  }
+
+  function findMediaElementForUrl(streamUrl) {
+    if (!streamUrl) return null;
+    const tokens = extractUrlMatchTokens(streamUrl);
+    let found = null;
+    walkDomDeep(document, (el) => {
+      if (found) return;
+      const attrs = [
+        el.currentSrc, el.src,
+        el.getAttribute && el.getAttribute('src'),
+        el.getAttribute && el.getAttribute('data-src'),
+        el.getAttribute && el.getAttribute('data-video'),
+        el.getAttribute && el.getAttribute('data-hls'),
+        el.getAttribute && el.getAttribute('data-mp4')
+      ].filter(Boolean);
+      if (!attrs.length && el.querySelectorAll) {
+        el.querySelectorAll('source').forEach((s) => {
+          if (s.src) attrs.push(s.src);
+          const ds = s.getAttribute('data-src');
+          if (ds) attrs.push(ds);
+        });
+      }
+      for (const a of attrs) {
+        if (a === streamUrl || tokens.some((tk) => tk && a.includes(tk))) {
+          found = el.tagName === 'SOURCE' ? (el.closest('video, audio') || el) : el;
+          return;
         }
       }
-      const scopes = [];
-      if (target) {
-        let cur = target;
-        for (let i = 0; i < 9 && cur; i++) {
-          if (cur.matches && cur.matches('[data-e2e*="feed"], [data-e2e*="video"], [class*="swiper-slide-active"], [class*="xgplayer"], [class*="player"], [class*="feed"], article')) {
-            scopes.push(cur);
+    });
+    return found;
+  }
+
+  function extractTitleFromContainer(sc) {
+    if (!sc || !sc.querySelector) return '';
+    // 1. 短视频 Feed（抖音/快手等）
+    const descEl = sc.querySelector('[data-e2e="video-desc"], [data-e2e*="video-info"] h1, [data-e2e*="detail"] h1, [class*="video-info-detail"] [class*="title"], [class*="desc"], [class*="caption"]');
+    const authEl = sc.querySelector('[data-e2e="feed-video-nickname"], [data-e2e*="user-info"] [class*="name"], [data-e2e*="author"] span, [class*="account-name"], [class*="author-name"]');
+    const desc = cleanFeedTitle(descEl ? descEl.textContent : '');
+    const auth = cleanFeedTitle((authEl ? authEl.textContent : '').replace(/^@+/, ''));
+    if (desc && desc.length >= 2 && !isGenericFeedTitle(desc)) {
+      return auth && !desc.includes(auth) && !isGenericFeedTitle(auth) ? `${desc} - ${auth}` : desc;
+    }
+    // 2. 视频详情页 / 卡片容器精确标题（含 91porn #videodetails h4、列表卡片 a[title]）
+    const selectors = [
+      '#videodetails h4', 'h4.login_register_header', '.login_register_header',
+      'h1', 'h2', 'h3', 'h4', 'h5',
+      '.video-title', '.vod-title', '.vod_name', '.detail-title', '.post-title', '.entry-title',
+      'figcaption', '[class*="video-title"]', '[class*="title"]:not(style):not(script)',
+      'a[title]', 'img[alt]'
+    ];
+    for (const sel of selectors) {
+      try {
+        const els = sc.querySelectorAll(sel);
+        for (const node of els) {
+          const raw = node.getAttribute && (node.getAttribute('title') || node.getAttribute('alt')) || node.textContent || '';
+          const t = cleanFeedTitle(raw);
+          if (t && t.length >= 2 && !isGenericFeedTitle(t)) return t;
+        }
+      } catch (e) {}
+    }
+    if (auth && auth.length >= 2 && !isGenericFeedTitle(auth)) return auth;
+    return '';
+  }
+
+  function extractNearbyJsonTitleForUrl(streamUrl) {
+    if (!streamUrl) return '';
+    const tokens = extractUrlMatchTokens(streamUrl);
+    if (!tokens.length) return '';
+    try {
+      const scripts = document.querySelectorAll('script:not([src])');
+      for (const sc of scripts) {
+        const txt = sc.textContent || '';
+        if (!txt || txt.length > 350000) continue;
+        for (const tk of tokens) {
+          const idx = txt.indexOf(tk);
+          if (idx === -1) continue;
+          const winStart = Math.max(0, idx - 500);
+          const winEnd = Math.min(txt.length, idx + 500);
+          let slice = txt.slice(winStart, winEnd);
+          let localPos = idx - winStart;
+          const lb = slice.lastIndexOf('{', localPos);
+          const rb = slice.indexOf('}', localPos);
+          if (lb !== -1 && rb !== -1 && rb - lb < 800) {
+            slice = slice.slice(lb, rb + 1);
+            localPos -= lb;
           }
-          cur = cur.parentElement;
+          const re = /["'](?:title|video_title|vod_name|name|desc|caption)["']\s*:\s*["']([^"'\\]{2,120})["']/gi;
+          let m;
+          let bestDist = 1e9;
+          let bestTitle = '';
+          while ((m = re.exec(slice)) !== null) {
+            const t = cleanFeedTitle(m[1]);
+            const d = Math.abs(m.index - localPos);
+            if (t && !isGenericFeedTitle(t) && d < bestDist) {
+              bestDist = d;
+              bestTitle = t;
+            }
+          }
+          if (bestTitle) return bestTitle;
         }
-        if (target.parentElement) scopes.push(target.parentElement);
-      }
-      for (const sc of scopes) {
-        const descEl = sc.querySelector('[data-e2e="video-desc"], [data-e2e*="video-info"] h1, [data-e2e*="detail"] h1, [class*="video-info-detail"] [class*="title"], [class*="desc"], [class*="caption"]');
-        const authEl = sc.querySelector('[data-e2e="feed-video-nickname"], [data-e2e*="user-info"] [class*="name"], [data-e2e*="author"] span, [class*="account-name"], [class*="author-name"]');
-        const desc = cleanFeedTitle(descEl ? descEl.textContent : '');
-        const auth = cleanFeedTitle((authEl ? authEl.textContent : '').replace(/^@+/, ''));
-        if (desc && desc.length >= 2) {
-          return auth && !desc.includes(auth) ? `${desc} - ${auth}` : desc;
-        }
-        if (auth && auth.length >= 2) return auth;
       }
     } catch (e) {}
     return '';
   }
 
+  function extractActiveVideoTitle(mediaEl, streamUrl) {
+    try {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      let target = (mediaEl && mediaEl.nodeType === 1) ? mediaEl : findMediaElementForUrl(streamUrl);
+      if (!target && streamUrl) {
+        const jsonT = extractNearbyJsonTitleForUrl(streamUrl);
+        if (jsonT) return { title: jsonT, matched: true };
+      }
+      if (target) {
+        const directAttrs = ['title', 'aria-label', 'data-title', 'data-name', 'alt'];
+        for (const attr of directAttrs) {
+          const v = cleanFeedTitle(target.getAttribute && target.getAttribute(attr));
+          if (v && v.length >= 2 && !isGenericFeedTitle(v)) return { title: v, matched: true };
+        }
+        // 只在 exclusive 容器内向上查找：一旦祖先包含超过1个 video，说明跨出了单条视频卡片，立刻停止防串名！
+        let cur = target.parentElement;
+        for (let i = 0; i < 8 && cur && cur !== document.body && cur !== document.documentElement; i++) {
+          const vidCount = cur.querySelectorAll ? cur.querySelectorAll('video').length : 0;
+          if (vidCount > 1) break;
+          const t = extractTitleFromContainer(cur);
+          if (t) return { title: t, matched: true };
+          cur = cur.parentElement;
+        }
+      }
+      // 无精确媒体节点时，退回详情页主视频容器或视口最核心播放器
+      const detailHdr = document.querySelector('#videodetails h4, h4.login_register_header, #videodetails .login_register_header');
+      if (detailHdr) {
+        const dt = cleanFeedTitle(detailHdr.textContent);
+        if (dt && dt.length >= 2 && !isGenericFeedTitle(dt)) return { title: dt, matched: true };
+      }
+      if (!target) {
+        const videos = Array.from(document.querySelectorAll('video'));
+        if (videos.length === 1) {
+          const only = extractTitleFromContainer(videos[0].parentElement) || cleanFeedTitle(videos[0].getAttribute('title'));
+          if (only) return { title: only, matched: true };
+        } else if (videos.length > 1) {
+          let bestScore = -1;
+          for (const v of videos) {
+            const rect = v.getBoundingClientRect();
+            if (rect.width < 120 || rect.height < 120) continue;
+            const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+            const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+            let score = visW * visH;
+            if (!v.paused) score *= 3;
+            if (score > bestScore) { bestScore = score; target = v; }
+          }
+          if (target) {
+            let cur = target.parentElement;
+            for (let i = 0; i < 6 && cur && cur !== document.body; i++) {
+              if (cur.querySelectorAll && cur.querySelectorAll('video').length > 1) break;
+              const t = extractTitleFromContainer(cur);
+              if (t) return { title: t, matched: true };
+              cur = cur.parentElement;
+            }
+          }
+        }
+      }
+    } catch (e) {}
+    return { title: '', matched: false };
+  }
+
   function notifyMedia(data) {
     if (!data || !data.url) return;
-    const url = data.url;
+    let url = String(data.url).trim().replace(/\\\//g, '/').replace(/\\u002[fF]/g, '/').replace(/\\u0026/g, '&');
+    if (url.startsWith('//')) url = window.location.protocol + url;
     if (url.startsWith('blob:') || url.startsWith('data:') || url.startsWith('chrome:') || url.startsWith('javascript:')) {
       return;
     }
@@ -102,10 +253,17 @@
       return;
     }
 
-    const docTitle = document.title || '';
+    const docTitle = cleanFeedTitle(document.title || '') || (document.title || '');
     let resolvedTitle = data.title || '';
+    let titleMatched = Boolean(data.titleMatched);
     if (!resolvedTitle || isGenericFeedTitle(resolvedTitle)) {
-      resolvedTitle = extractActiveVideoTitle(data._mediaEl || null) || docTitle;
+      const ctx = extractActiveVideoTitle(data._mediaEl || null, url);
+      if (ctx && ctx.title) {
+        resolvedTitle = ctx.title;
+        titleMatched = Boolean(ctx.matched);
+      } else {
+        resolvedTitle = docTitle;
+      }
     }
 
     const cacheKey = `${url}|${data.audioUrl || ''}`;
@@ -126,6 +284,7 @@
           url: url,
           audioUrl: data.audioUrl || '',
           title: resolvedTitle,
+          titleMatched: titleMatched,
           pageUrl: window.location.href,
           referer: window.location.href,
           userAgent: navigator.userAgent,
@@ -166,7 +325,8 @@
         notifyMedia({
           url: src,
           mediaType: isAudio ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
-          sourceType: 'media_load'
+          sourceType: 'media_load',
+          _mediaEl: this
         });
       }
     } catch (e) {}
@@ -247,6 +407,30 @@
             mimeType: ctype,
             sourceType: 'fetch_content_type'
           });
+        } else if (ctype.includes('json') || ctype.includes('javascript')) {
+          res.clone().text().then((text) => {
+            if (!text || text.length > 400000) return;
+            const norm = text.replace(/\\\//g, '/').replace(/\\u002[fF]/g, '/').replace(/\\u0026/g, '&');
+            const matches = norm.match(/https?:\/\/[^"'<>\s\\]+\.(?:m3u8|mpd|mp4|flv|webm)(?:\?[^"'<>\s\\]*)?/gi);
+            if (matches) {
+              const seenApi = new Set();
+              for (const rawU of matches) {
+                if (seenApi.has(rawU) || isFragment(rawU)) continue;
+                seenApi.add(rawU);
+                const idx = norm.indexOf(rawU);
+                const near = norm.slice(Math.max(0, idx - 360), Math.min(norm.length, idx + 360));
+                const tm = near.match(/["'](?:title|video_title|vod_name|name|desc)["']\s*:\s*["']([^"'\\]{2,100})["']/i);
+                const nearTitle = tm ? cleanFeedTitle(tm[1]) : '';
+                notifyMedia({
+                  url: rawU,
+                  mediaType: guessMediaType(rawU),
+                  title: nearTitle && !isGenericFeedTitle(nearTitle) ? nearTitle : '',
+                  titleMatched: Boolean(nearTitle && !isGenericFeedTitle(nearTitle)),
+                  sourceType: 'fetch_json_media'
+                });
+              }
+            }
+          }).catch(() => {});
         } else if (ctype.includes('octet-stream') || ctype.includes('text/plain') || !ctype) {
           // 猫抓核心逻辑：克隆并嗅探响应前缀，若为 #EXTM3U 清单则放行
           res.clone().text().then((text) => {
@@ -437,30 +621,100 @@
       }
     } catch (e) {}
 
-    // 扫描 DOM 中的 video, audio, source 标签
+    // 扫描 DOM 中的 video, audio, source 标签（含 Shadow DOM 与 data-src 懒加载）
     try {
-      document.querySelectorAll('video, audio').forEach((el) => {
-        const src = el.currentSrc || el.src;
-        if (src && !src.startsWith('blob:') && !src.startsWith('data:') && !isFragment(src)) {
-          notifyMedia({
-            url: src,
-            mediaType: el.tagName.toLowerCase() === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
-            sourceType: 'dom_element',
-            _mediaEl: el
-          });
-        }
-        el.querySelectorAll('source').forEach((s) => {
-          const sSrc = s.src || s.getAttribute('src');
-          if (sSrc && !sSrc.startsWith('blob:') && !sSrc.startsWith('data:') && !isFragment(sSrc)) {
+      walkDomDeep(document, (el) => {
+        const tag = (el.tagName || '').toLowerCase();
+        const ownerMedia = tag === 'source' ? (el.closest('video, audio') || el) : el;
+        const candidates = [
+          el.currentSrc,
+          el.src,
+          el.getAttribute && el.getAttribute('src'),
+          el.getAttribute && el.getAttribute('data-src'),
+          el.getAttribute && el.getAttribute('data-video'),
+          el.getAttribute && el.getAttribute('data-hls'),
+          el.getAttribute && el.getAttribute('data-mp4')
+        ].filter(Boolean);
+        candidates.forEach((rawSrc) => {
+          let src = String(rawSrc).trim();
+          if (src.startsWith('//')) src = window.location.protocol + src;
+          if (!src || src.startsWith('blob:') || src.startsWith('data:') || isFragment(src)) return;
+          if (tag === 'video' || tag === 'audio' || tag === 'source' || MEDIA_REGEX.test(src) || PLAYLIST_REGEX.test(src) || SHORT_VIDEO_CDN_REGEX.test(src) || STREAM_KEYWORD_REGEX.test(src)) {
             notifyMedia({
-              url: sSrc,
-              mediaType: PLAYLIST_REGEX.test(sSrc) ? 'm3u8' : 'video',
-              sourceType: 'dom_source',
-              _mediaEl: el
+              url: src,
+              mediaType: tag === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
+              sourceType: 'dom_element',
+              _mediaEl: ownerMedia
             });
           }
         });
       });
+    } catch (e) {}
+
+    // 扫描常见播放器实例与内联脚本中的隐藏流地址 (含 91porn strencode2 / VideoJS / DPlayer / Artplayer / player_aaaa)
+    try {
+      if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
+        window.videojs.getAllPlayers().forEach((p) => {
+          try {
+            const s = (typeof p.currentSrc === 'function' ? p.currentSrc() : '') || (typeof p.src === 'function' ? p.src() : '');
+            if (s && typeof s === 'string' && !s.startsWith('blob:')) {
+              notifyMedia({ url: s, mediaType: guessMediaType(s), sourceType: 'videojs_player', _mediaEl: p.el_ || null });
+            }
+          } catch (e) {}
+        });
+      }
+      if (window.jwplayer) {
+        const jp = window.jwplayer();
+        const pl = jp && typeof jp.getPlaylist === 'function' ? jp.getPlaylist() : null;
+        if (Array.isArray(pl)) {
+          pl.forEach((it) => {
+            const s = it && (it.file || (it.sources && it.sources[0] && it.sources[0].file));
+            if (s) notifyMedia({ url: s, mediaType: guessMediaType(s), title: it.title || '', titleMatched: Boolean(it.title), sourceType: 'jwplayer' });
+          });
+        }
+      }
+      if (window.player_aaaa && window.player_aaaa.url && /^https?:|^\/\//i.test(window.player_aaaa.url)) {
+        const vName = window.player_aaaa.vod_data && window.player_aaaa.vod_data.vod_name;
+        notifyMedia({
+          url: window.player_aaaa.url,
+          mediaType: guessMediaType(window.player_aaaa.url),
+          title: vName || '',
+          titleMatched: Boolean(vName),
+          sourceType: 'player_aaaa'
+        });
+      }
+    } catch (e) {}
+
+    try {
+      const scripts = document.querySelectorAll('script:not([src])');
+      for (const sc of scripts) {
+        let txt = sc.textContent || '';
+        if (!txt || txt.length > 300000) continue;
+        // 尝试还原 URI 编码片段（常见于 91porn 等页面的 <source> / strencode2 文本）
+        if (txt.includes('%3C') || txt.includes('%3c') || txt.includes('http%3A') || txt.includes('http%3a')) {
+          try { txt += '\n' + decodeURIComponent(txt); } catch (e) {}
+        }
+        const norm = txt.replace(/\\\//g, '/').replace(/\\u002[fF]/g, '/').replace(/\\u0026/g, '&');
+        const urls = norm.match(/https?:\/\/[^"'<>\s\\`]+\.(?:m3u8|mpd|mp4|flv)(?:\?[^"'<>\s\\`]*)?/gi);
+        if (urls) {
+          const seenSc = new Set();
+          for (const rawU of urls) {
+            if (seenSc.has(rawU) || isFragment(rawU) || seenSc.size >= 12) continue;
+            seenSc.add(rawU);
+            const idx = norm.indexOf(rawU);
+            const near = norm.slice(Math.max(0, idx - 320), Math.min(norm.length, idx + 320));
+            const tm = near.match(/["'](?:title|video_title|vod_name|name)["']\s*:\s*["']([^"'\\]{2,100})["']/i);
+            const nearT = tm ? cleanFeedTitle(tm[1]) : '';
+            notifyMedia({
+              url: rawU,
+              mediaType: guessMediaType(rawU),
+              title: nearT && !isGenericFeedTitle(nearT) ? nearT : '',
+              titleMatched: Boolean(nearT && !isGenericFeedTitle(nearT)),
+              sourceType: 'inline_script_media'
+            });
+          }
+        }
+      }
     } catch (e) {}
 
     // 扫描 iframe 引用

@@ -197,6 +197,147 @@ object AndroidMediaMuxer {
         return remuxTsToMp4Native(inputFile, outputMp4)
     }
 
+    /**
+     * 将有序分片列表（支持多组 DISCONTINUITY 独立重整时间戳、可选 libx264 重编码转码）合并封装为完整 MP4
+     */
+    fun mergeSegmentsToMp4(
+        tmpDir: File,
+        segFiles: List<File>,
+        initFile: File? = null,
+        discontinuityGroups: List<Int>? = null,
+        outputMp4: File,
+        transcodeMp4: Boolean = false
+    ): Boolean {
+        val validSegs = segFiles.filter { it.exists() && it.length() > 0 }
+        if (validSegs.isEmpty()) return false
+        outputMp4.parentFile?.mkdirs()
+
+        // 按 DISCONTINUITY 分组，先各自归零时间戳并打包为标准段文件，再统一 concat，防止多段拼接掉时长或音画飘移
+        val hasDiscontinuity = discontinuityGroups != null && discontinuityGroups.distinct().size > 1
+        val workPrefix = "mmerge_${System.currentTimeMillis()}"
+        val partFiles = mutableListOf<File>()
+        try {
+            if (initFile != null && initFile.exists() && initFile.length() > 0) {
+                // fMP4 带 init 段：按二进制拼接后 remux 或转码
+                val combined = File(tmpDir, "${workPrefix}_fmp4_raw.mp4")
+                combined.outputStream().use { fos ->
+                    initFile.inputStream().use { it.copyTo(fos) }
+                    validSegs.forEach { f -> f.inputStream().use { it.copyTo(fos) } }
+                }
+                if (transcodeMp4) {
+                    val tcCmd = arrayOf(
+                        "-y", "-fflags", "+genpts+discardcorrupt", "-i", combined.absolutePath,
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputMp4.absolutePath
+                    )
+                    if (runFfmpeg(tcCmd) && outputMp4.exists() && outputMp4.length() > 1024) return true
+                }
+                return remuxTsToMp4(combined, outputMp4)
+            }
+
+            if (hasDiscontinuity && discontinuityGroups != null && discontinuityGroups.size == segFiles.size) {
+                val grouped = linkedMapOf<Int, MutableList<File>>()
+                for (i in segFiles.indices) {
+                    val sf = segFiles[i]
+                    if (sf.exists() && sf.length() > 0) {
+                        grouped.getOrPut(discontinuityGroups[i]) { mutableListOf() }.add(sf)
+                    }
+                }
+                var gIdx = 0
+                for ((_, filesInGroup) in grouped) {
+                    if (filesInGroup.isEmpty()) continue
+                    val listFile = File(tmpDir, "${workPrefix}_g${gIdx}.txt")
+                    listFile.writeText(filesInGroup.joinToString("\n") {
+                        "file '${it.absolutePath.replace("'", "'\\''")}'"
+                    })
+                    val partOut = File(tmpDir, "${workPrefix}_part_${gIdx}.mp4")
+                    val partArgs = if (transcodeMp4) {
+                        arrayOf(
+                            "-y", "-f", "concat", "-safe", "0", "-i", listFile.absolutePath,
+                            "-fflags", "+genpts+discardcorrupt", "-avoid_negative_ts", "make_zero",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "192k", partOut.absolutePath
+                        )
+                    } else {
+                        arrayOf(
+                            "-y", "-f", "concat", "-safe", "0", "-i", listFile.absolutePath,
+                            "-fflags", "+genpts+discardcorrupt", "-avoid_negative_ts", "make_zero",
+                            "-c", "copy", "-bsf:a", "aac_adtstoasc", partOut.absolutePath
+                        )
+                    }
+                    if (!runFfmpeg(partArgs) || !partOut.exists() || partOut.length() <= 1024) {
+                        val fbArgs = arrayOf(
+                            "-y", "-f", "concat", "-safe", "0", "-i", listFile.absolutePath,
+                            "-fflags", "+genpts+discardcorrupt", "-avoid_negative_ts", "make_zero",
+                            "-c", "copy", partOut.absolutePath
+                        )
+                        runFfmpeg(fbArgs)
+                    }
+                    listFile.delete()
+                    if (partOut.exists() && partOut.length() > 1024) {
+                        partFiles.add(partOut)
+                    }
+                    gIdx++
+                }
+                if (partFiles.size >= 2) {
+                    val masterList = File(tmpDir, "${workPrefix}_master.txt")
+                    masterList.writeText(partFiles.joinToString("\n") {
+                        "file '${it.absolutePath.replace("'", "'\\''")}'"
+                    })
+                    if (outputMp4.exists()) outputMp4.delete()
+                    val joinCmd = arrayOf(
+                        "-y", "-f", "concat", "-safe", "0", "-i", masterList.absolutePath,
+                        "-c", "copy", "-movflags", "+faststart", outputMp4.absolutePath
+                    )
+                    val ok = runFfmpeg(joinCmd) && outputMp4.exists() && outputMp4.length() > 1024
+                    masterList.delete()
+                    if (ok) return true
+                } else if (partFiles.size == 1) {
+                    val remuxOk = remuxTsToMp4(partFiles[0], outputMp4)
+                    if (remuxOk) return true
+                }
+            }
+
+            // 单连续流直接 concat 转码或封装
+            val listFile = File(tmpDir, "${workPrefix}_all.txt")
+            listFile.writeText(validSegs.joinToString("\n") {
+                "file '${it.absolutePath.replace("'", "'\\''")}'"
+            })
+            if (outputMp4.exists()) outputMp4.delete()
+            val args = if (transcodeMp4) {
+                arrayOf(
+                    "-y", "-f", "concat", "-safe", "0", "-i", listFile.absolutePath,
+                    "-fflags", "+genpts+discardcorrupt", "-avoid_negative_ts", "make_zero",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputMp4.absolutePath
+                )
+            } else {
+                arrayOf(
+                    "-y", "-f", "concat", "-safe", "0", "-i", listFile.absolutePath,
+                    "-fflags", "+genpts+discardcorrupt", "-avoid_negative_ts", "make_zero",
+                    "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", outputMp4.absolutePath
+                )
+            }
+            val ok = runFfmpeg(args) && outputMp4.exists() && outputMp4.length() > 1024
+            listFile.delete()
+            if (ok) return true
+
+            // 终极兜底：二进制直拼后走 remuxTsToMp4
+            val rawBin = File(tmpDir, "${workPrefix}_fallback.ts")
+            rawBin.outputStream().use { fos ->
+                validSegs.forEach { f -> f.inputStream().use { it.copyTo(fos) } }
+            }
+            val fbOk = remuxTsToMp4(rawBin, outputMp4)
+            rawBin.delete()
+            return fbOk
+        } catch (_: Exception) {
+            return false
+        } finally {
+            partFiles.forEach { try { it.delete() } catch (_: Exception) {} }
+            try { File(tmpDir, "${workPrefix}_fmp4_raw.mp4").delete() } catch (_: Exception) {}
+        }
+    }
+
     private fun verifyOutputStreams(outFile: File, inStreams: Pair<Boolean, Boolean>): Boolean {
         if (!outFile.exists() || outFile.length() < 1024) return false
         val outStreams = probeStreamPresence(outFile)

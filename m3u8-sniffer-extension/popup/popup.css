@@ -1058,6 +1058,168 @@ body {
   font-size: 13px;
 }
 
+/* 分片下载与区间合成转码 MP4 模态样式 */
+.seg-modal-card {
+  max-height: 560px;
+  display: flex;
+  flex-direction: column;
+}
+.seg-modal-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background-color: var(--bg-card);
+  overflow-y: auto;
+}
+.seg-range-panel, .seg-options-box {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.seg-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.seg-lbl {
+  color: var(--text-muted);
+  min-width: 56px;
+  flex-shrink: 0;
+}
+.seg-num-input {
+  width: 68px;
+  background: #0b1120;
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  color: var(--text-main);
+  font-size: 11.5px;
+  padding: 3px 6px;
+  outline: none;
+}
+.seg-time-input {
+  width: 74px;
+  background: #0b1120;
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  color: var(--text-main);
+  font-size: 11.5px;
+  padding: 3px 6px;
+  outline: none;
+  text-align: center;
+}
+.seg-num-input:focus, .seg-time-input:focus {
+  border-color: var(--accent-cyan);
+}
+.seg-sep {
+  color: var(--text-muted);
+}
+.seg-count-tag {
+  margin-left: auto;
+  font-size: 11px;
+  color: #38bdf8;
+  font-weight: 600;
+}
+.seg-presets {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.seg-list-box {
+  max-height: 120px;
+  overflow-y: auto;
+  background: #0b1120;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.seg-item-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(30, 41, 59, 0.35);
+  color: #cbd5e1;
+  cursor: pointer;
+}
+.seg-item-row.in-range {
+  background: rgba(56, 189, 248, 0.14);
+  border-left: 2px solid #38bdf8;
+}
+.seg-item-idx {
+  color: #38bdf8;
+  font-weight: 600;
+  min-width: 34px;
+}
+.seg-item-url {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #94a3b8;
+}
+.seg-item-dur {
+  color: #a1a1aa;
+  flex-shrink: 0;
+}
+.seg-progress-box {
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 8px;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.seg-prog-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #e2e8f0;
+}
+.seg-prog-track {
+  width: 100%;
+  height: 6px;
+  background: #1e293b;
+  border-radius: 99px;
+  overflow: hidden;
+}
+.seg-prog-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #38bdf8, #8b5cf6);
+  transition: width 0.2s;
+}
+.seg-actions-footer {
+  display: flex;
+  gap: 8px;
+}
+.frag-merge-btn {
+  background: rgba(37, 99, 235, 0.25);
+  border: 1px solid rgba(59, 130, 246, 0.5);
+  color: #60a5fa;
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  margin-right: 4px;
+}
+.frag-merge-btn:hover {
+  background: rgba(37, 99, 235, 0.45);
+  color: #ffffff;
+}
+
 .hidden {
   display: none !important;
 }

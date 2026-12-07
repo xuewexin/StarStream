@@ -58,24 +58,36 @@
     </LinearLayout>
 
     <Button
+        android:id="@+id/btn_sniff_segments"
+        android:layout_width="48dp"
+        android:layout_height="32dp"
+        android:layout_marginStart="6dp"
+        android:background="@drawable/bg_input"
+        android:padding="0dp"
+        android:text="分片"
+        android:textColor="@color/accent_purple"
+        android:textSize="11sp"
+        android:visibility="gone" />
+
+    <Button
         android:id="@+id/btn_sniff_preview"
-        android:layout_width="54dp"
+        android:layout_width="50dp"
         android:layout_height="32dp"
         android:layout_marginStart="6dp"
         android:background="@drawable/bg_input"
         android:padding="0dp"
         android:text="预览"
         android:textColor="@color/accent_cyan"
-        android:textSize="11.5sp" />
+        android:textSize="11sp" />
 
     <Button
         android:id="@+id/btn_sniff_dl"
-        android:layout_width="56dp"
+        android:layout_width="54dp"
         android:layout_height="32dp"
         android:layout_marginStart="6dp"
         android:background="@drawable/bg_btn_primary"
         android:padding="0dp"
         android:text="下载"
         android:textColor="#FFFFFF"
-        android:textSize="11.5sp" />
+        android:textSize="11sp" />
 </LinearLayout>

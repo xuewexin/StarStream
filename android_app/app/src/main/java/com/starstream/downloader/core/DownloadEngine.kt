@@ -440,7 +440,10 @@ class DownloadRunner(
         val segments: List<String>,
         val aesKey: ByteArray?,
         val aesIv: ByteArray?,
-        val initUrl: String = ""
+        val initUrl: String = "",
+        val durations: List<Double> = emptyList(),
+        val discontinuities: List<Int> = emptyList(),
+        val originalIndices: List<Int> = emptyList()
     )
 
     private fun parseSegmentPlaylist(playlistUrl: String, m3u8Text: String): HlsPlaylistParsed {
@@ -448,11 +451,24 @@ class DownloadRunner(
         var aesIv: ByteArray? = null
         var initUrl = ""
         val segments = mutableListOf<String>()
+        val durations = mutableListOf<Double>()
+        val discontinuities = mutableListOf<Int>()
+        val originalIndices = mutableListOf<Int>()
         val querySuffix = if (playlistUrl.contains("?")) playlistUrl.substringAfter("?") else if (task.url.contains("?")) task.url.substringAfter("?") else ""
+        var curDur = 0.0
+        var curDiscont = 0
 
         for (rawLine in m3u8Text.lines()) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
+            if (line.startsWith("#EXT-X-DISCONTINUITY")) {
+                curDiscont++
+                continue
+            }
+            if (line.startsWith("#EXTINF:")) {
+                curDur = line.removePrefix("#EXTINF:").substringBefore(",").trim().toDoubleOrNull() ?: 0.0
+                continue
+            }
             if (line.startsWith("#EXT-X-MAP")) {
                 val uriMatch = Regex("URI=\"([^\"]+)\"").find(line)
                 if (uriMatch != null && initUrl.isEmpty()) {
@@ -480,9 +496,25 @@ class DownloadRunner(
             if (querySuffix.isNotEmpty() && !segUrl.contains("?")) {
                 segUrl = "$segUrl?$querySuffix"
             }
+            originalIndices.add(segments.size)
             segments.add(segUrl)
+            durations.add(curDur)
+            discontinuities.add(curDiscont)
+            curDur = 0.0
         }
-        return HlsPlaylistParsed(playlistUrl, segments, aesKey, aesIv, initUrl)
+        return HlsPlaylistParsed(playlistUrl, segments, aesKey, aesIv, initUrl, durations, discontinuities, originalIndices)
+    }
+
+    private fun slicePlaylistRange(parsed: HlsPlaylistParsed, start1Based: Int, end1Based: Int): HlsPlaylistParsed {
+        if (parsed.segments.isEmpty() || start1Based <= 0) return parsed
+        val sIdx = (start1Based - 1).coerceIn(0, parsed.segments.size - 1)
+        val eIdx = (if (end1Based > 0) end1Based - 1 else parsed.segments.size - 1).coerceIn(sIdx, parsed.segments.size - 1)
+        return parsed.copy(
+            segments = parsed.segments.subList(sIdx, eIdx + 1),
+            durations = if (parsed.durations.size == parsed.segments.size) parsed.durations.subList(sIdx, eIdx + 1) else parsed.durations,
+            discontinuities = if (parsed.discontinuities.size == parsed.segments.size) parsed.discontinuities.subList(sIdx, eIdx + 1) else parsed.discontinuities,
+            originalIndices = if (parsed.originalIndices.size == parsed.segments.size) parsed.originalIndices.subList(sIdx, eIdx + 1) else (sIdx..eIdx).toList()
+        )
     }
 
     private suspend fun downloadPlaylistSegments(
@@ -510,6 +542,7 @@ class DownloadRunner(
             async {
                 semaphore.withPermit {
                     if (cancelled.get()) return@withPermit
+                    val mediaSeq = parsed.originalIndices.getOrNull(idx) ?: idx
                     val segFile = File(tmpDir, "${prefix}_%05d.ts".format(idx))
                     val bytesLen: Long
                     if (segFile.exists() && segFile.length() > 0) {
@@ -518,7 +551,7 @@ class DownloadRunner(
                         var bytes = fetchBytes(segUrl) ?: throw Exception("分片 #$idx 拉取失败")
                         bytes = unwrapMediaBytes(bytes)
                         if (parsed.aesKey != null) {
-                            bytes = decryptAes128(bytes, parsed.aesKey, parsed.aesIv ?: defaultIv(idx))
+                            bytes = decryptAes128(bytes, parsed.aesKey, parsed.aesIv ?: defaultIv(mediaSeq))
                         }
                         FileOutputStream(segFile).use { it.write(bytes) }
                         bytesLen = bytes.size.toLong()
@@ -607,16 +640,19 @@ class DownloadRunner(
             }
         }
 
-        val parsedVideo = parseSegmentPlaylist(baseUrl, m3u8Text)
-        if (parsedVideo.segments.isEmpty()) throw Exception("M3U8 中未解析到有效切片")
+        val parsedVideoRaw = parseSegmentPlaylist(baseUrl, m3u8Text)
+        if (parsedVideoRaw.segments.isEmpty()) throw Exception("M3U8 中未解析到有效切片")
+        val parsedVideo = slicePlaylistRange(parsedVideoRaw, task.segmentStart, task.segmentEnd)
 
         var parsedAudio: HlsPlaylistParsed? = null
         if (audioPlaylistUrl.isNotEmpty()) {
             val aRaw = fetchBytes(audioPlaylistUrl)
             if (aRaw != null) {
                 val aText = String(unwrapMediaBytes(aRaw), Charsets.UTF_8)
-                val pAudio = parseSegmentPlaylist(audioPlaylistUrl, aText)
-                if (pAudio.segments.isNotEmpty()) parsedAudio = pAudio
+                val pAudioRaw = parseSegmentPlaylist(audioPlaylistUrl, aText)
+                if (pAudioRaw.segments.isNotEmpty()) {
+                    parsedAudio = slicePlaylistRange(pAudioRaw, task.segmentStart, task.segmentEnd)
+                }
             }
         }
 
@@ -635,7 +671,7 @@ class DownloadRunner(
 
             task.status = TaskStatus.MUXING
             task.progress = 96
-            task.speedText = "FFmpeg 无损混流封装中..."
+            task.speedText = if (task.transcodeMp4) "FFmpeg 合成转码 MP4 中..." else "FFmpeg 无损混流封装中..."
             onProgress()
 
             val finalMp4 = File(outDir, "$safeName.mp4")
@@ -643,7 +679,22 @@ class DownloadRunner(
                 completedOk = true
                 return@coroutineScope finalMp4
             }
-            if (AppConfig.autoConvertMp4 && AndroidMediaMuxer.remuxTsToMp4(mergedVideo, finalMp4)) {
+            val segFiles = parsedVideo.segments.indices.map { File(tmpDir, "vseg_%05d.ts".format(it)) }
+            val initF = File(tmpDir, "vseg_init.bin").takeIf { it.exists() && it.length() > 0 }
+            val hasDiscont = parsedVideo.discontinuities.distinct().size > 1
+            if ((hasDiscont || task.transcodeMp4) && AndroidMediaMuxer.mergeSegmentsToMp4(
+                    tmpDir = tmpDir,
+                    segFiles = segFiles,
+                    initFile = initF,
+                    discontinuityGroups = parsedVideo.discontinuities,
+                    outputMp4 = finalMp4,
+                    transcodeMp4 = task.transcodeMp4
+                )
+            ) {
+                completedOk = true
+                return@coroutineScope finalMp4
+            }
+            if ((AppConfig.autoConvertMp4 || task.transcodeMp4) && AndroidMediaMuxer.remuxTsToMp4(mergedVideo, finalMp4)) {
                 completedOk = true
                 return@coroutineScope finalMp4
             }
@@ -654,7 +705,7 @@ class DownloadRunner(
             return@coroutineScope fallbackFile
         } finally {
             LocalStreamProxy.unregisterTaskCacheDir(task.id)
-            if (completedOk) tmpDir.deleteRecursively()
+            if (completedOk && !task.keepSegments) tmpDir.deleteRecursively()
         }
     }
 

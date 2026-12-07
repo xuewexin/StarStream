@@ -20,7 +20,8 @@ class SniffedAdapter(
     private val items: MutableList<SniffedMedia>,
     private val onInspect: (SniffedMedia) -> Unit,
     private val onPreview: (SniffedMedia) -> Unit,
-    private val onDownload: (SniffedMedia) -> Unit
+    private val onDownload: (SniffedMedia) -> Unit,
+    private val onSegments: ((SniffedMedia) -> Unit)? = null
 ) : RecyclerView.Adapter<SniffedAdapter.VH>() {
 
     class VH(v: View) : RecyclerView.ViewHolder(v) {
@@ -28,6 +29,7 @@ class SniffedAdapter(
         val title: TextView = v.findViewById(R.id.tv_sniff_title)
         val tag: TextView = v.findViewById(R.id.tv_sniff_tag)
         val url: TextView = v.findViewById(R.id.tv_sniff_url)
+        val btnSegments: Button = v.findViewById(R.id.btn_sniff_segments)
         val btnPreview: Button = v.findViewById(R.id.btn_sniff_preview)
         val btn: Button = v.findViewById(R.id.btn_sniff_dl)
     }
@@ -67,6 +69,9 @@ class SniffedAdapter(
 
         holder.url.text = m.url
         holder.itemView.setOnClickListener { onInspect(m) }
+        val isM3u8 = m.mediaType == "m3u8" || m.url.lowercase().contains(".m3u8")
+        holder.btnSegments.visibility = if (isM3u8 && onSegments != null) View.VISIBLE else View.GONE
+        holder.btnSegments.setOnClickListener { onSegments?.invoke(m) }
         holder.btnPreview.visibility = if (m.mediaType == "file") View.GONE else View.VISIBLE
         holder.btnPreview.setOnClickListener { onPreview(m) }
         holder.btn.text = if (m.audioUrl.isNotBlank() || m.mediaType == "bili_dash" || m.mediaType == "dual_dash") "合并下载" else "下载"

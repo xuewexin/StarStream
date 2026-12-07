@@ -256,6 +256,7 @@
       await loadSettings();
     } catch (e) {}
 
+
     try {
       checkClientStatus(); // 异步探测客户端，更新在线状态标记
       checkAbnormalAccessReports(); // 监测是否存在待人工认证的异常风控
@@ -407,6 +408,22 @@
     document.getElementById('btnCleanAllFrags').addEventListener('click', () => {
       cleanAllFragments();
     });
+    const btnSelectLocalSegs = document.getElementById('btnSelectLocalSegs');
+    const localSegFilesInput = document.getElementById('localSegFilesInput');
+    if (btnSelectLocalSegs && localSegFilesInput) {
+      btnSelectLocalSegs.addEventListener('click', () => {
+        localSegFilesInput.value = '';
+        localSegFilesInput.click();
+      });
+      localSegFilesInput.addEventListener('change', (e) => {
+        const files = Array.from(e.target.files || []);
+        if (files.length > 0) {
+          uploadAndMergeLocalSegmentFiles(files);
+        }
+      });
+    }
+
+    bindSegmentModalEvents();
 
     document.getElementById('btnBatchPush').addEventListener('click', async () => {
       const selectedItems = mediaList.filter((it) => selectedIds.has(it.id));
@@ -613,33 +630,62 @@
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
       const activeTab = tabs && tabs[0];
       if (!activeTab || !activeTab.id || !activeTab.url || !activeTab.url.startsWith('http')) return;
-      chrome.tabs.sendMessage(activeTab.id, { action: 'GET_ACTIVE_VIDEO_TITLE' }, (res) => {
-        if (chrome.runtime.lastError || !res) return;
-        const cands = Array.isArray(res.candidates) ? res.candidates.filter(Boolean) : [];
-        if (res.title && !cands.includes(res.title)) cands.unshift(res.title);
-        if (cands.length > 0) {
-          activeTabTitleCandidates = cands;
-          let updated = false;
-          mediaList.forEach((it) => {
-            if (it.tabId === activeTab.id || it.pageUrl === activeTab.url) {
-              const existing = Array.isArray(it.titleCandidates) ? it.titleCandidates : [];
-              const merged = [...existing];
-              cands.forEach((c) => { if (!merged.includes(c)) merged.push(c); });
-              if (merged.length !== existing.length) {
-                it.titleCandidates = merged.slice(0, 12);
-                updated = true;
-              }
-              const cardEl = mediaListContainer.querySelector(`.media-card[data-id="${it.id}"]`);
-              if (cardEl) {
-                const sel = cardEl.querySelector('.card-title-select');
-                const inp = cardEl.querySelector('.card-title-input');
-                if (sel && inp) populateTitleSelectOptions(sel, it.titleCandidates, inp.value.trim());
-              }
-            }
-          });
-          if (updated) chrome.storage.local.set({ mediaList });
-        }
+      const sendTitleMsg = (streamUrl = '') => new Promise((resolve) => {
+        chrome.tabs.sendMessage(activeTab.id, { action: 'GET_ACTIVE_VIDEO_TITLE', streamUrl }, (res) => {
+          if (chrome.runtime.lastError || !res) resolve(null);
+          else resolve(res);
+        });
       });
+
+      const pageRes = await sendTitleMsg('');
+      if (pageRes) {
+        const cands = Array.isArray(pageRes.candidates) ? pageRes.candidates.filter(Boolean) : [];
+        if (pageRes.title && !cands.includes(pageRes.title)) cands.unshift(pageRes.title);
+        if (cands.length > 0) activeTabTitleCandidates = cands;
+      }
+
+      // 针对多视频网页：对尚未精确绑定专属标题的条目，按各自 streamUrl 单独向页面请求专属标题，避免全部变成同一个标题
+      const targets = mediaList.filter((it) => (it.tabId === activeTab.id || it.pageUrl === activeTab.url)).slice(0, 12);
+      let updated = false;
+      for (const it of targets) {
+        let itemCands = [];
+        let matchedSpec = Boolean(it.titleMatched);
+        if (!it.titleMatched) {
+          const itemRes = await sendTitleMsg(it.url);
+          if (itemRes) {
+            itemCands = Array.isArray(itemRes.candidates) ? itemRes.candidates.filter(Boolean) : [];
+            if (itemRes.title && !itemCands.includes(itemRes.title)) itemCands.unshift(itemRes.title);
+            if (itemRes.matchedSpecific && itemRes.title) {
+              it.pageTitle = itemRes.title;
+              it.titleMatched = true;
+              matchedSpec = true;
+              updated = true;
+            }
+          }
+        }
+        const fallbackCands = itemCands.length > 0 ? itemCands : activeTabTitleCandidates;
+        const existing = Array.isArray(it.titleCandidates) ? it.titleCandidates : [];
+        const merged = matchedSpec && itemCands.length > 0
+          ? [...itemCands, ...existing]
+          : [...existing, ...fallbackCands];
+        const dedup = [];
+        merged.forEach((c) => { if (c && !dedup.includes(c)) dedup.push(c); });
+        const nextCands = dedup.slice(0, 12);
+        if (JSON.stringify(nextCands) !== JSON.stringify(existing)) {
+          it.titleCandidates = nextCands;
+          updated = true;
+        }
+        const cardEl = mediaListContainer.querySelector(`.media-card[data-id="${it.id}"]`);
+        if (cardEl) {
+          const sel = cardEl.querySelector('.card-title-select');
+          const inp = cardEl.querySelector('.card-title-input');
+          if (sel && inp) {
+            if (matchedSpec && it.pageTitle) inp.value = it.pageTitle;
+            populateTitleSelectOptions(sel, it.titleCandidates, inp.value.trim());
+          }
+        }
+      }
+      if (updated) chrome.storage.local.set({ mediaList });
     } catch (e) {}
   }
 
@@ -1116,10 +1162,16 @@
         item.innerHTML = `
           <div class="frag-item-info">
             <span class="frag-item-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
-            <span class="frag-item-meta">${f.size_formatted} · ${f.file_count} files</span>
+            <span class="frag-item-meta">${f.size_formatted || formatSize(f.size || 0)} · ${f.file_count ?? f.ts_count ?? 0} files</span>
           </div>
-          <button class="frag-del-btn" title="${t('frag_del_tip')}">${t('btn_delete')}</button>
+          <div style="display:flex;align-items:center;flex-shrink:0;">
+            <button class="frag-merge-btn" title="将此目录分片合成转码为完整 MP4">${t('frag_merge_mp4') || '合成MP4'}</button>
+            <button class="frag-del-btn" title="${t('frag_del_tip')}">${t('btn_delete')}</button>
+          </div>
         `;
+        item.querySelector('.frag-merge-btn').addEventListener('click', () => {
+          mergeFragmentFolderToMp4(f.name);
+        });
         item.querySelector('.frag-del-btn').addEventListener('click', async () => {
           try {
             await fetch(`http://127.0.0.1:${clientPort}/api/fragments/${encodeURIComponent(f.name)}`, { method: 'DELETE' });
@@ -1542,6 +1594,11 @@
       return merged.slice(0, 12);
     })();
 
+    const isM3u8Item = item.mediaType === 'm3u8' || /\.m3u8(\?|#|$)/i.test(item.url || '');
+    const segBtnHtml = isM3u8Item
+      ? `<button class="btn-sm btn-secondary action-segments" title="分片下载与指定区间合成转码 MP4">${t('btn_segments') || '分片下载'}</button>`
+      : '';
+
     card.innerHTML = `
       <div class="card-top">
         <input type="checkbox" class="card-checkbox" ${isChecked ? 'checked' : ''}>
@@ -1554,6 +1611,7 @@
       <div class="card-url-box" title="${t('tip_copy_url', '点击复制完整直链')}">${escapeHtml(item.url)}</div>
       <div class="card-actions">
         <button class="btn-sm btn-primary action-push">${isDualMux ? '一键合并下载' : t('btn_push')}</button>
+        ${segBtnHtml}
         <button class="btn-sm btn-secondary action-config" title="${t('btn_config')}">${t('btn_config')}</button>
         <button class="btn-sm btn-secondary action-copy-cmd" title="${t('btn_copy_cmd')}">${t('btn_copy_cmd')}</button>
         <button class="btn-sm btn-secondary action-preview">${t('btn_preview')}</button>
@@ -1839,6 +1897,13 @@
       openPreviewModal(item);
     });
 
+    const segBtn = card.querySelector('.action-segments');
+    if (segBtn) {
+      segBtn.addEventListener('click', () => {
+        openSegmentsModal(item);
+      });
+    }
+
     const copyBtn = card.querySelector('.action-copy');
     copyBtn.addEventListener('click', () => {
       navigator.clipboard.writeText(item.url).then(() => {
@@ -2100,5 +2165,779 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  // ==================== 本地分片合成转码 MP4 与区间分片下载引擎 ====================
+  let currentSegItem = null;
+  let currentSegPlaylistUrl = '';
+  let currentSegVariants = [];
+  let currentSegList = [];
+  let currentSegMapUrl = '';
+  let segDownloadAborted = false;
+  let segDownloading = false;
+
+  async function mergeFragmentFolderToMp4(folderName) {
+    const statusEl = document.getElementById('fragMergeStatus');
+    const transcode = !!document.getElementById('fragTranscodeChk')?.checked;
+    if (statusEl) {
+      statusEl.classList.remove('hidden');
+      statusEl.style.color = '#38bdf8';
+      statusEl.textContent = `正在调用本地 FFmpeg ${transcode ? '转码' : '无损'}合成「${folderName}」为 MP4，请稍候...`;
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${clientPort}/api/fragments/merge`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder_name: folderName, transcode })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        if (statusEl) {
+          statusEl.style.color = '#4ade80';
+          statusEl.textContent = `✅ 合成成功: ${data.output_file} (${data.duration_str || ''} · ${data.size_formatted || ''})`;
+        }
+        showToast(`✅ 已合成 MP4: ${data.filename}`);
+      } else {
+        if (statusEl) {
+          statusEl.style.color = '#f87171';
+          statusEl.textContent = `❌ 合成失败: ${data.error || '未知错误'}`;
+        }
+      }
+    } catch (e) {
+      if (statusEl) {
+        statusEl.style.color = '#f87171';
+        statusEl.textContent = '❌ 无法连接本地客户端，请确认星流下载器已启动！';
+      }
+    }
+  }
+
+  async function uploadAndMergeLocalSegmentFiles(files) {
+    const statusEl = document.getElementById('fragMergeStatus');
+    const transcode = !!document.getElementById('fragTranscodeChk')?.checked;
+    const sorted = [...files].sort((a, b) => {
+      const na = a.name.match(/\d+/g);
+      const nb = b.name.match(/\d+/g);
+      const va = na ? parseInt(na[na.length - 1], 10) : 0;
+      const vb = nb ? parseInt(nb[nb.length - 1], 10) : 0;
+      return va !== vb ? va - vb : a.name.localeCompare(b.name);
+    });
+    const sessionId = 'local_' + Date.now();
+    if (statusEl) {
+      statusEl.classList.remove('hidden');
+      statusEl.style.color = '#38bdf8';
+      statusEl.textContent = `正在上传 ${sorted.length} 个本地分片到本地 FFmpeg 合成会话...`;
+    }
+    try {
+      for (let i = 0; i < sorted.length; i++) {
+        const f = sorted[i];
+        const isInit = /^init\.(mp4|m4s)$/i.test(f.name);
+        const buf = await f.arrayBuffer();
+        const upRes = await fetch(
+          `http://127.0.0.1:${clientPort}/api/segments/session/upload?session_id=${encodeURIComponent(sessionId)}&index=${i + 1}&is_init=${isInit ? 1 : 0}`,
+          { method: 'POST', body: buf }
+        );
+        if (!upRes.ok) throw new Error(`上传分片 ${f.name} 失败`);
+        if (statusEl && (i % 5 === 0 || i === sorted.length - 1)) {
+          statusEl.textContent = `正在准备本地分片 (${i + 1}/${sorted.length})...`;
+        }
+      }
+      if (statusEl) {
+        statusEl.textContent = `分片就绪，正在本地 FFmpeg ${transcode ? '转码' : '封装'}合成为完整 MP4...`;
+      }
+      const baseOut = sorted[0].name.replace(/\.[^.]+$/, '').replace(/[_-]?\d+$/, '') || `local_merged_${Date.now()}`;
+      const mRes = await fetch(`http://127.0.0.1:${clientPort}/api/segments/session/merge`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: sessionId,
+          output_name: baseOut,
+          transcode,
+          keep_segments: false
+        })
+      });
+      const mData = await mRes.json();
+      if (mRes.ok && mData.success) {
+        if (statusEl) {
+          statusEl.style.color = '#4ade80';
+          statusEl.textContent = `✅ 本地分片合成 MP4 成功: ${mData.output_file} (${mData.duration_str || ''} · ${mData.size_formatted || ''})`;
+        }
+        showToast(`✅ 合成完成: ${mData.filename}`);
+      } else {
+        throw new Error(mData.error || '合成失败');
+      }
+    } catch (e) {
+      if (statusEl) {
+        statusEl.style.color = '#f87171';
+        statusEl.textContent = `❌ 合成失败: ${e.message || '请确认本地星流客户端已启动'}`;
+      }
+    }
+  }
+
+  function formatHms(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    const hh = String(Math.floor(s / 3600)).padStart(2, '0');
+    const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+    const ss = String(s % 60).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  function parseHmsToSec(str) {
+    const s = String(str || '').trim();
+    if (!s) return 0;
+    if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+    const parts = s.split(':').map((x) => parseFloat(x) || 0);
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return 0;
+  }
+
+  function bindSegmentModalEvents() {
+    const modal = document.getElementById('segmentsModal');
+    if (!modal) return;
+
+    document.getElementById('closeSegmentsBtn')?.addEventListener('click', () => {
+      segDownloadAborted = true;
+      modal.classList.add('hidden');
+      clearPreviewHeaders();
+    });
+
+
+    const startInput = document.getElementById('segStartInput');
+    const endInput = document.getElementById('segEndInput');
+    startInput?.addEventListener('change', syncSegmentRangeUI);
+    endInput?.addEventListener('change', syncSegmentRangeUI);
+
+    document.getElementById('btnSegApplyTime')?.addEventListener('click', applyTimeRangeToSegments);
+    document.getElementById('btnSegAll')?.addEventListener('click', () => setSegRange(1, currentSegList.length));
+    document.getElementById('btnSegFirst25')?.addEventListener('click', () => setSegRange(1, Math.max(1, Math.ceil(currentSegList.length * 0.25))));
+    document.getElementById('btnSegLast25')?.addEventListener('click', () => setSegRange(Math.max(1, Math.floor(currentSegList.length * 0.75) + 1), currentSegList.length));
+    document.getElementById('btnSegFirst50')?.addEventListener('click', () => setSegRange(1, Math.min(50, currentSegList.length)));
+    document.getElementById('btnSegLast50')?.addEventListener('click', () => setSegRange(Math.max(1, currentSegList.length - 49), currentSegList.length));
+
+    document.getElementById('btnSegToggleList')?.addEventListener('click', () => {
+      const box = document.getElementById('segListContainer');
+      const btn = document.getElementById('btnSegToggleList');
+      if (!box) return;
+      box.classList.toggle('hidden');
+      btn.textContent = box.classList.contains('hidden') ? '展开分片列表' : '收起分片列表';
+      if (!box.classList.contains('hidden')) renderSegmentPreviewList();
+    });
+
+    document.getElementById('segVariantSelect')?.addEventListener('change', async (e) => {
+      const vUrl = e.target.value;
+      if (vUrl && currentSegItem) {
+        await loadM3u8Segments(currentSegItem, vUrl);
+      }
+    });
+
+    document.getElementById('btnSegCancel')?.addEventListener('click', () => {
+      segDownloadAborted = true;
+    });
+
+    document.getElementById('btnSegPushClient')?.addEventListener('click', pushRangeTaskToClient);
+    document.getElementById('btnSegBrowserMerge')?.addEventListener('click', downloadSegmentsInBrowserAndMerge);
+  }
+
+  async function openSegmentsModal(item) {
+    const modal = document.getElementById('segmentsModal');
+    if (!modal) return;
+    currentSegItem = item;
+    currentSegPlaylistUrl = item.url;
+    currentSegVariants = [];
+    currentSegList = [];
+    currentSegMapUrl = '';
+    segDownloadAborted = false;
+
+    const cleanTitle = (item.pageTitle || 'video').replace(/[\\/*?:"<>|]/g, '_').trim();
+    const outInput = document.getElementById('segOutputName');
+    if (outInput) outInput.value = cleanTitle;
+
+    document.getElementById('segVariantRow')?.classList.add('hidden');
+    document.getElementById('segListContainer')?.classList.add('hidden');
+    document.getElementById('btnSegToggleList').textContent = '展开分片列表';
+    document.getElementById('segProgressBox')?.classList.add('hidden');
+    modal.classList.remove('hidden');
+
+    await loadM3u8Segments(item, item.url);
+  }
+
+  function parseM3u8Attr(tagLine, attrName) {
+    const m = tagLine.match(new RegExp(`${attrName}=(?:"([^"]*)"|'([^']*)'|([^,\\s]+))`, 'i'));
+    return m ? (m[1] || m[2] || m[3] || '').trim() : '';
+  }
+
+  function parseM3u8TextJS(text, baseUrl) {
+    const lines = String(text || '').split(/\r?\n/);
+    const isMaster = lines.some((l) => l.trim().startsWith('#EXT-X-STREAM-INF'));
+    if (isMaster) {
+      const variants = [];
+      for (let i = 0; i < lines.length; i++) {
+        const ls = lines[i].trim();
+        if (ls.startsWith('#EXT-X-STREAM-INF')) {
+          let cand = '';
+          for (let j = i + 1; j < lines.length; j++) {
+            const cl = lines[j].trim();
+            if (cl && !cl.startsWith('#')) { cand = cl; break; }
+          }
+          if (cand) {
+            const rm = ls.match(/RESOLUTION=\s*(\d+x\d+)/i);
+            const bm = ls.match(/(?:AVERAGE-)?BANDWIDTH=\s*(\d+)/i);
+            let absUrl = cand;
+            try { absUrl = new URL(cand, baseUrl).href; } catch (e) {}
+            variants.push({
+              url: absUrl,
+              resolution: rm ? rm[1] : '',
+              bandwidth: bm ? parseInt(bm[1], 10) : 0
+            });
+          }
+        }
+      }
+      variants.sort((a, b) => {
+        const ha = a.resolution ? parseInt(a.resolution.split('x')[1], 10) || 0 : 0;
+        const hb = b.resolution ? parseInt(b.resolution.split('x')[1], 10) || 0 : 0;
+        return hb !== ha ? hb - ha : b.bandwidth - a.bandwidth;
+      });
+      return { isMaster: true, variants };
+    }
+
+    let mediaSeq = 0;
+    let discGroup = 0;
+    let curDur = 0;
+    let elapsed = 0;
+    let curKey = null;
+    let mapUrl = '';
+    let lastByteEnd = 0;
+    let nextByteRange = null;
+    const segments = [];
+
+    for (const rawL of lines) {
+      const ls = rawL.trim();
+      if (!ls) continue;
+      if (ls.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        mediaSeq = parseInt(ls.split(':')[1], 10) || 0;
+      } else if (ls.startsWith('#EXT-X-DISCONTINUITY')) {
+        if (segments.length > 0) discGroup++;
+      } else if (ls.startsWith('#EXTINF:')) {
+        curDur = parseFloat(ls.split(':')[1].split(',')[0]) || 0;
+      } else if (ls.startsWith('#EXT-X-BYTERANGE:')) {
+        const spec = ls.split(':')[1].trim();
+        if (spec.includes('@')) {
+          const [lenS, offS] = spec.split('@');
+          const bl = parseInt(lenS, 10), bo = parseInt(offS, 10);
+          if (bl > 0) { nextByteRange = [bo, bo + bl - 1]; lastByteEnd = bo + bl; }
+        } else {
+          const bl = parseInt(spec, 10);
+          if (bl > 0) { nextByteRange = [lastByteEnd, lastByteEnd + bl - 1]; lastByteEnd += bl; }
+        }
+      } else if (ls.startsWith('#EXT-X-MAP:')) {
+        const mu = parseM3u8Attr(ls, 'URI');
+        if (mu) {
+          try { mapUrl = new URL(mu, baseUrl).href; } catch (e) { mapUrl = mu; }
+        }
+      } else if (ls.startsWith('#EXT-X-KEY:')) {
+        const method = parseM3u8Attr(ls, 'METHOD').toUpperCase();
+        if (!method || method === 'NONE') {
+          curKey = null;
+        } else {
+          const ku = parseM3u8Attr(ls, 'URI');
+          const iv = parseM3u8Attr(ls, 'IV');
+          let fullK = ku;
+          if (ku) { try { fullK = new URL(ku, baseUrl).href; } catch (e) {} }
+          curKey = { method, keyUrl: fullK, iv };
+        }
+      } else if (!ls.startsWith('#')) {
+        let segUrl = ls;
+        try { segUrl = new URL(ls, baseUrl).href; } catch (e) {}
+        const idx = segments.length + 1;
+        segments.push({
+          index: idx,
+          seq: mediaSeq + idx - 1,
+          url: segUrl,
+          duration: curDur,
+          startTime: elapsed,
+          endTime: elapsed + curDur,
+          discGroup,
+          key: curKey,
+          byteRange: nextByteRange
+        });
+        elapsed += curDur;
+        curDur = 0;
+        nextByteRange = null;
+      }
+    }
+    return { isMaster: false, mapUrl, segments, totalDuration: elapsed };
+  }
+
+  async function loadM3u8Segments(item, targetUrl) {
+    const titleEl = document.getElementById('segTitleDisplay');
+    const metaEl = document.getElementById('segMetaDisplay');
+    titleEl.textContent = item.pageTitle || 'M3U8 分片解析';
+    metaEl.textContent = '正在拉取并解析 M3U8 分片清单...';
+
+    await new Promise((resolve) => setPreviewHeaders(item, resolve));
+
+    let parsedData = null;
+    try {
+      const resp = await fetch(targetUrl, { credentials: 'omit' });
+      if (resp.ok) {
+        const text = await resp.text();
+        if (text && text.includes('#EXTM3U')) {
+          const r = parseM3u8TextJS(text, targetUrl);
+          if (r.isMaster && r.variants.length > 0) {
+            currentSegVariants = r.variants;
+            populateVariantSelect(r.variants);
+            const chosenUrl = r.variants[0].url;
+            const subResp = await fetch(chosenUrl, { credentials: 'omit' });
+            if (subResp.ok) {
+              const subTxt = await subResp.text();
+              const subR = parseM3u8TextJS(subTxt, chosenUrl);
+              if (!subR.isMaster) {
+                parsedData = {
+                  playlistUrl: chosenUrl,
+                  variants: r.variants,
+                  mapUrl: subR.mapUrl,
+                  segments: subR.segments,
+                  totalDuration: subR.totalDuration,
+                  hasKey: subR.segments.some((s) => !!s.key)
+                };
+              }
+            }
+          } else if (!r.isMaster) {
+            parsedData = {
+              playlistUrl: targetUrl,
+              variants: currentSegVariants,
+              mapUrl: r.mapUrl,
+              segments: r.segments,
+              totalDuration: r.totalDuration,
+              hasKey: r.segments.some((s) => !!s.key)
+            };
+          }
+        }
+      }
+    } catch (e) {}
+
+    // 浏览器端被 CORS/请求头阻拦时自动由本地客户端代理拉取解析
+    if (!parsedData) {
+      try {
+        const apiResp = await fetch(`http://127.0.0.1:${clientPort}/api/segments/parse`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: item.url,
+            variantUrl: targetUrl !== item.url ? targetUrl : '',
+            headers: {
+              Referer: item.referer || item.pageUrl || '',
+              'User-Agent': item.userAgent || navigator.userAgent,
+              Cookie: item.cookie || ''
+            }
+          })
+        });
+        const j = await apiResp.json();
+        if (apiResp.ok && j.success) {
+          parsedData = j;
+          if (j.variants && j.variants.length > 0 && currentSegVariants.length === 0) {
+            currentSegVariants = j.variants;
+            populateVariantSelect(j.variants, j.playlistUrl);
+          }
+        }
+      } catch (e) {}
+    }
+
+    if (!parsedData || !parsedData.segments || parsedData.segments.length === 0) {
+      metaEl.textContent = '❌ 解析分片列表失败（请检查网络、代理或先启动星流客户端）';
+      currentSegList = [];
+      return;
+    }
+
+    currentSegPlaylistUrl = parsedData.playlistUrl || targetUrl;
+    currentSegMapUrl = parsedData.mapUrl || '';
+    currentSegList = parsedData.segments;
+
+    const encLabel = parsedData.hasKey ? ' · AES-128加密' : ' · 无加密';
+    const mapLabel = currentSegMapUrl ? ' · fMP4' : '';
+    metaEl.textContent = `共 ${currentSegList.length} 个分片 · 总时长 ${formatHms(parsedData.totalDuration)}${encLabel}${mapLabel}`;
+
+    const startInp = document.getElementById('segStartInput');
+    const endInp = document.getElementById('segEndInput');
+    startInp.max = currentSegList.length;
+    endInp.max = currentSegList.length;
+    setSegRange(1, currentSegList.length);
+    if (!document.getElementById('segListContainer').classList.contains('hidden')) {
+      renderSegmentPreviewList();
+    }
+  }
+
+  function populateVariantSelect(variants, selectedUrl = '') {
+    const row = document.getElementById('segVariantRow');
+    const sel = document.getElementById('segVariantSelect');
+    if (!row || !sel || !variants.length) return;
+    row.classList.remove('hidden');
+    sel.innerHTML = '';
+    variants.forEach((v, idx) => {
+      const opt = document.createElement('option');
+      opt.value = v.url;
+      const bwMb = v.bandwidth > 0 ? ` (${(v.bandwidth / 1000000).toFixed(1)} Mbps)` : '';
+      opt.textContent = `${v.resolution || `轨道 ${idx + 1}`}${bwMb}`;
+      if (selectedUrl && v.url === selectedUrl) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  }
+
+  function setSegRange(s, e) {
+    if (!currentSegList.length) return;
+    const total = currentSegList.length;
+    let a = Math.max(1, Math.min(total, parseInt(s, 10) || 1));
+    let b = Math.max(1, Math.min(total, parseInt(e, 10) || total));
+    if (a > b) [a, b] = [b, a];
+    document.getElementById('segStartInput').value = a;
+    document.getElementById('segEndInput').value = b;
+    syncSegmentRangeUI();
+  }
+
+  function syncSegmentRangeUI() {
+    if (!currentSegList.length) return;
+    const total = currentSegList.length;
+    let a = Math.max(1, Math.min(total, parseInt(document.getElementById('segStartInput').value, 10) || 1));
+    let b = Math.max(1, Math.min(total, parseInt(document.getElementById('segEndInput').value, 10) || total));
+    if (a > b) [a, b] = [b, a];
+    document.getElementById('segStartInput').value = a;
+    document.getElementById('segEndInput').value = b;
+
+    const firstSeg = currentSegList[a - 1];
+    const lastSeg = currentSegList[b - 1];
+    document.getElementById('segTimeStartInput').value = formatHms(firstSeg.startTime);
+    document.getElementById('segTimeEndInput').value = formatHms(lastSeg.endTime);
+
+    const selDur = Math.max(0, lastSeg.endTime - firstSeg.startTime);
+    document.getElementById('segSelCountLabel').textContent = `已选 ${b - a + 1}/${total} 片 (${formatHms(selDur)})`;
+
+    if (!document.getElementById('segListContainer').classList.contains('hidden')) {
+      renderSegmentPreviewList();
+    }
+  }
+
+  function applyTimeRangeToSegments() {
+    if (!currentSegList.length) return;
+    const tStart = parseHmsToSec(document.getElementById('segTimeStartInput').value);
+    const tEnd = parseHmsToSec(document.getElementById('segTimeEndInput').value);
+    let sIdx = 1;
+    let eIdx = currentSegList.length;
+    for (let i = 0; i < currentSegList.length; i++) {
+      if (currentSegList[i].endTime > tStart) {
+        sIdx = i + 1;
+        break;
+      }
+    }
+    for (let i = currentSegList.length - 1; i >= 0; i--) {
+      if (currentSegList[i].startTime < tEnd || tEnd <= 0) {
+        eIdx = i + 1;
+        break;
+      }
+    }
+    setSegRange(sIdx, Math.max(sIdx, eIdx));
+  }
+
+  function renderSegmentPreviewList() {
+    const box = document.getElementById('segListContainer');
+    if (!box) return;
+    box.innerHTML = '';
+    const a = parseInt(document.getElementById('segStartInput').value, 10) || 1;
+    const b = parseInt(document.getElementById('segEndInput').value, 10) || currentSegList.length;
+    const maxRender = Math.min(currentSegList.length, 600);
+    for (let i = 0; i < maxRender; i++) {
+      const seg = currentSegList[i];
+      const row = document.createElement('div');
+      row.className = `seg-item-row ${seg.index >= a && seg.index <= b ? 'in-range' : ''}`;
+      const shortName = seg.url.split('?')[0].split('/').pop() || seg.url;
+      row.innerHTML = `
+        <span class="seg-item-idx">#${seg.index}</span>
+        <span class="seg-item-url" title="${escapeHtml(seg.url)}">${escapeHtml(shortName)}</span>
+        <span class="seg-item-dur">${formatHms(seg.startTime)} (${seg.duration.toFixed(1)}s)</span>
+      `;
+      row.title = '单击设为起始分片，Shift+单击设为结束分片';
+      row.addEventListener('click', (ev) => {
+        if (ev.shiftKey) {
+          setSegRange(a, seg.index);
+        } else {
+          setSegRange(seg.index, Math.max(seg.index, b));
+        }
+      });
+      box.appendChild(row);
+    }
+    if (currentSegList.length > maxRender) {
+      const tip = document.createElement('div');
+      tip.style.cssText = 'text-align:center;color:#64748b;font-size:11px;padding:4px;';
+      tip.textContent = `列表仅预览前 ${maxRender} 片（全部 ${currentSegList.length} 片均可通过上方分片号/时间区间选择）`;
+      box.appendChild(tip);
+    }
+  }
+
+  function unwrapMediaBytesJS(uint8) {
+    if (!uint8 || uint8.length < 16) return uint8;
+    // PNG 伪装头部剥离 (IEND 后直连 MPEG-TS)
+    if (uint8[0] === 0x89 && uint8[1] === 0x50 && uint8[2] === 0x4E && uint8[3] === 0x47) {
+      for (let i = 8; i < uint8.length - 8; i++) {
+        if (uint8[i] === 0x49 && uint8[i + 1] === 0x45 && uint8[i + 2] === 0x4E && uint8[i + 3] === 0x44) {
+          return uint8.subarray(i + 8);
+        }
+      }
+    }
+    // JPEG / GIF / BMP 伪装头剥离
+    if ((uint8[0] === 0xFF && uint8[1] === 0xD8 && uint8[2] === 0xFF) ||
+        (uint8[0] === 0x47 && uint8[1] === 0x49 && uint8[2] === 0x46)) {
+      const lim = Math.min(uint8.length - 377, 4096);
+      for (let p = 2; p < lim; p++) {
+        if (uint8[p] === 0x47 && uint8[p + 188] === 0x47 && uint8[p + 376] === 0x47) {
+          return uint8.subarray(p);
+        }
+      }
+    }
+    return uint8;
+  }
+
+  async function decryptAes128JS(uint8, keyBuf, ivHex, seqNum) {
+    if (!keyBuf || !uint8 || uint8.length < 16) return uint8;
+    const iv = new Uint8Array(16);
+    if (ivHex) {
+      const clean = ivHex.toLowerCase().replace(/^0x/, '').padStart(32, '0').slice(0, 32);
+      for (let i = 0; i < 16; i++) iv[i] = parseInt(clean.substr(i * 2, 2), 16);
+    } else {
+      let n = seqNum;
+      for (let i = 15; i >= 0; i--) {
+        iv[i] = n & 0xff;
+        n = Math.floor(n / 256);
+      }
+    }
+    const cryptoKey = await crypto.subtle.importKey('raw', keyBuf, { name: 'AES-CBC' }, false, ['decrypt']);
+    const alignedLen = uint8.length - (uint8.length % 16);
+    const encSlice = uint8.subarray(0, alignedLen);
+    const plainBuf = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, cryptoKey, encSlice);
+    return new Uint8Array(plainBuf);
+  }
+
+  async function pushRangeTaskToClient() {
+    if (!currentSegItem || !currentSegList.length) return;
+    const sIdx = parseInt(document.getElementById('segStartInput').value, 10) || 1;
+    const eIdx = parseInt(document.getElementById('segEndInput').value, 10) || currentSegList.length;
+    const total = currentSegList.length;
+    const isFull = sIdx === 1 && eIdx === total;
+    const outName = (document.getElementById('segOutputName').value || currentSegItem.pageTitle || 'video').trim();
+    const transcodeMp4 = document.getElementById('segMergeMode').value === 'transcode';
+    const keepSegments = !!document.getElementById('segKeepSegments').checked;
+    const finalName = isFull ? outName : `${outName}_seg${sIdx}-${eIdx}`;
+    const ref = currentSegItem.referer || currentSegItem.pageUrl || '';
+    const ua = currentSegItem.userAgent || navigator.userAgent;
+
+    const taskPayload = {
+      url: currentSegPlaylistUrl || currentSegItem.url,
+      title: finalName,
+      saveName: finalName,
+      mediaType: 'm3u8',
+      resolution: getItemResolution(currentSegItem),
+      duration: currentSegList.slice(sIdx - 1, eIdx).reduce((acc, x) => acc + (x.duration || 0), 0),
+      referer: ref,
+      pageUrl: currentSegItem.pageUrl || ref,
+      userAgent: ua,
+      headers: {
+        Referer: ref,
+        'User-Agent': ua,
+        Cookie: currentSegItem.cookie || ''
+      },
+      segmentStart: sIdx,
+      segmentEnd: eIdx,
+      transcodeMp4,
+      keepSegments,
+      auto_start: true
+    };
+    try {
+      const resp = await fetch(`http://127.0.0.1:${clientPort}/api/tasks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(taskPayload)
+      });
+      if (resp.ok) {
+        showToast(`✅ 已推送区间任务 (#${sIdx}~#${eIdx}) 到星流客户端！`);
+      } else {
+        showToast('❌ 推送失败，请确认星流客户端在线');
+      }
+    } catch (e) {
+      showToast('❌ 客户端离线，可直接使用左侧「浏览器下载分片并本地合成 MP4」');
+    }
+  }
+
+  async function downloadSegmentsInBrowserAndMerge() {
+    if (segDownloading || !currentSegItem || !currentSegList.length) return;
+    segDownloading = true;
+    segDownloadAborted = false;
+
+    const btnRun = document.getElementById('btnSegBrowserMerge');
+    const progBox = document.getElementById('segProgressBox');
+    const progText = document.getElementById('segProgressText');
+    const progBar = document.getElementById('segProgressBar');
+    btnRun.disabled = true;
+    progBox.classList.remove('hidden');
+    progBar.style.width = '0%';
+
+    const sIdx = parseInt(document.getElementById('segStartInput').value, 10) || 1;
+    const eIdx = parseInt(document.getElementById('segEndInput').value, 10) || currentSegList.length;
+    const slice = currentSegList.slice(sIdx - 1, eIdx);
+    const total = slice.length;
+    const isFull = sIdx === 1 && eIdx === currentSegList.length;
+    const rawOutName = (document.getElementById('segOutputName').value || currentSegItem.pageTitle || 'video').trim();
+    const outName = (isFull ? rawOutName : `${rawOutName}_seg${sIdx}-${eIdx}`).replace(/[\\/*?:"<>|]/g, '_');
+    const transcode = document.getElementById('segMergeMode').value === 'transcode';
+    const keepSegments = !!document.getElementById('segKeepSegments').checked;
+    const sessionId = 'ext_' + Date.now();
+
+    // 探测本地星流桌面客户端是否在线
+    let serverOnline = false;
+    try {
+      const stR = await fetch(`http://127.0.0.1:${clientPort}/api/status`, { cache: 'no-store' });
+      serverOnline = stR.ok;
+    } catch (e) {}
+
+    await new Promise((resolve) => setPreviewHeaders(currentSegItem, resolve));
+
+    try {
+      // 1. 拉取初始化分片 (#EXT-X-MAP) 与 AES-128 密钥
+      let initBuf = null;
+      if (currentSegMapUrl) {
+        progText.textContent = '正在拉取 fMP4 初始化头部...';
+        const mr = await fetch(currentSegMapUrl, { credentials: 'omit' });
+        if (mr.ok) {
+          initBuf = unwrapMediaBytesJS(new Uint8Array(await mr.arrayBuffer()));
+          if (serverOnline) {
+            await fetch(`http://127.0.0.1:${clientPort}/api/segments/session/upload?session_id=${encodeURIComponent(sessionId)}&index=0&is_init=1`, {
+              method: 'POST',
+              body: initBuf
+            });
+          }
+        }
+      }
+
+      const keyCache = new Map();
+      for (const seg of slice) {
+        if (seg.key && seg.key.method === 'AES-128' && seg.key.keyUrl && !keyCache.has(seg.key.keyUrl)) {
+          progText.textContent = '正在拉取 AES-128 解密密钥...';
+          const kr = await fetch(seg.key.keyUrl, { credentials: 'omit' });
+          if (!kr.ok) throw new Error('无法拉取 AES-128 密钥');
+          keyCache.set(seg.key.keyUrl, await kr.arrayBuffer());
+        }
+      }
+
+      // 2. 并发拉取分片 -> 解密 -> 直传本地会话目录 (或离线时内存收集)
+      let done = 0;
+      let nextCursor = 0;
+      const offlineChunks = serverOnline ? null : new Array(total);
+      const discGroups = {};
+
+      async function worker() {
+        while (!segDownloadAborted) {
+          const i = nextCursor++;
+          if (i >= total) return;
+          const seg = slice[i];
+          discGroups[String(seg.index)] = seg.discGroup || 0;
+
+          let bytes = null;
+          for (let retry = 0; retry < 3; retry++) {
+            if (segDownloadAborted) return;
+            try {
+              const fOpts = { credentials: 'omit' };
+              if (seg.byteRange) {
+                fOpts.headers = { Range: `bytes=${seg.byteRange[0]}-${seg.byteRange[1]}` };
+              }
+              const r = await fetch(seg.url, fOpts);
+              if (r.ok) {
+                let raw = new Uint8Array(await r.arrayBuffer());
+                if (seg.byteRange && r.status === 200 && raw.length > seg.byteRange[1]) {
+                  raw = raw.subarray(seg.byteRange[0], seg.byteRange[1] + 1);
+                }
+                raw = unwrapMediaBytesJS(raw);
+                if (seg.key && seg.key.method === 'AES-128' && seg.key.keyUrl) {
+                  raw = await decryptAes128JS(raw, keyCache.get(seg.key.keyUrl), seg.key.iv, seg.seq);
+                }
+                bytes = raw;
+                break;
+              }
+            } catch (err) {}
+            await new Promise((r) => setTimeout(r, 600));
+          }
+          if (!bytes) throw new Error(`分片 #${seg.index} 下载失败`);
+
+          if (serverOnline) {
+            const up = await fetch(
+              `http://127.0.0.1:${clientPort}/api/segments/session/upload?session_id=${encodeURIComponent(sessionId)}&index=${seg.index}&is_init=0`,
+              { method: 'POST', body: bytes }
+            );
+            if (!up.ok) throw new Error(`本地写入分片 #${seg.index} 失败`);
+          } else {
+            offlineChunks[i] = bytes;
+          }
+
+          done++;
+          const pct = Math.round((done / total) * (serverOnline ? 88 : 96));
+          progBar.style.width = `${pct}%`;
+          progText.textContent = `浏览器下载分片中: ${done}/${total} (${pct}%)`;
+        }
+      }
+
+      const workers = [];
+      const concurrency = Math.min(4, total);
+      for (let w = 0; w < concurrency; w++) workers.push(worker());
+      await Promise.all(workers);
+
+      if (segDownloadAborted) {
+        progText.textContent = '已取消分片下载';
+        return;
+      }
+
+      // 3. 本地合成转码为完整 MP4
+      if (serverOnline) {
+        progBar.style.width = '92%';
+        progText.textContent = `分片拉取完毕，正在本地调用 FFmpeg ${transcode ? '转码' : '封装'}合成为完整 MP4...`;
+        const expectedDur = slice.reduce((acc, s) => acc + (s.duration || 0), 0);
+        const mRes = await fetch(`http://127.0.0.1:${clientPort}/api/segments/session/merge`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            session_id: sessionId,
+            output_name: outName,
+            transcode,
+            keep_segments: keepSegments,
+            disc_groups: discGroups,
+            expected_duration: expectedDur
+          })
+        });
+        const mData = await mRes.json();
+        if (!mRes.ok || !mData.success) {
+          throw new Error(mData.error || '本地 FFmpeg 合成失败');
+        }
+        progBar.style.width = '100%';
+        progText.textContent = `✅ 合成完成: ${mData.filename} (${mData.duration_str || ''} · ${mData.size_formatted || ''})`;
+        showToast(`✅ 本地合成 MP4 成功: ${mData.filename}`);
+      } else {
+        // 离线兜底：浏览器端直接二进制拼装并导出保存
+        progText.textContent = '客户端离线，正在浏览器内拼装流文件导出...';
+        const parts = initBuf ? [initBuf, ...offlineChunks] : offlineChunks;
+        const ext = initBuf ? 'mp4' : 'ts';
+        const blob = new Blob(parts, { type: initBuf ? 'video/mp4' : 'video/mp2t' });
+        const blobUrl = URL.createObjectURL(blob);
+        if (chrome.downloads && chrome.downloads.download) {
+          chrome.downloads.download({ url: blobUrl, filename: `${outName}.${ext}`, saveAs: true });
+        } else {
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = `${outName}.${ext}`;
+          a.click();
+        }
+        progBar.style.width = '100%';
+        progText.textContent = `✅ 浏览器已导出 ${outName}.${ext}（启动星流客户端可自动转码为标准 MP4）`;
+      }
+    } catch (e) {
+      progText.textContent = `❌ 错误: ${e.message || e}`;
+    } finally {
+      segDownloading = false;
+      btnRun.disabled = false;
+    }
   }
 })();

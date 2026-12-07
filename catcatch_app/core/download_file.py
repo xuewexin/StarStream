@@ -696,11 +696,12 @@ class FileDownloadTask:
                 res = subprocess.run(fallback_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=180)
 
             if res.returncode == 0 and os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 0:
-                try:
-                    import shutil
-                    shutil.rmtree(temp_dir, ignore_errors=True)
-                except Exception:
-                    pass
+                if self.task_data.get("del_after_done", config.get("del_tmp_files", True)):
+                    try:
+                        import shutil
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+                    except Exception:
+                        pass
 
                 final_size = os.path.getsize(final_mp4)
                 if self.on_log:

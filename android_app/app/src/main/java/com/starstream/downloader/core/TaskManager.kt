@@ -81,7 +81,11 @@ object TaskManager {
                     outputPath = outPath,
                     exportedUri = o.optString("exportedUri"),
                     errorMsg = o.optString("errorMsg"),
-                    threadOverride = o.optInt("threadOverride", 0)
+                    threadOverride = o.optInt("threadOverride", 0),
+                    segmentStart = o.optInt("segmentStart", 0),
+                    segmentEnd = o.optInt("segmentEnd", 0),
+                    transcodeMp4 = o.optBoolean("transcodeMp4", false),
+                    keepSegments = o.optBoolean("keepSegments", false)
                 )
 
                 // 启动自愈核查：若历史任务已达 98%+ 或本地已存在有效输出文件，直接标为已完成
@@ -284,6 +288,10 @@ object TaskManager {
                 put("exportedUri", t.exportedUri)
                 put("errorMsg", t.errorMsg)
                 put("threadOverride", t.threadOverride)
+                put("segmentStart", t.segmentStart)
+                put("segmentEnd", t.segmentEnd)
+                put("transcodeMp4", t.transcodeMp4)
+                put("keepSegments", t.keepSegments)
             })
         }
         return arr
@@ -335,7 +343,11 @@ object TaskManager {
                     outputPath = o.optString("outputPath"),
                     exportedUri = o.optString("exportedUri"),
                     errorMsg = o.optString("errorMsg"),
-                    threadOverride = o.optInt("threadOverride", 0)
+                    threadOverride = o.optInt("threadOverride", 0),
+                    segmentStart = o.optInt("segmentStart", 0),
+                    segmentEnd = o.optInt("segmentEnd", 0),
+                    transcodeMp4 = o.optBoolean("transcodeMp4", false),
+                    keepSegments = o.optBoolean("keepSegments", false)
                 )
             )
             existingIds.add(id)
@@ -388,10 +400,20 @@ object TaskManager {
         return task
     }
 
-    fun addFromSniffed(context: Context, m: SniffedMedia, subDir: String = ""): DownloadTask {
+    fun addFromSniffed(
+        context: Context,
+        m: SniffedMedia,
+        subDir: String = "",
+        segmentStart: Int = 0,
+        segmentEnd: Int = 0,
+        transcodeMp4: Boolean = false,
+        keepSegments: Boolean = false
+    ): DownloadTask {
+        val cleanRangeTag = if (segmentStart > 0 && segmentEnd >= segmentStart) " [分片${segmentStart}-${segmentEnd}]" else ""
+        val finalTitle = if (cleanRangeTag.isNotEmpty() && !m.title.contains("[分片")) "${m.title}$cleanRangeTag" else m.title
         val t = DownloadTask(
             id = UUID.randomUUID().toString().take(8),
-            title = m.title,
+            title = finalTitle,
             url = m.url,
             audioUrl = m.audioUrl,
             pageUrl = m.pageUrl,
@@ -399,7 +421,11 @@ object TaskManager {
             resolution = m.resolution,
             durationSec = m.durationSec,
             subDir = subDir,
-            headers = HashMap(m.headers)
+            headers = HashMap(m.headers),
+            segmentStart = segmentStart,
+            segmentEnd = segmentEnd,
+            transcodeMp4 = transcodeMp4,
+            keepSegments = keepSegments
         )
         return addTask(context, t, autoStart = true)
     }

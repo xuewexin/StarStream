@@ -160,6 +160,17 @@
             android:textColor="#FFFFFF"
             android:textSize="13sp"
             android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btn_download_segments"
+            android:layout_width="match_parent"
+            android:layout_height="36dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_input"
+            android:text="M3U8 分片下载 / 指定区间合成 MP4"
+            android:textColor="@color/accent_cyan"
+            android:textSize="12.5sp"
+            android:visibility="gone" />
     </LinearLayout>
 
     <!-- 同系列选集列表卡片 -->
