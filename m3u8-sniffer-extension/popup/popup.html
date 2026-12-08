@@ -198,81 +198,107 @@
     <div id="segmentsModal" class="modal-overlay hidden">
       <div class="modal-content seg-modal-card">
         <div class="modal-header">
-          <span id="segModalTitle" class="modal-title">M3U8 分片下载与区间合成 MP4</span>
-          <button id="closeSegmentsBtn" class="btn-icon">
-              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <line x1="18" y1="6" x2="6" y2="18"></line>
-                <line x1="6" y1="6" x2="18" y2="18"></line>
-              </svg>
-            </button>
-          </div>
+          <span id="segModalTitle" class="modal-title">M3U8 分片抓取与区间合并</span>
+          <button id="closeSegmentsBtn" class="btn-icon" title="关闭面板 (后台下载不受影响)">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
         </div>
         <div class="seg-modal-body">
-          <div id="segSummaryBox" class="series-head-box">
-            <div id="segTitleDisplay" class="series-title-txt">正在解析 M3U8 分片清单...</div>
-            <div id="segMetaDisplay" class="series-meta-txt">请稍候，正在拉取切片列表</div>
+          <div id="segSummaryBox" class="seg-head-box">
+            <div id="segTitleDisplay" class="seg-title-txt">正在解析 M3U8 分片清单...</div>
+            <div id="segMetaDisplay" class="seg-meta-txt">请稍候，正在拉取切片列表</div>
           </div>
 
           <div id="segVariantRow" class="seg-row hidden">
-            <label class="seg-lbl">画质轨道:</label>
-            <select id="segVariantSelect" class="config-select" style="flex:1;"></select>
+            <label class="seg-lbl">画质轨道</label>
+            <select id="segVariantSelect" class="config-select seg-ctrl"></select>
           </div>
 
           <div class="seg-range-panel">
             <div class="seg-row">
-              <label class="seg-lbl">分片区间:</label>
-              <input type="number" id="segStartInput" min="1" value="1" class="seg-num-input">
-              <span class="seg-sep">~</span>
-              <input type="number" id="segEndInput" min="1" value="1" class="seg-num-input">
+              <label class="seg-lbl">分片区间</label>
+              <div class="seg-inline-pair">
+                <input type="number" id="segStartInput" min="1" value="1" class="seg-num-input">
+                <span class="seg-sep">~</span>
+                <input type="number" id="segEndInput" min="1" value="1" class="seg-num-input">
+              </div>
               <span id="segSelCountLabel" class="seg-count-tag">共 0 片</span>
             </div>
             <div class="seg-row">
-              <label class="seg-lbl">时间区间:</label>
-              <input type="text" id="segTimeStartInput" value="00:00:00" placeholder="00:00:00" class="seg-time-input">
-              <span class="seg-sep">~</span>
-              <input type="text" id="segTimeEndInput" value="00:00:00" placeholder="00:00:00" class="seg-time-input">
-              <button id="btnSegApplyTime" class="btn-mini">按时间定位</button>
+              <label class="seg-lbl">时间区间</label>
+              <div class="seg-inline-pair">
+                <input type="text" id="segTimeStartInput" value="00:00:00" placeholder="00:00:00" class="seg-time-input">
+                <span class="seg-sep">~</span>
+                <input type="text" id="segTimeEndInput" value="00:00:00" placeholder="00:00:00" class="seg-time-input">
+              </div>
+              <button id="btnSegApplyTime" class="btn-mini">定位</button>
             </div>
             <div class="seg-presets">
-              <button id="btnSegAll" class="btn-mini">全部分片</button>
+              <button id="btnSegAll" class="btn-mini">全部</button>
               <button id="btnSegFirst25" class="btn-mini">前 25%</button>
               <button id="btnSegLast25" class="btn-mini">后 25%</button>
               <button id="btnSegFirst50" class="btn-mini">前 50 片</button>
               <button id="btnSegLast50" class="btn-mini">后 50 片</button>
-              <button id="btnSegToggleList" class="btn-mini" style="margin-left:auto;">展开分片列表</button>
+              <button id="btnSegToggleList" class="btn-mini seg-list-toggle">展开列表</button>
             </div>
           </div>
 
           <div id="segListContainer" class="seg-list-box hidden"></div>
 
           <div class="seg-options-box">
-            <div class="seg-row">
-              <label class="seg-lbl">输出名称:</label>
-              <input type="text" id="segOutputName" class="config-input" style="flex:1;" placeholder="输入合成后的 MP4 文件名">
-            </div>
-            <div class="seg-row">
-              <label class="seg-lbl">合成模式:</label>
-              <select id="segMergeMode" class="config-select" style="flex:1;">
-                <option value="copy">无损封装 MP4 (-c copy，极速无画质损失)</option>
-                <option value="transcode">标准转码 MP4 (H.264 + AAC，高兼容/修断流)</option>
+            <div class="seg-row" id="segTargetFolderRow">
+              <label class="seg-lbl">分片目录</label>
+              <select id="segTargetFolderSelect" class="config-select seg-ctrl">
+                <option value="">自动对齐本视频统一分片目录（默认）</option>
               </select>
             </div>
-            <div class="seg-row" style="justify-content:space-between;">
-              <label class="series-opt-label"><input type="checkbox" id="segKeepSegments"> <span>保留下载的分片文件 (Temp_Segments)</span></label>
+            <div id="segMissingTipBar" class="seg-missing-banner hidden" title="点击自动填入首段缺失区间"></div>
+            <div class="seg-row hidden" id="segTitleSelectRow">
+              <label class="seg-lbl">备选名称</label>
+              <select id="segTitleSelect" class="config-select seg-ctrl"></select>
+            </div>
+            <div class="seg-row">
+              <label class="seg-lbl">输出名称</label>
+              <input type="text" id="segOutputName" class="config-input seg-ctrl" placeholder="输入合成后的 MP4 基础视频名">
+            </div>
+            <div id="segNamePreview" class="seg-name-preview"></div>
+            <div class="seg-row">
+              <label class="seg-lbl">处理模式</label>
+              <select id="segMergeMode" class="config-select seg-ctrl">
+                <option value="copy">无损封装 MP4 (-c copy，极速)</option>
+                <option value="transcode">标准转码 MP4 (H.264 + AAC)</option>
+                <option value="segments_only">仅下载分片（不合并，保留供补全）</option>
+              </select>
+            </div>
+            <div class="seg-row" id="segMergeScopeRow">
+              <label class="seg-lbl">合并范围</label>
+              <select id="segMergeScopeSelect" class="config-select seg-ctrl">
+                <option value="with_existing">加上此前同视频已下载分片一起合并</option>
+                <option value="current_only">仅将本次下载的分片单独合并</option>
+              </select>
+            </div>
+            <div class="seg-row seg-chk-row">
+              <label class="seg-opt-check">
+                <input type="checkbox" id="segKeepSegments">
+                <span>保留临时分片目录 (Temp_Segments)</span>
+              </label>
             </div>
           </div>
 
           <div id="segProgressBox" class="seg-progress-box hidden">
             <div class="seg-prog-top">
               <span id="segProgressText">准备就绪...</span>
-              <button id="btnSegCancel" class="btn-mini" style="color:#f87171;">取消</button>
+              <button id="btnSegCancel" class="btn-mini seg-cancel-btn">取消</button>
             </div>
             <div class="seg-prog-track"><div id="segProgressBar" class="seg-prog-fill" style="width:0%"></div></div>
           </div>
 
           <div class="seg-actions-footer">
-            <button id="btnSegBrowserMerge" class="btn-primary" style="flex:1;padding:8px 10px;font-size:12px;">浏览器下载分片并本地合成 MP4</button>
-            <button id="btnSegPushClient" class="btn-secondary" style="padding:8px 10px;font-size:12px;">推送区间到客户端</button>
+            <button id="btnSegBrowserMerge" class="btn-primary seg-action-btn">浏览器下载并合并 MP4</button>
+            <button id="btnSegPushClient" class="btn-secondary seg-action-btn">推送区间到客户端</button>
           </div>
         </div>
       </div>

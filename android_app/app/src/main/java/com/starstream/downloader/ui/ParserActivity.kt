@@ -114,18 +114,19 @@ class ParserActivity : AppCompatActivity() {
         btnDownloadSegments.setOnClickListener {
             val r = currentResult ?: return@setOnClickListener
             val chosenTitle = etResTitle.text.toString().trim().ifBlank { r.title.ifBlank { "video" } }
+            val cands = (listOf(chosenTitle) + r.titleCandidates).distinct()
             SegmentPickerDialog.show(
                 activity = this,
                 scope = scope,
                 initialTitle = chosenTitle,
                 m3u8Url = r.url,
-                headers = r.headers
-            ) { editedTitle, startIdx, endIdx, transcodeMp4, keepSegs ->
-                etResTitle.setText(editedTitle)
-                val rangeTag = if (startIdx > 0 && endIdx >= startIdx) " [分片${startIdx}-${endIdx}]" else ""
+                headers = r.headers,
+                candidateTitles = cands
+            ) { cfg ->
+                etResTitle.setText(cfg.baseTitle)
                 val task = DownloadTask(
                     id = UUID.randomUUID().toString().take(8),
-                    title = if (rangeTag.isNotEmpty() && !editedTitle.contains("[分片")) "$editedTitle$rangeTag" else editedTitle,
+                    title = cfg.resolvedTitle,
                     url = r.url,
                     audioUrl = r.audioUrl,
                     pageUrl = lastParsedUrl,
@@ -133,13 +134,19 @@ class ParserActivity : AppCompatActivity() {
                     resolution = r.resolution,
                     durationSec = r.durationSec,
                     headers = HashMap(r.headers),
-                    segmentStart = startIdx,
-                    segmentEnd = endIdx,
-                    transcodeMp4 = transcodeMp4,
-                    keepSegments = keepSegs
+                    segmentStart = cfg.startIdx,
+                    segmentEnd = cfg.endIdx,
+                    transcodeMp4 = cfg.transcodeMp4,
+                    keepSegments = cfg.keepSegments,
+                    baseTitle = cfg.baseTitle,
+                    segmentsOnly = cfg.segmentsOnly,
+                    mergeScope = cfg.mergeScope,
+                    targetFolder = cfg.targetFolder
                 )
                 TaskManager.addTask(this, task, autoStart = true)
-                Toast.makeText(this, "已开始分片区间下载（停留在当前页面）: ${task.title}", Toast.LENGTH_SHORT).show()
+                val msg = if (cfg.segmentsOnly) "已开始仅分片下载（不合并，停留在当前页）: ${task.title}"
+                else "已开始分片区间下载（停留在当前页面）: ${task.title}"
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
         }
 

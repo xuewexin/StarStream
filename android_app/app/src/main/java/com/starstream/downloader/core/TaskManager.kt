@@ -85,12 +85,18 @@ object TaskManager {
                     segmentStart = o.optInt("segmentStart", 0),
                     segmentEnd = o.optInt("segmentEnd", 0),
                     transcodeMp4 = o.optBoolean("transcodeMp4", false),
-                    keepSegments = o.optBoolean("keepSegments", false)
+                    keepSegments = o.optBoolean("keepSegments", false),
+                    baseTitle = o.optString("baseTitle", ""),
+                    segmentsOnly = o.optBoolean("segmentsOnly", false),
+                    mergeScope = o.optString("mergeScope", "with_existing").ifBlank { "with_existing" },
+                    targetFolder = o.optString("targetFolder", ""),
+                    cacheFolderPath = o.optString("cacheFolderPath", ""),
+                    missingSegmentsSummary = o.optString("missingSegmentsSummary", "")
                 )
 
                 // 启动自愈核查：若历史任务已达 98%+ 或本地已存在有效输出文件，直接标为已完成
                 if (st in listOf(TaskStatus.DOWNLOADING, TaskStatus.WAITING, TaskStatus.MUXING, TaskStatus.PAUSED)) {
-                    val found = if (prog >= 98 || outPath.isNotBlank()) findValidCompletedFile(ctx, taskObj) else null
+                    val found = if (!taskObj.segmentsOnly && (prog >= 98 || outPath.isNotBlank())) findValidCompletedFile(ctx, taskObj) else null
                     if (found != null) {
                         taskObj.status = TaskStatus.COMPLETED
                         taskObj.progress = 100
@@ -130,6 +136,7 @@ object TaskManager {
     }
 
     private fun findValidCompletedFile(ctx: Context, task: DownloadTask): File? {
+        if (task.segmentsOnly) return null
         if (task.outputPath.isNotBlank()) {
             val f = File(task.outputPath)
             if (isValidOutputFile(f)) return f
@@ -292,6 +299,12 @@ object TaskManager {
                 put("segmentEnd", t.segmentEnd)
                 put("transcodeMp4", t.transcodeMp4)
                 put("keepSegments", t.keepSegments)
+                put("baseTitle", t.baseTitle)
+                put("segmentsOnly", t.segmentsOnly)
+                put("mergeScope", t.mergeScope)
+                put("targetFolder", t.targetFolder)
+                put("cacheFolderPath", t.cacheFolderPath)
+                put("missingSegmentsSummary", t.missingSegmentsSummary)
             })
         }
         return arr
@@ -347,7 +360,13 @@ object TaskManager {
                     segmentStart = o.optInt("segmentStart", 0),
                     segmentEnd = o.optInt("segmentEnd", 0),
                     transcodeMp4 = o.optBoolean("transcodeMp4", false),
-                    keepSegments = o.optBoolean("keepSegments", false)
+                    keepSegments = o.optBoolean("keepSegments", false),
+                    baseTitle = o.optString("baseTitle", ""),
+                    segmentsOnly = o.optBoolean("segmentsOnly", false),
+                    mergeScope = o.optString("mergeScope", "with_existing").ifBlank { "with_existing" },
+                    targetFolder = o.optString("targetFolder", ""),
+                    cacheFolderPath = o.optString("cacheFolderPath", ""),
+                    missingSegmentsSummary = o.optString("missingSegmentsSummary", "")
                 )
             )
             existingIds.add(id)
@@ -391,6 +410,9 @@ object TaskManager {
         val activeDup = tasks.find {
             it.url == task.url &&
                 it.audioUrl == task.audioUrl &&
+                it.segmentStart == task.segmentStart &&
+                it.segmentEnd == task.segmentEnd &&
+                it.segmentsOnly == task.segmentsOnly &&
                 it.status in listOf(TaskStatus.WAITING, TaskStatus.DOWNLOADING, TaskStatus.MUXING)
         }
         if (activeDup != null) return activeDup
@@ -407,10 +429,24 @@ object TaskManager {
         segmentStart: Int = 0,
         segmentEnd: Int = 0,
         transcodeMp4: Boolean = false,
-        keepSegments: Boolean = false
+        keepSegments: Boolean = false,
+        segmentsOnly: Boolean = false,
+        mergeScope: String = "with_existing",
+        targetFolder: String = "",
+        baseTitle: String = ""
     ): DownloadTask {
-        val cleanRangeTag = if (segmentStart > 0 && segmentEnd >= segmentStart) " [分片${segmentStart}-${segmentEnd}]" else ""
-        val finalTitle = if (cleanRangeTag.isNotEmpty() && !m.title.contains("[分片")) "${m.title}$cleanRangeTag" else m.title
+        val cleanBase = SegmentCacheHelper.stripSegmentSuffix(baseTitle.ifBlank { m.title })
+        val finalTitle = if (segmentsOnly) {
+            if (segmentStart > 0 && segmentEnd >= segmentStart) "$cleanBase [仅分片${segmentStart}-${segmentEnd}]"
+            else "$cleanBase [仅分片]"
+        } else {
+            SegmentCacheHelper.resolveMergeOutputName(
+                rawName = cleanBase,
+                mergeScope = mergeScope,
+                fallbackStart = segmentStart,
+                fallbackEnd = segmentEnd
+            )
+        }
         val t = DownloadTask(
             id = UUID.randomUUID().toString().take(8),
             title = finalTitle,
@@ -425,7 +461,11 @@ object TaskManager {
             segmentStart = segmentStart,
             segmentEnd = segmentEnd,
             transcodeMp4 = transcodeMp4,
-            keepSegments = keepSegments
+            keepSegments = segmentsOnly || keepSegments,
+            baseTitle = cleanBase,
+            segmentsOnly = segmentsOnly,
+            mergeScope = mergeScope,
+            targetFolder = targetFolder
         )
         return addTask(context, t, autoStart = true)
     }

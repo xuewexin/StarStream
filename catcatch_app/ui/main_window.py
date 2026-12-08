@@ -26,7 +26,10 @@ from catcatch_app.core.task_manager import task_manager
 from catcatch_app.core.server import local_server
 from catcatch_app.core.ffmpeg_engine import is_ffmpeg_available, get_ffmpeg_path
 from catcatch_app.core.download_file import format_size
-from catcatch_app.ui.styles import DARK_THEME, THEMES, get_theme_stylesheet, get_current_theme, get_standard_font
+from catcatch_app.ui.styles import (
+    DARK_THEME, THEMES, get_theme_stylesheet, get_current_theme,
+    get_standard_font, build_qt_palette
+)
 from catcatch_app.ui.icons import get_icon, get_app_icon
 from catcatch_app.ui.new_task_dialog import NewTaskDialog
 from catcatch_app.ui.ffmpeg_toolbox_dialog import FFmpegToolboxDialog
@@ -79,7 +82,6 @@ def parse_speed_to_bytes(spd_str):
             return val / 8
         except Exception:
             return 0.0
-    return 0.0
     return 0.0
 
 
@@ -1850,11 +1852,16 @@ class MainWindow(QMainWindow):
         if theme_key:
             config.set("theme", theme_key)
 
+        pal = build_qt_palette()
         qss = get_theme_stylesheet()
+        self.setPalette(pal)
         self.setStyleSheet(qss)
         app = QApplication.instance()
         if app:
+            app.setPalette(pal)
             app.setStyleSheet(qss)
+        if hasattr(self, "search_edit"):
+            self.search_edit.setPalette(pal)
 
         self._cached_bg_pixmap = None
         self._update_toolbar_icons()

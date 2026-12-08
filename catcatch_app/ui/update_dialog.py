@@ -47,36 +47,56 @@ class UpdateCheckerThread(QThread):
 
     def run(self):
         url = "https://api.github.com/repos/xuewexin/StarStream/releases/latest"
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "StarStream-App", "Accept": "application/vnd.github.v3+json"}
-        )
+        headers = {"User-Agent": "StarStream-App", "Accept": "application/vnd.github.v3+json"}
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    tag = data.get("tag_name", "").strip()
-                    title = data.get("name") or tag
-                    body = data.get("body", "")
-
-                    download_url = ""
-                    for asset in data.get("assets", []):
-                        aname = asset.get("name", "").lower()
-                        if aname.endswith(".zip") and "portable" in aname:
-                            download_url = asset.get("browser_download_url", "")
-                            break
-                    if not download_url:
-                        for asset in data.get("assets", []):
-                            if asset.get("name", "").lower().endswith(".zip"):
-                                download_url = asset.get("browser_download_url", "")
-                                break
-
-                    # 检查是否有更新
-                    if tag and compare_versions(tag, APP_VERSION) > 0:
-                        self.update_available.emit(tag, title, body, download_url)
-                        self.check_finished.emit(True, t("upd_new_ver", tag=tag))
+            import requests
+            from ..core.config import config, detect_local_active_proxies
+            eff_proxy = config.get_effective_proxy(validate=True)
+            data = None
+            attempts = [eff_proxy] if eff_proxy else [""]
+            if not eff_proxy:
+                actives = detect_local_active_proxies()
+                if actives:
+                    attempts.append(actives[0]["url"])
+            last_err = None
+            for p_url in attempts:
+                try:
+                    s = requests.Session()
+                    if p_url:
+                        p_norm = "socks5h://" + p_url[9:] if p_url.lower().startswith("socks5://") else p_url
+                        s.proxies = {"http": p_norm, "https": p_norm}
                     else:
-                        self.check_finished.emit(False, t("upd_latest", ver=APP_VERSION))
+                        s.trust_env = False
+                    resp = s.get(url, headers=headers, timeout=5)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        break
+                except Exception as req_ex:
+                    last_err = req_ex
+            if data is None:
+                raise last_err or Exception("无法连接更新服务器")
+            tag = data.get("tag_name", "").strip()
+            title = data.get("name") or tag
+            body = data.get("body", "")
+
+            download_url = ""
+            for asset in data.get("assets", []):
+                aname = asset.get("name", "").lower()
+                if aname.endswith(".zip") and "portable" in aname:
+                    download_url = asset.get("browser_download_url", "")
+                    break
+            if not download_url:
+                for asset in data.get("assets", []):
+                    if asset.get("name", "").lower().endswith(".zip"):
+                        download_url = asset.get("browser_download_url", "")
+                        break
+
+            # 检查是否有更新
+            if tag and compare_versions(tag, APP_VERSION) > 0:
+                self.update_available.emit(tag, title, body, download_url)
+                self.check_finished.emit(True, t("upd_new_ver", tag=tag))
+            else:
+                self.check_finished.emit(False, t("upd_latest", ver=APP_VERSION))
         except Exception as e:
             self.check_finished.emit(False, str(e))
 

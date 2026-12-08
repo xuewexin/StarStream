@@ -8,10 +8,13 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
@@ -24,8 +27,10 @@ import android.widget.Switch
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.core.view.WindowCompat
+import androidx.core.widget.ImageViewCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.navigation.NavigationView
+import com.starstream.downloader.R
 import com.starstream.downloader.core.AppConfig
 import java.io.File
 
@@ -49,78 +54,79 @@ object ThemeManager {
     val PRESETS = listOf(
         ThemePalette(
             key = "obsidian",
-            label = "极夜黑曜 (默认深色)",
+            label = "深海曜石 (默认深色)",
             isLight = false,
-            bgMain = Color.parseColor("#0D1117"),
-            bgPanel = Color.parseColor("#161B24"),
-            bgCard = Color.parseColor("#1D2432"),
-            bgInput = Color.parseColor("#273042"),
-            border = Color.parseColor("#334056"),
+            bgMain = Color.parseColor("#0E131D"),
+            bgPanel = Color.parseColor("#151C2B"),
+            bgCard = Color.parseColor("#1C2538"),
+            bgInput = Color.parseColor("#253149"),
+            border = Color.parseColor("#324260"),
             accent = Color.parseColor("#3B82F6"),
-            textPrimary = Color.parseColor("#F4F7FB"),
+            textPrimary = Color.parseColor("#F1F5F9"),
             textSecondary = Color.parseColor("#CBD5E1"),
-            textMuted = Color.parseColor("#8A96A8")
+            textMuted = Color.parseColor("#8DA0BA")
         ),
         ThemePalette(
             key = "ocean",
-            label = "深海午夜 (藏青护眼)",
+            label = "星空青蓝 (深邃护眼)",
             isLight = false,
-            bgMain = Color.parseColor("#081224"),
-            bgPanel = Color.parseColor("#0F1E38"),
-            bgCard = Color.parseColor("#152747"),
-            bgInput = Color.parseColor("#1D335B"),
-            border = Color.parseColor("#2A4678"),
+            bgMain = Color.parseColor("#0A1424"),
+            bgPanel = Color.parseColor("#101E36"),
+            bgCard = Color.parseColor("#172947"),
+            bgInput = Color.parseColor("#20375E"),
+            border = Color.parseColor("#2D4A7C"),
             accent = Color.parseColor("#38BDF8"),
-            textPrimary = Color.parseColor("#F0F7FF"),
-            textSecondary = Color.parseColor("#C7DAF0"),
-            textMuted = Color.parseColor("#88A3C7")
+            textPrimary = Color.parseColor("#EFF6FF"),
+            textSecondary = Color.parseColor("#C7DBF5"),
+            textMuted = Color.parseColor("#85A3CA")
         ),
         ThemePalette(
             key = "nebula",
-            label = "星云暮紫 (静谧紫调)",
+            label = "星云暮紫 (静谧冷紫)",
             isLight = false,
-            bgMain = Color.parseColor("#120F22"),
-            bgPanel = Color.parseColor("#1A1630"),
-            bgCard = Color.parseColor("#231E40"),
-            bgInput = Color.parseColor("#2E2852"),
-            border = Color.parseColor("#413970"),
+            bgMain = Color.parseColor("#111220"),
+            bgPanel = Color.parseColor("#181A2E"),
+            bgCard = Color.parseColor("#21243E"),
+            bgInput = Color.parseColor("#2C3052"),
+            border = Color.parseColor("#3D4270"),
             accent = Color.parseColor("#A78BFA"),
-            textPrimary = Color.parseColor("#F5F3FF"),
-            textSecondary = Color.parseColor("#DDD6FE"),
-            textMuted = Color.parseColor("#9F96C9")
+            textPrimary = Color.parseColor("#F3F4FA"),
+            textSecondary = Color.parseColor("#D8DBF2"),
+            textMuted = Color.parseColor("#9B9FCA")
         ),
         ThemePalette(
-            key = "graphite",
-            label = "素灰工业 (中性碳灰)",
+            key = "sage",
+            label = "青黛松烟 (森绿护眼)",
             isLight = false,
-            bgMain = Color.parseColor("#16181D"),
-            bgPanel = Color.parseColor("#1F2229"),
-            bgCard = Color.parseColor("#272B34"),
-            bgInput = Color.parseColor("#323742"),
-            border = Color.parseColor("#424957"),
-            accent = Color.parseColor("#60A5FA"),
-            textPrimary = Color.parseColor("#F3F4F6"),
-            textSecondary = Color.parseColor("#D1D5DB"),
-            textMuted = Color.parseColor("#9CA3AF")
+            bgMain = Color.parseColor("#0B1512"),
+            bgPanel = Color.parseColor("#11201B"),
+            bgCard = Color.parseColor("#172B24"),
+            bgInput = Color.parseColor("#203A31"),
+            border = Color.parseColor("#2C5044"),
+            accent = Color.parseColor("#10B981"),
+            textPrimary = Color.parseColor("#ECFDF5"),
+            textSecondary = Color.parseColor("#BCE8D2"),
+            textMuted = Color.parseColor("#7BB59D")
         ),
         ThemePalette(
             key = "daylight",
-            label = "晴空浅白 (明亮浅色)",
+            label = "晨雾浅瓷 (护眼浅色)",
             isLight = true,
-            bgMain = Color.parseColor("#F1F5FA"),
-            bgPanel = Color.parseColor("#FFFFFF"),
+            bgMain = Color.parseColor("#EDF2F8"),
+            bgPanel = Color.parseColor("#F7F9FC"),
             bgCard = Color.parseColor("#FFFFFF"),
-            bgInput = Color.parseColor("#E6EDF6"),
-            border = Color.parseColor("#CFD9E8"),
+            bgInput = Color.parseColor("#E3EAF3"),
+            border = Color.parseColor("#CBD6E4"),
             accent = Color.parseColor("#2563EB"),
-            textPrimary = Color.parseColor("#0F172A"),
-            textSecondary = Color.parseColor("#334155"),
+            textPrimary = Color.parseColor("#1E293B"),
+            textSecondary = Color.parseColor("#475569"),
             textMuted = Color.parseColor("#64748B")
         )
     )
 
     fun current(): ThemePalette {
         val key = AppConfig.themeKey
+        if (key == "graphite") return PRESETS[0]
         return PRESETS.find { it.key == key } ?: PRESETS[0]
     }
 
@@ -291,6 +297,104 @@ object ThemeManager {
         return if (lum < 85.0) p.textPrimary else null
     }
 
+    fun buildCheckBoxDrawable(context: Context, p: ThemePalette): StateListDrawable {
+        val boxPx = dp(context, 20f).coerceAtLeast(36)
+        val strokePx = dp(context, 1.6f).toFloat().coerceAtLeast(2f)
+        val radiusPx = dp(context, 5.5f).toFloat()
+
+        fun makeBoxDrawable(checked: Boolean): Drawable = object : Drawable() {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = strokePx
+            }
+            private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = (boxPx * 0.12f).coerceAtLeast(3f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                color = contrastOn(p.accent)
+            }
+            private val rect = RectF()
+            private val path = Path()
+
+            override fun getIntrinsicWidth() = boxPx
+            override fun getIntrinsicHeight() = boxPx
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val pad = strokePx * 0.6f
+                rect.set(b.left + pad, b.top + pad, b.right - pad, b.bottom - pad)
+                if (checked) {
+                    fillPaint.color = p.accent
+                    canvas.drawRoundRect(rect, radiusPx, radiusPx, fillPaint)
+                    val w = rect.width()
+                    val h = rect.height()
+                    path.reset()
+                    path.moveTo(rect.left + w * 0.24f, rect.top + h * 0.52f)
+                    path.lineTo(rect.left + w * 0.44f, rect.top + h * 0.72f)
+                    path.lineTo(rect.left + w * 0.77f, rect.top + h * 0.31f)
+                    canvas.drawPath(path, tickPaint)
+                } else {
+                    fillPaint.color = withAlpha(p.bgInput, 0.55f)
+                    canvas.drawRoundRect(rect, radiusPx, radiusPx, fillPaint)
+                    strokePaint.color = p.border
+                    canvas.drawRoundRect(rect, radiusPx, radiusPx, strokePaint)
+                }
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha
+                strokePaint.alpha = alpha
+                tickPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(cf: android.graphics.ColorFilter?) {
+                fillPaint.colorFilter = cf
+                strokePaint.colorFilter = cf
+                tickPaint.colorFilter = cf
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_checked), makeBoxDrawable(true))
+            addState(intArrayOf(), makeBoxDrawable(false))
+        }
+    }
+
+    fun styleCheckBox(cb: CheckBox, p: ThemePalette = current()) {
+        cb.buttonTintList = null
+        cb.background = null
+        cb.buttonDrawable = buildCheckBoxDrawable(cb.context, p)
+        cb.minWidth = 0
+        cb.minHeight = 0
+        val padStart = dp(cb.context, 8f)
+        val padV = dp(cb.context, 4f)
+        cb.setPaddingRelative(padStart, padV, cb.paddingEnd, padV)
+        cb.setTextColor(p.textPrimary)
+    }
+
+    private val primaryChromeIconIds = setOf(
+        R.id.btn_open_drawer,
+        R.id.btn_exit_browser,
+        R.id.btn_back,
+        R.id.btn_forward,
+        R.id.btn_home,
+        R.id.btn_refresh,
+        R.id.btn_settings_back
+    )
+
+    private val secondaryChromeIconIds = setOf(
+        R.id.btn_toolbar_more,
+        R.id.btn_browser_menu,
+        R.id.btn_task_more,
+        R.id.iv_bookmarks_chevron,
+        R.id.iv_history_chevron
+    )
+
     fun applyThemeToViewTree(context: Context, view: View, p: ThemePalette = current(), hasCustomBg: Boolean = hasCustomBackground()) {
         val cardFill = if (hasCustomBg) withAlpha(p.bgCard, 0.88f) else p.bgCard
         val panelFill = if (hasCustomBg) withAlpha(p.bgPanel, 0.92f) else p.bgPanel
@@ -317,8 +421,7 @@ object ThemeManager {
                 view.setHintTextColor(p.textMuted)
             }
             is CheckBox -> {
-                view.setTextColor(p.textPrimary)
-                view.buttonTintList = ColorStateList.valueOf(p.accent)
+                styleCheckBox(view, p)
             }
             is Switch -> {
                 view.setTextColor(p.textPrimary)
@@ -341,6 +444,16 @@ object ThemeManager {
             is ImageButton -> {
                 if (role == "input") {
                     view.background = makeRoundedBg(inputFill, 8f, p.border, 1f, context)
+                }
+                when (view.id) {
+                    in primaryChromeIconIds -> ImageViewCompat.setImageTintList(view, ColorStateList.valueOf(p.textPrimary))
+                    in secondaryChromeIconIds -> ImageViewCompat.setImageTintList(view, ColorStateList.valueOf(p.textSecondary))
+                }
+            }
+            is ImageView -> {
+                when (view.id) {
+                    in primaryChromeIconIds -> ImageViewCompat.setImageTintList(view, ColorStateList.valueOf(p.textPrimary))
+                    in secondaryChromeIconIds -> ImageViewCompat.setImageTintList(view, ColorStateList.valueOf(p.textSecondary))
                 }
             }
         }
@@ -434,8 +547,7 @@ object ThemeManager {
                 view.setPadding(pad, pad, pad, pad)
             }
             is CheckBox -> {
-                view.setTextColor(p.textPrimary)
-                view.buttonTintList = ColorStateList.valueOf(p.accent)
+                styleCheckBox(view, p)
             }
             is TextView -> {
                 val idName = try {

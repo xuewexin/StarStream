@@ -81,9 +81,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun getAppVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.3.3"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.3.4"
         } catch (_: Exception) {
-            "3.3.3"
+            "3.3.4"
         }
     }
 
@@ -161,7 +161,7 @@ class MainActivity : AppCompatActivity() {
                 val isMulti = adapter.selectionMode
                 layoutSelectionBar.visibility = if (isMulti) View.VISIBLE else View.GONE
                 tvSelectionCount.text = "已选 $count 项"
-                tvToolbarTitle.text = if (isMulti) "已选 $count 项" else "星流下载器"
+                tvToolbarTitle.text = if (isMulti) "已选 $count 项" else "星流下载"
             },
             onEnterSelectionMode = { taskId ->
                 adapter.setSelectionMode(true, initialSelectedId = taskId)
@@ -260,12 +260,23 @@ class MainActivity : AppCompatActivity() {
         handleShareIntent(intent)
 
         ThemeManager.applyTheme(this, coordinator, navView)
+        if (navView.headerCount > 0) {
+            navView.getHeaderView(0).findViewById<TextView>(R.id.tv_nav_header_title)?.text =
+                "星流媒体下载器 v${getAppVersionName()}"
+        }
         OnboardingDialog.showIfNeeded(this, force = false)
     }
 
     override fun onResume() {
         super.onResume()
-        ThemeManager.applyTheme(this, findViewById(R.id.main_coordinator), findViewById(R.id.nav_view))
+        val coordinator = findViewById<View>(R.id.main_coordinator)
+        val navView = findViewById<NavigationView>(R.id.nav_view)
+        ThemeManager.applyTheme(this, coordinator, navView)
+        if (navView.headerCount > 0) {
+            navView.getHeaderView(0).findViewById<TextView>(R.id.tv_nav_header_title)?.text =
+                "星流媒体下载器 v${getAppVersionName()}"
+        }
+        updateFilterTabs()
         refreshList()
     }
 
@@ -291,10 +302,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateFilterTabs() {
+        val p = ThemeManager.current()
         val tabs = listOf(tabAll to 0, tabActive to 1, tabDone to 2)
         tabs.forEach { (tv, m) ->
             val sel = filterMode == m
-            tv.setTextColor(ContextCompat.getColor(this, if (sel) R.color.accent_blue else R.color.text_muted))
+            tv.setTextColor(if (sel) p.accent else p.textMuted)
             tv.setTypeface(null, if (sel) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
         }
     }
@@ -793,6 +805,14 @@ class MainActivity : AppCompatActivity() {
             TaskStatus.PAUSED -> TaskManager.startTask(this, t.id)
             TaskStatus.ERROR -> TaskManager.retryTask(this, t.id)
             TaskStatus.COMPLETED -> {
+                if (t.segmentsOnly && t.cacheFolderPath.isNotBlank()) {
+                    com.starstream.downloader.ui.SegmentPickerDialog.showCachedSegmentsManager(
+                        this,
+                        mainScope,
+                        preselectFolder = File(t.cacheFolderPath).name
+                    )
+                    return
+                }
                 val f = File(t.outputPath)
                 if (!f.exists()) {
                     ThemeManager.dialogBuilder(this)
@@ -1018,6 +1038,9 @@ class MainActivity : AppCompatActivity() {
             isChecked = true
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
         }
+        ThemeManager.styleCheckBox(cbAutoMp4)
+        ThemeManager.styleCheckBox(cbSaveGallery)
+        ThemeManager.styleCheckBox(cbRestart)
         container.addView(cbAutoMp4)
         container.addView(cbSaveGallery)
         container.addView(cbRestart)

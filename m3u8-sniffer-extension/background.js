@@ -30,10 +30,29 @@ const MEDIA_EXT_REGEX = /\.(m3u8|mpd|mp4|webm|flv|f4v|mkv|avi|mov|wmv|mp3|m4a|aa
 const PLAYLIST_EXT_REGEX = /\.(m3u8|mpd)(\?|#|$)/i;
 // 明确的分片扩展名
 const SEGMENT_EXT_REGEX = /\.(ts|m4s|m4v|mp2t|cmfv|cmfa|vtt|srt|ass|key)(\?|#|$)/i;
+// 明确的静态/非媒体网页噪声后缀（严禁被关键词规则误捕获）
+const NON_MEDIA_EXT_REGEX = /\.(html?|php|asp|aspx|jsp|json|xml|css|js|jsx|mjs|tsx?|jpg|jpeg|png|webp|avif|gif|svg|ico|bmp|woff2?|ttf|eot|otf|wasm)(\?|#|$)/i;
 
-// 针对抖音/快手/B站/小红书等短视频无后缀 CDN 流的智能识别正则
-const SHORT_VIDEO_CDN_REGEX = /(douyinvod\.com|snssdk\.com|iesdouyin\.com|bilivideo\.(com|cn)|hdslb\.com|kwaicdn\.com|kwai\.net|xhscdn\.com|weibo\.com\/.*\.mp4)/i;
-const STREAM_KEYWORD_REGEX = /((\.m3u8|\.mpd|\.flv|\.mp4|\.m4s|manifest|\/dash\/|\/hls\/|\/playlist|\/master)([\?&#\/]|$))|(\b(playurl|play_url|videoplayurl|getvideo|getstream)\b)/i;
+// 针对抖音/快手/B站/小红书等短视频完整媒体 CDN 的精确识别（排除图片/脚本/接口域名全匹配）
+const SHORT_VIDEO_CDN_REGEX = /(douyinvod\.com\/.*?(?:video|media|play|v\d)|bytevcloudvod\.com|bilivideo\.(com|cn)\/.*?\.(m4s|mp4|flv)|googlevideo\.com\/videoplayback)/i;
+const STREAM_KEYWORD_REGEX = /((\.m3u8|\.mpd|\.flv|\.mp4|\.m4s|\/playlist\.m3u8|\/master\.m3u8)([\?&#\/]|$))/i;
+
+// 在 onBeforeSendHeaders 阶段暂存真实请求头，待 onHeadersReceived 确认 MIME/状态码/体积后一并消费
+const reqHeadersCache = new Map();
+function stashRequestHeaders(requestId, requestHeaders) {
+  if (!requestId || !requestHeaders || !requestHeaders.length) return;
+  if (reqHeadersCache.size > 600) {
+    const firstKey = reqHeadersCache.keys().next().value;
+    if (firstKey !== undefined) reqHeadersCache.delete(firstKey);
+  }
+  reqHeadersCache.set(requestId, requestHeaders);
+}
+function popRequestHeaders(requestId) {
+  if (!requestId) return null;
+  const h = reqHeadersCache.get(requestId) || null;
+  reqHeadersCache.delete(requestId);
+  return h;
+}
 
 /**
  * 判断是否为 B站 等 DASH 音画分离完整轨道流（绝非微小分片切片）
@@ -167,32 +186,25 @@ chrome.runtime.onStartup.addListener(() => {
 // 串行队列保证存储读写原子性
 let storageQueue = Promise.resolve();
 
-// 1. 监听请求发起 (捕获 Referer, UA, Cookie, Authorization - 猫抓同款媒体探测)
+// 1. 监听请求发起 (仅缓存 Referer/UA/Cookie 请求头；绝不在响应到达前盲目入库，对齐猫抓高精准度)
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     const url = details.url;
     if (details.tabId === undefined || details.tabId === null || details.tabId < 0) return;
+    if (details.type === "stylesheet" || details.type === "font" || details.type === "image" || details.type === "csp_report" || details.type === "ping") return;
     if (BLACKLIST_REGEX.test(url)) return;
-    if (isFragmentUrl(url)) return; // 严格过滤分片
-
-    const isMediaCandidate =
-      MEDIA_EXT_REGEX.test(url) ||
-      SHORT_VIDEO_CDN_REGEX.test(url) ||
-      STREAM_KEYWORD_REGEX.test(url) ||
-      details.type === "media";
-
-    if (!isMediaCandidate) return;
-
-    captureMediaRequest(details, null);
+    if (isFragmentUrl(url)) return;
+    stashRequestHeaders(details.requestId, details.requestHeaders || []);
   },
   { urls: ["*://*/*"] },
   ["requestHeaders", "extraHeaders"]
 );
 
-// 2. 监听响应头部 (通过 Content-Type、Content-Disposition 及媒体特征捕获全网视频流)
+// 2. 监听响应头部 (仅在确认状态码 2xx + 真实 MIME Type / 体积 / 媒体特征后入库，彻底杜绝 HTML/JSON/图标误抓)
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     const url = details.url;
+    const cachedReqHeaders = popRequestHeaders(details.requestId);
     if (details.tabId === undefined || details.tabId === null || details.tabId < 0) return;
 
     // 监测目标站点访问异常与风控人机验证状态 (HTTP 412 / sec.bilibili.com)
@@ -214,6 +226,8 @@ chrome.webRequest.onHeadersReceived.addListener(
       ).catch(() => {});
     }
 
+    if (details.method === "HEAD") return;
+    if (typeof details.statusCode === "number" && (details.statusCode < 200 || details.statusCode >= 300)) return;
     if (BLACKLIST_REGEX.test(url)) return;
     if (isFragmentUrl(url)) return; // 严格过滤分片
 
@@ -241,23 +255,49 @@ chrome.webRequest.onHeadersReceived.addListener(
       return;
     }
 
-    const hasMediaDisposition =
-      contentDisposition &&
-      /\.(m3u8|mpd|mp4|webm|flv|f4v|mkv|avi|mov|wmv|mp3|m4a|aac|wav|ogg|flac|opus)/i.test(contentDisposition);
-
     const isMasterStream =
       contentType.includes("vnd.apple.mpegurl") ||
       contentType.includes("x-mpegurl") ||
       contentType.includes("mpegurl") ||
       contentType.includes("dash+xml");
 
+    const hasExplicitPlaylistExt = PLAYLIST_EXT_REGEX.test(url);
+
+    // 显式拒绝网页、接口 JSON、JS 脚本、样式、图片、字体（即使 URL 含 manifest/playurl 关键字）
+    const isNonMediaMime =
+      contentType.includes("text/html") ||
+      contentType.includes("application/json") ||
+      contentType.includes("javascript") ||
+      contentType.includes("text/css") ||
+      contentType.startsWith("image/") ||
+      contentType.startsWith("font/") ||
+      contentType.includes("application/wasm") ||
+      (contentType.includes("xml") && !contentType.includes("dash+xml"));
+
+    if (isNonMediaMime && !isMasterStream) {
+      return;
+    }
+
+    const hasMediaDisposition =
+      contentDisposition &&
+      /\.(m3u8|mpd|mp4|webm|flv|f4v|mkv|avi|mov|wmv|mp3|m4a|aac|wav|ogg|flac|opus)/i.test(contentDisposition);
+
+    if (NON_MEDIA_EXT_REGEX.test(url) && !isMasterStream && !hasMediaDisposition && !contentType.startsWith("video/") && !contentType.startsWith("audio/")) {
+      return;
+    }
+
     const isCompleteMedia =
       (contentType.startsWith("video/") || contentType.startsWith("audio/")) &&
       !isFragmentUrl(url);
 
+    // 过滤非清单的超小碎片响应 (< 32KB)，排除缩略图/试看心跳/空响应，B站音视频轨不限此阈值
+    if (contentLength > 0 && contentLength < 32 * 1024 && !isMasterStream && !hasExplicitPlaylistExt && !isBiliDashUrl(url)) {
+      return;
+    }
+
     const isOctetStreamMedia =
       (contentType.includes("octet-stream") || contentType.includes("binary") || !contentType) &&
-      (PLAYLIST_EXT_REGEX.test(url) || MEDIA_EXT_REGEX.test(url) || STREAM_KEYWORD_REGEX.test(url) || contentLength > 100 * 1024 || details.type === "media");
+      (hasExplicitPlaylistExt || MEDIA_EXT_REGEX.test(url) || hasMediaDisposition || contentLength >= 100 * 1024 || details.type === "media");
 
     const isTypeMedia = details.type === "media" && !isFragmentUrl(url);
 
@@ -268,10 +308,12 @@ chrome.webRequest.onHeadersReceived.addListener(
       hasMediaDisposition ||
       isTypeMedia ||
       MEDIA_EXT_REGEX.test(url) ||
-      SHORT_VIDEO_CDN_REGEX.test(url) ||
-      STREAM_KEYWORD_REGEX.test(url)
+      SHORT_VIDEO_CDN_REGEX.test(url)
     ) {
-      captureMediaRequest(details, {
+      const enrichedDetails = cachedReqHeaders
+        ? { ...details, requestHeaders: cachedReqHeaders }
+        : details;
+      captureMediaRequest(enrichedDetails, {
         contentType,
         contentLength,
         contentDisposition
@@ -1078,7 +1120,13 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
   }
 
   if (req.action === "SNIFFED_MEDIA" && req.data) {
-    if (!isFragmentUrl(req.data.url)) {
+    const rawU = String(req.data.url || "");
+    const cleanU = rawU.split("#")[0];
+    const allowInjected =
+      rawU &&
+      !isFragmentUrl(rawU) &&
+      (!NON_MEDIA_EXT_REGEX.test(cleanU) || PLAYLIST_EXT_REGEX.test(cleanU) || isBiliDashUrl(cleanU));
+    if (allowInjected) {
       captureMediaRequest(
         {
           url: req.data.url,
@@ -1181,6 +1229,10 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
   }
 
   if (req.action === "CLEAR_PREVIEW_HEADERS") {
+    if (activeSegJob && activeSegJob.running) {
+      sendResponse({ success: true, skippedForActiveJob: true });
+      return true;
+    }
     if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
       chrome.declarativeNetRequest.updateSessionRules({
         removeRuleIds: [20001]
@@ -1189,6 +1241,24 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
       return true;
     }
     sendResponse({ success: true });
+    return true;
+  }
+
+  if (req.action === "START_SEGMENT_JOB" && req.data) {
+    startBackgroundSegmentJob(req.data)
+      .then((state) => sendResponse({ success: true, state }))
+      .catch((e) => sendResponse({ success: false, error: String(e && e.message ? e.message : e) }));
+    return true;
+  }
+
+  if (req.action === "CANCEL_SEGMENT_JOB") {
+    cancelBackgroundSegmentJob();
+    sendResponse({ success: true });
+    return true;
+  }
+
+  if (req.action === "GET_SEGMENT_JOB_STATE") {
+    getSegJobStateSnapshot().then((state) => sendResponse({ success: true, state }));
     return true;
   }
 
@@ -1281,7 +1351,7 @@ async function pushTaskToLocalClient(taskData) {
         } else if (browserProxy && browserProxy.mode === 'direct') {
           item.proxy = 'direct';
         } else {
-          item.proxy = 'direct';
+          item.proxy = 'auto';
         }
       }
       if (!item.headers.Referer && (item.referer || item.pageUrl)) {
@@ -1515,4 +1585,465 @@ async function injectInlineHlsPlayer(tabId, item) {
   } catch (e) {
     return { success: false, error: String(e) };
   }
+}
+
+
+// ==================== 后台持久分片下载 / 解密 / 合成引擎 (不受弹窗关闭影响) ====================
+let activeSegJob = null;
+const SEG_JOB_DB_NAME = "StarStreamOfflineSegDB";
+const SEG_JOB_STORE_NAME = "chunks";
+
+function openSegJobDbSW() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SEG_JOB_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(SEG_JOB_STORE_NAME)) {
+        db.createObjectStore(SEG_JOB_STORE_NAME);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+  });
+}
+
+function idbPutChunkSW(db, key, uint8Arr) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SEG_JOB_STORE_NAME, "readwrite");
+    const copyBuf = uint8Arr.buffer.slice(uint8Arr.byteOffset, uint8Arr.byteOffset + uint8Arr.byteLength);
+    tx.objectStore(SEG_JOB_STORE_NAME).put(copyBuf, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB put failed"));
+  });
+}
+
+async function ensureOffscreenDocument() {
+  if (!chrome.offscreen) throw new Error("当前浏览器不支持 chrome.offscreen");
+  if (typeof chrome.offscreen.hasDocument === "function") {
+    const exists = await chrome.offscreen.hasDocument();
+    if (exists) return;
+  }
+  await chrome.offscreen.createDocument({
+    url: "offscreen.html",
+    reasons: ["BLOBS"],
+    justification: "Merge offline video/audio segments into Blob URL after popup closes"
+  });
+}
+
+async function applySessionRequestHeaders(itemData) {
+  const referer = (itemData && (itemData.referer || itemData.pageUrl)) || "";
+  let origin = "";
+  if (referer) {
+    try { origin = new URL(referer).origin; } catch (e) {}
+  }
+  const headers = [
+    { header: "Referer", operation: "set", value: referer },
+    { header: "User-Agent", operation: "set", value: (itemData && itemData.userAgent) || navigator.userAgent }
+  ];
+  if (origin) headers.push({ header: "Origin", operation: "set", value: origin });
+  if (itemData && itemData.cookie) headers.push({ header: "Cookie", operation: "set", value: itemData.cookie });
+  if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [20001],
+      addRules: [{
+        id: 20001,
+        priority: 100,
+        action: { type: "modifyHeaders", requestHeaders: headers },
+        condition: {
+          resourceTypes: ["xmlhttprequest", "media", "image", "other"],
+          initiatorDomains: [chrome.runtime.id]
+        }
+      }]
+    }).catch(() => {});
+  }
+}
+
+async function clearSessionRequestHeaders() {
+  if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [20001] }).catch(() => {});
+  }
+}
+
+function unwrapMediaBytesSW(uint8) {
+  if (!uint8 || uint8.length < 16) return uint8;
+  if (uint8[0] === 0x89 && uint8[1] === 0x50 && uint8[2] === 0x4E && uint8[3] === 0x47) {
+    for (let i = 8; i < uint8.length - 8; i++) {
+      if (uint8[i] === 0x49 && uint8[i + 1] === 0x45 && uint8[i + 2] === 0x4E && uint8[i + 3] === 0x44) {
+        return uint8.subarray(i + 8);
+      }
+    }
+  }
+  if ((uint8[0] === 0xFF && uint8[1] === 0xD8 && uint8[2] === 0xFF) ||
+      (uint8[0] === 0x47 && uint8[1] === 0x49 && uint8[2] === 0x46)) {
+    const lim = Math.min(uint8.length - 377, 4096);
+    for (let p = 2; p < lim; p++) {
+      if (uint8[p] === 0x47 && uint8[p + 188] === 0x47 && uint8[p + 376] === 0x47) {
+        return uint8.subarray(p);
+      }
+    }
+  }
+  return uint8;
+}
+
+async function decryptAes128SW(uint8, keyBuf, ivHex, seqNum) {
+  if (!keyBuf || !uint8 || uint8.length < 16) return uint8;
+  const iv = new Uint8Array(16);
+  if (ivHex) {
+    const clean = ivHex.toLowerCase().replace(/^0x/, "").padStart(32, "0").slice(0, 32);
+    for (let i = 0; i < 16; i++) iv[i] = parseInt(clean.substr(i * 2, 2), 16);
+  } else {
+    let n = seqNum;
+    for (let i = 15; i >= 0; i--) {
+      iv[i] = n & 0xff;
+      n = Math.floor(n / 256);
+    }
+  }
+  const cryptoKey = await crypto.subtle.importKey("raw", keyBuf, { name: "AES-CBC" }, false, ["decrypt"]);
+  const alignedLen = uint8.length - (uint8.length % 16);
+  const plainBuf = await crypto.subtle.decrypt({ name: "AES-CBC", iv }, cryptoKey, uint8.subarray(0, alignedLen));
+  return new Uint8Array(plainBuf);
+}
+
+function broadcastSegJobState(stateObj) {
+  chrome.storage.local.set({ segJobState: stateObj }).catch(() => {});
+  try {
+    chrome.runtime.sendMessage({ action: "SEGMENT_JOB_UPDATE", state: stateObj }, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch (e) {}
+}
+
+async function getSegJobStateSnapshot() {
+  if (activeSegJob) {
+    return {
+      running: activeSegJob.running,
+      aborted: activeSegJob.aborted,
+      sessionId: activeSegJob.sessionId,
+      playlistUrl: activeSegJob.playlistUrl,
+      outName: activeSegJob.outName,
+      percent: activeSegJob.percent,
+      done: activeSegJob.done,
+      total: activeSegJob.total,
+      statusText: activeSegJob.statusText,
+      status: activeSegJob.status
+    };
+  }
+  const res = await chrome.storage.local.get("segJobState").catch(() => ({}));
+  return (res && res.segJobState) || { running: false, status: "idle", percent: 0, statusText: "" };
+}
+
+function cancelBackgroundSegmentJob() {
+  if (activeSegJob && activeSegJob.running) {
+    activeSegJob.aborted = true;
+    activeSegJob.statusText = "正在取消后台分片下载...";
+    broadcastSegJobState({
+      running: false,
+      aborted: true,
+      sessionId: activeSegJob.sessionId,
+      playlistUrl: activeSegJob.playlistUrl,
+      outName: activeSegJob.outName,
+      percent: activeSegJob.percent,
+      done: activeSegJob.done,
+      total: activeSegJob.total,
+      status: "cancelled",
+      statusText: "已取消分片下载"
+    });
+  }
+}
+
+async function startBackgroundSegmentJob(cfg) {
+  if (activeSegJob && activeSegJob.running) {
+    throw new Error("已有分片下载任务正在后台运行，请等待完成或先点击取消");
+  }
+  const slice = Array.isArray(cfg.slice) ? cfg.slice : [];
+  if (!slice.length) throw new Error("没有可下载的分片");
+
+  const sessionId = cfg.sessionId || ("ext_" + Date.now());
+  const targetFolder = String(cfg.targetFolder || "").trim();
+  const totalPlaylistCount = Number(cfg.totalPlaylistCount) || slice.length;
+  const clientPort = Number(cfg.clientPort) || 18910;
+  const baseTitle = String(cfg.baseTitle || cfg.outName || "video").replace(/[\\/*?:"<>|]/g, "_").trim() || "video";
+  const outName = String(cfg.outName || baseTitle).replace(/[\\/*?:"<>|]/g, "_").trim() || baseTitle;
+  const segmentsOnly = Boolean(cfg.segmentsOnly);
+  const transcode = Boolean(cfg.transcode);
+  const mergeScope = String(cfg.mergeScope || "with_existing");
+  const keepSegments = segmentsOnly || Boolean(cfg.keepSegments);
+  const mapUrl = cfg.mapUrl || "";
+  const itemData = cfg.item || {};
+  const videoUrl = String(cfg.playlistUrl || itemData.url || "");
+  const total = slice.length;
+  const folderQuery = `&video_url=${encodeURIComponent(videoUrl)}&title=${encodeURIComponent(baseTitle)}&total_segments=${totalPlaylistCount}`
+    + (targetFolder ? `&target_folder=${encodeURIComponent(targetFolder)}` : "");
+
+  const job = {
+    running: true,
+    aborted: false,
+    sessionId,
+    playlistUrl: cfg.playlistUrl || itemData.url || "",
+    outName,
+    percent: 0,
+    done: 0,
+    total,
+    status: "running",
+    statusText: "正在后台初始化分片下载..."
+  };
+  activeSegJob = job;
+
+  const publish = (patch = {}) => {
+    Object.assign(job, patch);
+    broadcastSegJobState({
+      running: job.running,
+      aborted: job.aborted,
+      sessionId: job.sessionId,
+      playlistUrl: job.playlistUrl,
+      outName: job.outName,
+      percent: job.percent,
+      done: job.done,
+      total: job.total,
+      status: job.status,
+      statusText: job.statusText
+    });
+  };
+  publish();
+
+  // MV3 Service Worker 保活心跳（防止长耗时分片下载时被 Chrome 休眠回收）
+  const keepaliveTimer = setInterval(() => {
+    try { chrome.runtime.getPlatformInfo(() => {}); } catch (e) {}
+  }, 20000);
+
+  let db = null;
+  try {
+    let serverOnline = false;
+    try {
+      const stRes = await localFetch("/api/status", { method: "GET" }, 2200);
+      serverOnline = stRes.ok;
+    } catch (e) {}
+
+    await applySessionRequestHeaders(itemData);
+    if (!serverOnline) {
+      db = await openSegJobDbSW();
+    }
+
+    let hasInit = false;
+    if (mapUrl) {
+      publish({ statusText: "后台正在拉取 fMP4 初始化头部..." });
+      const mr = await fetch(mapUrl, { credentials: "omit" });
+      if (mr.ok) {
+        const initBuf = unwrapMediaBytesSW(new Uint8Array(await mr.arrayBuffer()));
+        hasInit = true;
+        if (serverOnline) {
+          await fetch(`http://127.0.0.1:${clientPort}/api/segments/session/upload?session_id=${encodeURIComponent(sessionId)}&index=0&is_init=1${folderQuery}`, {
+            method: "POST",
+            body: initBuf
+          });
+        } else if (db) {
+          await idbPutChunkSW(db, `${sessionId}_init`, initBuf);
+        }
+      }
+    }
+
+    const keyCache = new Map();
+    for (const seg of slice) {
+      if (job.aborted) break;
+      if (seg.key && seg.key.method === "AES-128" && seg.key.keyUrl && !keyCache.has(seg.key.keyUrl)) {
+        publish({ statusText: "后台正在拉取 AES-128 解密密钥..." });
+        const kr = await fetch(seg.key.keyUrl, { credentials: "omit" });
+        if (!kr.ok) throw new Error("无法拉取 AES-128 密钥");
+        keyCache.set(seg.key.keyUrl, await kr.arrayBuffer());
+      }
+    }
+
+    let done = 0;
+    let nextCursor = 0;
+    const discGroups = {};
+
+    async function worker() {
+      while (!job.aborted) {
+        const i = nextCursor++;
+        if (i >= total) return;
+        const seg = slice[i];
+        discGroups[String(seg.index)] = seg.discGroup || 0;
+
+        let bytes = null;
+        for (let retry = 0; retry < 3; retry++) {
+          if (job.aborted) return;
+          try {
+            const fOpts = { credentials: "omit" };
+            if (seg.byteRange) {
+              fOpts.headers = { Range: `bytes=${seg.byteRange[0]}-${seg.byteRange[1]}` };
+            }
+            const r = await fetch(seg.url, fOpts);
+            if (r.ok) {
+              let raw = new Uint8Array(await r.arrayBuffer());
+              if (seg.byteRange && r.status === 200 && raw.length > seg.byteRange[1]) {
+                raw = raw.subarray(seg.byteRange[0], seg.byteRange[1] + 1);
+              }
+              raw = unwrapMediaBytesSW(raw);
+              if (seg.key && seg.key.method === "AES-128" && seg.key.keyUrl) {
+                raw = await decryptAes128SW(raw, keyCache.get(seg.key.keyUrl), seg.key.iv, seg.seq);
+              }
+              bytes = raw;
+              break;
+            }
+          } catch (err) {}
+          await new Promise((r) => setTimeout(r, 600));
+        }
+        if (job.aborted) return;
+        if (!bytes) throw new Error(`分片 #${seg.index} 下载失败`);
+
+        if (serverOnline) {
+          const up = await fetch(
+            `http://127.0.0.1:${clientPort}/api/segments/session/upload?session_id=${encodeURIComponent(sessionId)}&index=${seg.index}&is_init=0${folderQuery}`,
+            { method: "POST", body: bytes }
+          );
+          if (!up.ok) throw new Error(`本地写入分片 #${seg.index} 失败`);
+        } else if (db) {
+          await idbPutChunkSW(db, `${sessionId}_${i}`, bytes);
+        }
+
+        done++;
+        const pct = Math.round((done / total) * (serverOnline ? 88 : 96));
+        publish({
+          done,
+          percent: pct,
+          statusText: `后台下载分片中 (关闭弹窗不中断): ${done}/${total} (${pct}%)`
+        });
+      }
+    }
+
+    const workers = [];
+    const concurrency = Math.min(4, total);
+    for (let w = 0; w < concurrency; w++) workers.push(worker());
+    await Promise.all(workers);
+
+    if (job.aborted) {
+      publish({ running: false, status: "cancelled", statusText: "已取消分片下载" });
+      return job;
+    }
+
+    if (serverOnline) {
+      publish({
+        percent: 92,
+        statusText: segmentsOnly
+          ? "分片拉取完毕，正在保存至本视频分片目录（不合并）..."
+          : `分片拉取完毕，正在本地调用 FFmpeg ${transcode ? "转码" : "封装"}合成为完整 MP4...`
+      });
+      const expectedDur = slice.reduce((acc, s) => acc + (s.duration || 0), 0);
+      const uploadedIndices = slice.map((s) => s.index).filter((x) => Number(x) > 0);
+      const mRes = await fetch(`http://127.0.0.1:${clientPort}/api/segments/session/merge`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          target_folder: targetFolder,
+          video_url: videoUrl,
+          base_title: baseTitle,
+          output_name: outName,
+          transcode,
+          segments_only: segmentsOnly,
+          merge_scope: mergeScope,
+          keep_segments: keepSegments,
+          total_playlist_count: totalPlaylistCount,
+          uploaded_indices: uploadedIndices,
+          disc_groups: discGroups,
+          expected_duration: expectedDur
+        })
+      });
+      const mData = await mRes.json();
+      if (!mRes.ok || !mData.success) {
+        throw new Error(mData.error || "本地分片处理失败");
+      }
+      if (mData.segments_only) {
+        const missNote = mData.missing_ranges ? ` · 仍缺: ${mData.missing_ranges}` : " · 全部齐备";
+        publish({
+          running: false,
+          percent: 100,
+          status: "done",
+          statusText: `✅ 已保存分片至 ${mData.folder_name} (${mData.file_count || done}片${missNote}，未合并)`
+        });
+      } else {
+        const scopeLabel = mData.merge_scope === "current_only" ? "本次分片" : "含历史分片共";
+        publish({
+          running: false,
+          percent: 100,
+          status: "done",
+          statusText: `✅ 合成完成 (${scopeLabel}${mData.merged_count || done}片): ${mData.filename} (${mData.duration_str || ""} · ${mData.size_formatted || ""})`
+        });
+      }
+    } else if (segmentsOnly) {
+      publish({ percent: 97, statusText: "客户端离线，仅分片模式正在逐个导出原始分片文件（不合并）..." });
+      await ensureOffscreenDocument();
+      const ext = hasInit ? "m4s" : "ts";
+      const mimeType = hasInit ? "video/iso.segment" : "video/mp2t";
+      const indices = slice.map((s) => s.index);
+      const chunkRes = await chrome.runtime.sendMessage({
+        action: "OFFSCREEN_BUILD_SINGLE_CHUNKS",
+        sessionId,
+        total,
+        hasInit,
+        indices,
+        mimeType
+      });
+      if (!chunkRes || !chunkRes.ok || !Array.isArray(chunkRes.items)) {
+        throw new Error((chunkRes && chunkRes.error) || "离线仅分片导出失败");
+      }
+      for (const it of chunkRes.items) {
+        const fname = it.isInit
+          ? `${outName}_segments/init_map.mp4`
+          : `${outName}_segments/segment_${String(Math.max(0, Number(it.index) - 1)).padStart(5, "0")}.${ext}`;
+        await chrome.downloads.download({
+          url: it.url,
+          filename: fname,
+          saveAs: false,
+          conflictAction: "overwrite"
+        });
+      }
+      publish({
+        running: false,
+        percent: 100,
+        status: "done",
+        statusText: `✅ 已将 ${done} 个分片分别导出到 下载/${outName}_segments/（未合并）`
+      });
+    } else {
+      publish({ percent: 97, statusText: "客户端离线，正在后台 Offscreen 引擎拼装并导出文件..." });
+      await ensureOffscreenDocument();
+      const ext = hasInit ? "mp4" : "ts";
+      const mimeType = hasInit ? "video/mp4" : "video/mp2t";
+      const buildRes = await chrome.runtime.sendMessage({
+        action: "OFFSCREEN_BUILD_BLOB",
+        sessionId,
+        total,
+        hasInit,
+        mimeType
+      });
+      if (!buildRes || !buildRes.ok || !buildRes.blobUrl) {
+        throw new Error((buildRes && buildRes.error) || "离线 Offscreen 合成 Blob 失败");
+      }
+      await chrome.downloads.download({
+        url: buildRes.blobUrl,
+        filename: `${outName}.${ext}`,
+        saveAs: false
+      });
+      publish({
+        running: false,
+        percent: 100,
+        status: "done",
+        statusText: `✅ 已后台导出 ${outName}.${ext} 到默认下载目录`
+      });
+    }
+  } catch (e) {
+    publish({
+      running: false,
+      status: "error",
+      statusText: `❌ 错误: ${e && e.message ? e.message : e}`
+    });
+  } finally {
+    clearInterval(keepaliveTimer);
+    if (db) {
+      try { db.close(); } catch (e) {}
+    }
+    await clearSessionRequestHeaders();
+    activeSegJob = null;
+  }
+  return job;
 }

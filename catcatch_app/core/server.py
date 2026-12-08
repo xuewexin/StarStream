@@ -387,13 +387,39 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             return
 
         elif path == "/api/fragments":
+            from .download_stream import inspect_segment_folder_gaps, compute_video_key
+            qs_f = parse_qs(parsed.query)
+            q_url = (qs_f.get("url", [""])[0] or "").strip()
+            q_vkey = compute_video_key(q_url) if q_url else ""
             frags = get_fragment_folders()
             total_sz = sum(f.get("size", 0) for f in frags)
             enriched = []
+            matched_folder = None
             for f in frags:
                 item_f = dict(f)
                 item_f["size_formatted"] = format_size(f.get("size", 0))
                 item_f["file_count"] = f.get("ts_count", 0)
+                gaps = inspect_segment_folder_gaps(f.get("path"))
+                item_f["total_segments"] = gaps.get("total_segments", 0)
+                item_f["missing_count"] = gaps.get("missing_count", 0)
+                item_f["missing_ranges"] = gaps.get("missing_ranges", "")
+                item_f["first_missing_range"] = gaps.get("first_missing_range")
+                is_match = False
+                if q_vkey and f.get("name", "").startswith(f"vid_{q_vkey}"):
+                    is_match = True
+                elif q_url:
+                    meta_p = os.path.join(f.get("path", ""), "seg_meta.json")
+                    if os.path.isfile(meta_p):
+                        try:
+                            with open(meta_p, "r", encoding="utf-8") as mf:
+                                m_d = json.load(mf) or {}
+                            if (q_vkey and m_d.get("video_key") == q_vkey) or (m_d.get("url") == q_url):
+                                is_match = True
+                        except Exception:
+                            pass
+                item_f["is_video_match"] = is_match
+                if is_match and matched_folder is None:
+                    matched_folder = item_f
                 enriched.append(item_f)
             self._send_json_response(200, {
                 "success": True,
@@ -402,6 +428,7 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 "folder_count": len(enriched),
                 "total_size": total_sz,
                 "total_size_formatted": format_size(total_sz),
+                "matched_folder": matched_folder,
                 "folders": enriched
             })
             return
@@ -611,22 +638,63 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length) if content_length > 0 else b""
 
-        # 二进制分片直传接口（供浏览器扩展流式上传分片到本地目录）
+        # 二进制分片直传接口（供浏览器扩展流式上传分片到本地同视频统一分片目录）
         if path == "/api/segments/session/upload":
+            from .download_stream import resolve_video_segment_folder, compute_video_key
             qs = parse_qs(parsed.query)
             sess_id = re.sub(r"[^a-zA-Z0-9_-]", "_", (qs.get("session_id", [""])[0] or ""))
+            raw_tf = (qs.get("target_folder", [""])[0] or "").strip()
+            target_folder = os.path.basename(raw_tf) if raw_tf else ""
+            if target_folder in (".", "..") or "/" in raw_tf or "\\" in raw_tf:
+                target_folder = ""
+            video_url = (qs.get("video_url", [""])[0] or "").strip()
+            video_title = (qs.get("title", [""])[0] or "").strip()
+            total_pl = int(qs.get("total_segments", ["0"])[0] or 0)
             seg_idx = int(qs.get("index", ["0"])[0] or 0)
             is_init = (qs.get("is_init", ["0"])[0] in ("1", "true", "True"))
-            if not sess_id:
-                self._send_json_response(400, {"success": False, "error": "缺少 session_id"})
+            if not sess_id and not target_folder and not video_url:
+                self._send_json_response(400, {"success": False, "error": "缺少 session_id / target_folder / video_url"})
                 return
-            sess_dir = os.path.join(get_temp_segments_dir(), f"ext_seg_{sess_id}")
+            if target_folder or video_url:
+                sess_dir = resolve_video_segment_folder(url=video_url, title=video_title, explicit_folder=target_folder)
+            else:
+                sess_dir = os.path.join(get_temp_segments_dir(), f"ext_seg_{sess_id}")
             os.makedirs(sess_dir, exist_ok=True)
-            fname = "init_map.bin" if is_init else f"segment_{seg_idx:05d}.ts"
+            meta_p = os.path.join(sess_dir, "seg_meta.json")
+            # 统一 vid_* 目录默认 0-based (segment_00000.ts 对应 #1)，兼容旧目录
+            is_unified_vid_dir = os.path.basename(sess_dir).startswith("vid_")
+            use_0based = is_unified_vid_dir
+            if os.path.isfile(meta_p):
+                try:
+                    with open(meta_p, "r", encoding="utf-8") as mf:
+                        use_0based = ((json.load(mf) or {}).get("indexing") == "0based")
+                except Exception:
+                    pass
+            elif os.path.exists(os.path.join(sess_dir, "segment_00000.ts")):
+                use_0based = True
+
+            if not os.path.isfile(meta_p) and (video_url or total_pl > 0 or is_unified_vid_dir):
+                try:
+                    with open(meta_p, "w", encoding="utf-8") as wmf:
+                        json.dump({
+                            "video_key": compute_video_key(video_url) if video_url else "",
+                            "total_segments": total_pl,
+                            "indexing": "0based" if use_0based else "1based",
+                            "title": video_title,
+                            "url": video_url,
+                        }, wmf, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+
+            if is_init:
+                fname = "init_map.bin"
+            else:
+                file_num = max(0, seg_idx - 1) if use_0based else seg_idx
+                fname = f"segment_{file_num:05d}.ts"
             fpath = os.path.join(sess_dir, fname)
             with open(fpath, "wb") as wf:
                 wf.write(body)
-            self._send_json_response(200, {"success": True, "file": fname, "size": len(body)})
+            self._send_json_response(200, {"success": True, "file": fname, "folder": os.path.basename(sess_dir), "size": len(body)})
             return
 
         data = {}
@@ -976,56 +1044,140 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             self._send_json_response(500, {"success": False, "error": str(e)})
 
     def _handle_session_merge(self, data):
-        """将浏览器扩展上传到本地会话临时目录的分片合成/转码为完整 MP4"""
+        """将浏览器扩展上传到本地同视频目录的分片保存，或按 merge_scope (current_only / with_existing) 合并 MP4"""
+        from .download_stream import (
+            inspect_segment_folder_gaps,
+            resolve_video_segment_folder,
+            compute_video_key,
+            strip_segment_suffix,
+            resolve_merge_output_name,
+        )
+        raw_tf = (data.get("target_folder") or data.get("targetFolder") or "").strip()
+        target_folder = os.path.basename(raw_tf) if raw_tf else ""
+        if target_folder in (".", "..") or "/" in raw_tf or "\\" in raw_tf:
+            target_folder = ""
+
+        video_url = (data.get("video_url") or data.get("videoUrl") or data.get("url") or "").strip()
+        raw_out_name = clean_filename(data.get("output_name") or data.get("outputName") or f"merged_{target_folder or 'video'}")
+        raw_base_title = clean_filename(data.get("base_title") or data.get("baseTitle") or raw_out_name)
+        if raw_base_title.lower().endswith(".mp4"):
+            raw_base_title = raw_base_title[:-4]
+        clean_base_title = strip_segment_suffix(raw_base_title)
+
         sess_id = re.sub(r"[^a-zA-Z0-9_-]", "_", (data.get("session_id") or data.get("sessionId") or ""))
-        if not sess_id:
-            self._send_json_response(400, {"success": False, "error": "缺少 session_id"})
+        if target_folder or video_url:
+            sess_dir = resolve_video_segment_folder(url=video_url, title=clean_base_title, explicit_folder=target_folder)
+        elif sess_id:
+            sess_dir = os.path.join(get_temp_segments_dir(), f"ext_seg_{sess_id}")
+        else:
+            self._send_json_response(400, {"success": False, "error": "缺少 session_id / target_folder / video_url"})
             return
-        sess_dir = os.path.join(get_temp_segments_dir(), f"ext_seg_{sess_id}")
+
         if not os.path.isdir(sess_dir):
             self._send_json_response(404, {"success": False, "error": "分片会话目录不存在"})
             return
 
-        out_name = clean_filename(data.get("output_name") or data.get("outputName") or f"merged_{sess_id}")
-        if out_name.lower().endswith(".mp4"):
-            out_name = out_name[:-4]
         save_dir = (data.get("save_dir") or data.get("saveDir") or "").strip() or config.get("save_dir")
         os.makedirs(save_dir, exist_ok=True)
-        out_mp4 = os.path.join(save_dir, f"{out_name}.mp4")
+        segments_only = bool(data.get("segments_only", data.get("segmentsOnly", False)))
         transcode = bool(data.get("transcode", False))
-        keep_segments = bool(data.get("keep_segments", data.get("keepSegments", False)))
+        merge_scope = (data.get("merge_scope") or data.get("mergeScope") or "with_existing").strip()
+        keep_segments = segments_only or bool(data.get("keep_segments", data.get("keepSegments", False)))
         expected_dur = float(data.get("expected_duration") or data.get("expectedDuration") or 0.0)
+        total_playlist_count = int(data.get("total_playlist_count") or data.get("totalPlaylistCount") or 0)
+        uploaded_indices = [int(x) for x in (data.get("uploaded_indices") or data.get("uploadedIndices") or []) if int(x) > 0]
         disc_map = data.get("disc_groups") or data.get("discGroups") or {}
+        out_name = resolve_merge_output_name(
+            raw_base_title,
+            merge_scope=merge_scope,
+            seg_indices_1based=uploaded_indices,
+        )
+        out_mp4 = os.path.join(save_dir, f"{out_name}.mp4")
+
+        meta_p = os.path.join(sess_dir, "seg_meta.json")
+        use_0based = os.path.basename(sess_dir).startswith("vid_") or os.path.exists(os.path.join(sess_dir, "segment_00000.ts"))
+        try:
+            prev_meta = {}
+            if os.path.isfile(meta_p):
+                with open(meta_p, "r", encoding="utf-8") as pmf:
+                    prev_meta = json.load(pmf) or {}
+            if video_url and not prev_meta.get("url"):
+                prev_meta["url"] = video_url
+            if video_url and not prev_meta.get("video_key"):
+                prev_meta["video_key"] = compute_video_key(video_url)
+            if total_playlist_count > 0:
+                prev_meta["total_segments"] = max(int(prev_meta.get("total_segments") or 0), total_playlist_count)
+            if expected_dur > 0:
+                prev_meta["expected_duration"] = max(float(prev_meta.get("expected_duration") or 0.0), expected_dur)
+            if "indexing" not in prev_meta:
+                prev_meta["indexing"] = "0based" if use_0based else "1based"
+            else:
+                use_0based = (prev_meta["indexing"] == "0based")
+            with open(meta_p, "w", encoding="utf-8") as wmf:
+                json.dump(prev_meta, wmf, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+        if segments_only:
+            gaps = inspect_segment_folder_gaps(sess_dir)
+            self._send_json_response(200, {
+                "success": True,
+                "segments_only": True,
+                "folder_name": os.path.basename(sess_dir),
+                "folder_path": sess_dir,
+                "file_count": gaps.get("present_count", 0),
+                "total_segments": gaps.get("total_segments", 0),
+                "missing_ranges": gaps.get("missing_ranges", ""),
+                "message": "分片已保存，未执行 MP4 合并"
+            })
+            return
 
         init_bytes = b""
-        init_path = os.path.join(sess_dir, "init_map.bin")
-        if os.path.isfile(init_path):
-            try:
-                with open(init_path, "rb") as rf:
-                    init_bytes = rf.read()
-            except Exception:
-                pass
+        for init_name in ("init_map.bin", "init.mp4", "init.m4s"):
+            init_path = os.path.join(sess_dir, init_name)
+            if os.path.isfile(init_path):
+                try:
+                    with open(init_path, "rb") as rf:
+                        init_bytes = rf.read()
+                    break
+                except Exception:
+                    pass
 
-        seg_files = []
-        for fn in os.listdir(sess_dir):
-            if fn.lower().endswith((".ts", ".m4s", ".mp4")) and not fn.startswith(("_", "combined")):
-                seg_files.append(os.path.join(sess_dir, fn))
+        all_seg_files = []
+        for r_dir, _, files in os.walk(sess_dir):
+            for fn in files:
+                if fn.lower().endswith((".ts", ".m4s", ".mp4")) and not fn.startswith(("_", "combined")):
+                    all_seg_files.append(os.path.join(r_dir, fn))
 
         def _seg_sort_key(p):
             nums = re.findall(r"\d+", os.path.basename(p))
             return (int(nums[-1]) if nums else 0, os.path.basename(p))
 
-        seg_files.sort(key=_seg_sort_key)
+        all_seg_files.sort(key=_seg_sort_key)
+
+        if merge_scope == "current_only" and uploaded_indices:
+            wanted_nums = {(i - 1) if use_0based else i for i in uploaded_indices}
+            seg_files = []
+            for sp in all_seg_files:
+                nums = re.findall(r"\d+", os.path.basename(sp))
+                if nums and int(nums[-1]) in wanted_nums:
+                    seg_files.append(sp)
+        else:
+            seg_files = all_seg_files
+
         if not seg_files:
             self._send_json_response(400, {"success": False, "error": "会话目录中未找到有效分片文件"})
             return
 
+        has_other_history = (len(seg_files) < len(all_seg_files))
+
         groups = []
-        if isinstance(disc_map, dict) and disc_map:
+        if isinstance(disc_map, dict) and disc_map and merge_scope == "current_only":
             cur_g = None
             for sp in seg_files:
                 nums = re.findall(r"\d+", os.path.basename(sp))
-                idx_key = str(int(nums[-1])) if nums else ""
+                idx_num = int(nums[-1]) if nums else -1
+                idx_key = str((idx_num + 1) if use_0based else idx_num)
                 grp_val = disc_map.get(idx_key, 0)
                 if cur_g is None or grp_val != cur_g:
                     groups.append([sp])
@@ -1044,7 +1196,7 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             work_dir=sess_dir
         )
         if ok and os.path.isfile(out_mp4):
-            if not keep_segments:
+            if not keep_segments and not has_other_history:
                 try:
                     shutil.rmtree(sess_dir, ignore_errors=True)
                 except Exception:
@@ -1055,6 +1207,9 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 "success": True,
                 "output_file": out_mp4,
                 "filename": os.path.basename(out_mp4),
+                "merged_count": len(seg_files),
+                "merge_scope": merge_scope,
+                "folder_name": os.path.basename(sess_dir),
                 "duration": info.get("duration", 0.0),
                 "duration_str": info.get("duration_str", "未知"),
                 "resolution": info.get("resolution", "未知"),
@@ -1064,6 +1219,7 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             })
         else:
             self._send_json_response(500, {"success": False, "error": msg})
+        return
 
     def _handle_fragment_folder_merge(self, data):
         """将 Temp_Segments 中已存在的分片目录直接合成/转码为完整 MP4"""
@@ -1224,22 +1380,21 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         if _is_loopback or should_bypass_proxy(url) or custom_proxy.lower() in ["direct", "none"]:
             final_proxy = "direct"
         elif custom_proxy.lower() in ["auto", "default", "__default__", ""]:
-            # 关键修复：客户端配置为直连时绝不能再回退到系统代理，否则失效的系统代理会让全部下载 502
             final_proxy = config.get_effective_proxy(validate=True) or ""
             if not final_proxy and mode == "system":
                 sys_p = detect_system_proxy()
                 final_proxy = sys_p if (sys_p and is_proxy_alive(sys_p, timeout=0.5)[0]) else ""
-            final_proxy = final_proxy or "direct"
+            # 保留 "auto" 语义，允许下载引擎直连优先并在超时时自动探测本机在线代理兜底
+            final_proxy = final_proxy or "auto"
         elif custom_proxy.lower() in ["system", "__system__"]:
             sys_p = detect_system_proxy()
-            final_proxy = sys_p if (sys_p and is_proxy_alive(sys_p, timeout=0.5)[0]) else "direct"
+            final_proxy = sys_p if (sys_p and is_proxy_alive(sys_p, timeout=0.5)[0]) else "auto"
         else:
             candidate = normalize_proxy_url(custom_proxy)
             if candidate and is_proxy_alive(candidate, timeout=0.5)[0]:
                 final_proxy = candidate
             else:
-                # 插件传来的代理已失效（浏览器代理/历史代理），退回客户端生效代理，再不行直连
-                final_proxy = config.get_effective_proxy(validate=True) or "direct"
+                final_proxy = config.get_effective_proxy(validate=True) or "auto"
 
         audio_url = (item.get("audioUrl") or item.get("audio_url") or "").strip()
         if not audio_url and 'p_res' in locals() and p_res.get("audio_url"):
@@ -1256,15 +1411,26 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         except Exception:
             seg_end = None
 
+        segments_only = bool(item.get("segmentsOnly") or item.get("segments_only"))
+        if "autoMerge" in item or "auto_merge" in item:
+            if not bool(item.get("autoMerge", item.get("auto_merge"))):
+                segments_only = True
+        raw_tf = (item.get("targetFolder") or item.get("target_folder") or "").strip()
+        target_folder = os.path.basename(raw_tf) if raw_tf else ""
+        if target_folder in (".", "..") or "/" in raw_tf or "\\" in raw_tf:
+            target_folder = ""
+        base_title = clean_filename(item.get("baseTitle") or item.get("base_title") or title)
+
         task_info = {
             "url": url,
             "audio_url": audio_url,
             "title": title,
+            "base_title": base_title,
             "resolution": item.get("resolution", ""),
             "duration": item.get("duration", 0),
             "media_type": media_type or ("bili_dash" if audio_url else "video"),
             "save_dir": save_dir,
-            "save_name": title,
+            "save_name": item.get("saveName") or item.get("save_name") or title,
             "headers": headers,
             "thread_count": thread_count,
             "proxy": final_proxy,
@@ -1277,8 +1443,14 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             "segment_start": seg_start,
             "segment_end": seg_end,
             "transcode_mp4": bool(item.get("transcodeMp4") or item.get("transcode_mp4")),
+            "segments_only": segments_only,
+            "auto_merge": not segments_only,
+            "merge_scope": (item.get("mergeScope") or item.get("merge_scope") or "with_existing").strip(),
+            "target_folder": target_folder,
         }
-        if "keepSegments" in item or "keep_segments" in item:
+        if segments_only:
+            task_info["del_after_done"] = False
+        elif "keepSegments" in item or "keep_segments" in item:
             task_info["del_after_done"] = not bool(item.get("keepSegments") or item.get("keep_segments"))
         elif "delAfterDone" in item or "del_after_done" in item:
             task_info["del_after_done"] = bool(item.get("delAfterDone", item.get("del_after_done")))

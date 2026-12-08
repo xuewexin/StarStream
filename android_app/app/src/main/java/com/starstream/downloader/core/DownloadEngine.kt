@@ -1,6 +1,7 @@
 package com.starstream.downloader.core
 
 import android.content.Context
+import android.net.Uri
 import android.webkit.CookieManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
@@ -8,6 +9,7 @@ import kotlinx.coroutines.sync.withPermit
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -17,6 +19,8 @@ import java.net.Proxy
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -52,6 +56,245 @@ object HttpClientProvider {
                 .build()
         }
         return directClient
+    }
+}
+
+data class CachedSegmentFolderInfo(
+    val name: String,
+    val dir: File,
+    val presentCount: Int,
+    val totalSegments: Int,
+    val missingRanges: String,
+    val firstMissingStart: Int,
+    val firstMissingEnd: Int,
+    val totalBytes: Long,
+    val videoKey: String,
+    val url: String,
+    val baseTitle: String,
+    val isVideoMatch: Boolean
+)
+
+/**
+ * 统一分片缓存管理、同视频 URL 归属匹配、缺失分片区间统计与规范输出命名辅助工具
+ */
+object SegmentCacheHelper {
+    private val VOLATILE_QUERY_PARAMS = setOf(
+        "token", "t", "sign", "sig", "expires", "expire", "exp", "auth_key",
+        "auth", "key", "e", "st", "ts", "timestamp", "_t", "rand", "nonce",
+        "signature", "hdnts", "hmac", "hash"
+    )
+
+    fun getTempSegmentsRoot(context: Context): File =
+        File(context.cacheDir, "Temp_Segments").apply { mkdirs() }
+
+    fun stripSegmentSuffix(name: String): String {
+        val cleaned = name.trim()
+            .replace(Regex("(?:_seg\\d+(?:[-~_]\\d+)+|\\s*\\[分片[^\\]]+\\]|\\s*\\[仅分片\\])$", RegexOption.IGNORE_CASE), "")
+            .trim()
+        return cleaned.ifEmpty { "video" }
+    }
+
+    fun sanitizeFileName(name: String): String {
+        return name.replace(Regex("[\\\\/*?:\"<>|]"), "_").trim().ifEmpty { "video" }
+    }
+
+    fun formatIndexRanges(indices1Based: List<Int>): Pair<List<Pair<Int, Int>>, String> {
+        val sorted = indices1Based.filter { it > 0 }.distinct().sorted()
+        if (sorted.isEmpty()) return emptyList<Pair<Int, Int>>() to ""
+        val intervals = mutableListOf<Pair<Int, Int>>()
+        var start = sorted[0]
+        var end = sorted[0]
+        for (i in 1 until sorted.size) {
+            val v = sorted[i]
+            if (v == end + 1) {
+                end = v
+            } else {
+                intervals.add(start to end)
+                start = v
+                end = v
+            }
+        }
+        intervals.add(start to end)
+        val text = intervals.joinToString(", ") { (a, b) -> if (a == b) "#$a" else "#$a~#$b" }
+        return intervals to text
+    }
+
+    fun resolveMergeOutputName(
+        rawName: String,
+        mergeScope: String,
+        segIndices1Based: List<Int> = emptyList(),
+        fallbackStart: Int = 0,
+        fallbackEnd: Int = 0
+    ): String {
+        val base = sanitizeFileName(stripSegmentSuffix(rawName))
+        if (mergeScope.trim() != "current_only") {
+            return base
+        }
+        val cleanIdx = segIndices1Based.filter { it > 0 }.distinct().sorted()
+        val tag = if (cleanIdx.isNotEmpty()) {
+            val (intervals, _) = formatIndexRanges(cleanIdx)
+            intervals.joinToString("_") { (a, b) -> if (a == b) "$a" else "$a-$b" }
+        } else if (fallbackStart > 0) {
+            val a = fallbackStart
+            val b = fallbackEnd.coerceAtLeast(a)
+            if (a == b) "$a" else "$a-$b"
+        } else {
+            return base
+        }
+        return "${base}_seg$tag"
+    }
+
+    fun computeVideoKey(url: String): String {
+        val raw = url.trim()
+        if (raw.isEmpty()) return "unknown"
+        val canon = try {
+            val uri = Uri.parse(raw)
+            val kept = uri.queryParameterNames
+                .filter { it.lowercase() !in VOLATILE_QUERY_PARAMS }
+                .sorted()
+                .map { k -> "$k=${uri.getQueryParameter(k).orEmpty()}" }
+            val hostPart = "${uri.scheme.orEmpty().lowercase()}://${uri.encodedAuthority.orEmpty().lowercase()}${uri.path.orEmpty()}"
+            if (kept.isNotEmpty()) "$hostPart?${kept.joinToString("&")}" else hostPart
+        } catch (_: Throwable) {
+            raw.substringBefore("#")
+        }
+        val digest = MessageDigest.getInstance("MD5").digest(canon.toByteArray(Charsets.UTF_8))
+        return digest.take(5).joinToString("") { "%02x".format(it) }
+    }
+
+    fun resolveVideoSegmentFolder(
+        context: Context,
+        url: String = "",
+        title: String = "",
+        explicitFolder: String = ""
+    ): File {
+        val root = getTempSegmentsRoot(context)
+        val cleanExplicit = explicitFolder.trim().substringAfterLast('/').substringAfterLast('\\')
+        if (cleanExplicit.isNotEmpty() && cleanExplicit != "." && cleanExplicit != "..") {
+            val inRoot = File(root, cleanExplicit)
+            if (inRoot.exists() || !cleanExplicit.startsWith("seg_")) {
+                return inRoot.apply { mkdirs() }
+            }
+            val inLegacy = File(context.cacheDir, cleanExplicit)
+            if (inLegacy.exists()) return inLegacy
+            return inRoot.apply { mkdirs() }
+        }
+
+        val vKey = computeVideoKey(url)
+        val existingDirs = root.listFiles { f -> f.isDirectory } ?: emptyArray()
+        for (d in existingDirs) {
+            if (vKey != "unknown" && d.name.startsWith("vid_$vKey")) return d
+            val metaFile = File(d, "seg_meta.json")
+            if (metaFile.isFile) {
+                try {
+                    val obj = JSONObject(metaFile.readText())
+                    val mk = obj.optString("videoKey", "")
+                    val mu = obj.optString("url", "")
+                    if ((vKey != "unknown" && mk == vKey) || (url.isNotBlank() && mu == url)) {
+                        return d
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+
+        val shortTitle = sanitizeFileName(stripSegmentSuffix(title))
+            .replace(Regex("[\\s.]+"), "_")
+            .trim('_')
+            .take(24)
+            .trim('_')
+        val folderName = if (shortTitle.isNotEmpty()) "vid_${vKey}_$shortTitle" else "vid_$vKey"
+        return File(root, folderName).apply { mkdirs() }
+    }
+
+    fun writeSegMeta(dir: File, url: String, baseTitle: String, totalSegments: Int) {
+        try {
+            val mf = File(dir, "seg_meta.json")
+            val prev = if (mf.isFile) try { JSONObject(mf.readText()) } catch (_: Throwable) { JSONObject() } else JSONObject()
+            val prevTotal = prev.optInt("totalSegments", 0)
+            val obj = JSONObject().apply {
+                put("url", url.ifBlank { prev.optString("url", "") })
+                put("videoKey", computeVideoKey(url.ifBlank { prev.optString("url", "") }))
+                put("baseTitle", stripSegmentSuffix(baseTitle).ifBlank { prev.optString("baseTitle", "") })
+                put("totalSegments", maxOf(prevTotal, totalSegments))
+                put("updatedAt", System.currentTimeMillis())
+            }
+            mf.writeText(obj.toString())
+        } catch (_: Throwable) {}
+    }
+
+    fun inspectFolderGaps(dir: File, targetVideoKey: String = ""): CachedSegmentFolderInfo {
+        var totalSegs = 0
+        var url = ""
+        var vKey = ""
+        var baseTitle = ""
+        val mf = File(dir, "seg_meta.json")
+        if (mf.isFile) {
+            try {
+                val obj = JSONObject(mf.readText())
+                totalSegs = obj.optInt("totalSegments", 0)
+                url = obj.optString("url", "")
+                vKey = obj.optString("videoKey", "")
+                baseTitle = obj.optString("baseTitle", "")
+            } catch (_: Throwable) {}
+        }
+        val segFiles = listSortedSegmentFiles(dir)
+        val present0 = mutableSetOf<Int>()
+        var totalBytes = 0L
+        for (f in segFiles) {
+            totalBytes += f.length()
+            val m = Regex("(\\d+)").findAll(f.name).lastOrNull()
+            val idx0 = m?.groupValues?.get(1)?.toIntOrNull()
+            if (idx0 != null && idx0 >= 0) present0.add(idx0)
+        }
+        var missRanges = ""
+        var firstStart = 0
+        var firstEnd = 0
+        if (totalSegs > 0) {
+            val missing1 = (1..totalSegs).filter { (it - 1) !in present0 }
+            if (missing1.isNotEmpty()) {
+                val (intervals, str) = formatIndexRanges(missing1)
+                missRanges = str
+                if (intervals.isNotEmpty()) {
+                    firstStart = intervals[0].first
+                    firstEnd = intervals[0].second
+                }
+            }
+        }
+        val matched = targetVideoKey.isNotEmpty() && targetVideoKey != "unknown" &&
+            (vKey == targetVideoKey || dir.name.startsWith("vid_$targetVideoKey"))
+        return CachedSegmentFolderInfo(
+            name = dir.name,
+            dir = dir,
+            presentCount = segFiles.size,
+            totalSegments = totalSegs,
+            missingRanges = missRanges,
+            firstMissingStart = firstStart,
+            firstMissingEnd = firstEnd,
+            totalBytes = totalBytes,
+            videoKey = vKey,
+            url = url,
+            baseTitle = baseTitle,
+            isVideoMatch = matched
+        )
+    }
+
+    fun listSortedSegmentFiles(dir: File): List<File> {
+        val raw = dir.listFiles { f ->
+            f.isFile && f.name.startsWith("vseg_") && (f.name.endsWith(".ts") || f.name.endsWith(".m4s")) && !f.name.startsWith("vseg_merged")
+        } ?: emptyArray()
+        return raw.sortedWith(compareBy({
+            Regex("(\\d+)").findAll(it.name).lastOrNull()?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        }, { it.name }))
+    }
+
+    fun listCachedFolders(context: Context, targetUrl: String = ""): List<CachedSegmentFolderInfo> {
+        val targetKey = if (targetUrl.isNotBlank()) computeVideoKey(targetUrl) else ""
+        val dirs = mutableListOf<File>()
+        getTempSegmentsRoot(context).listFiles { f -> f.isDirectory }?.let { dirs.addAll(it) }
+        context.cacheDir.listFiles { f -> f.isDirectory && f.name.startsWith("seg_") }?.let { dirs.addAll(it) }
+        return dirs.distinctBy { it.absolutePath }
+            .map { inspectFolderGaps(it, targetKey) }
+            .sortedWith(compareByDescending<CachedSegmentFolderInfo> { it.isVideoMatch }.thenByDescending { it.dir.lastModified() })
     }
 }
 
@@ -240,7 +483,7 @@ class DownloadRunner(
                     if (task.headers["Origin"].isNullOrBlank()) task.headers["Origin"] = "https://www.bilibili.com"
                 }
 
-                val safeName = task.title.replace(Regex("[\\\\/*?:\"<>|]"), "_").trim().ifEmpty { "video_${System.currentTimeMillis()}" }
+                val safeName = SegmentCacheHelper.sanitizeFileName(task.title)
                 val workRoot = File(context.getExternalFilesDir(null), "downloads")
                 val outDir = if (task.subDir.isNotBlank()) File(workRoot, task.subDir) else workRoot
                 outDir.mkdirs()
@@ -259,15 +502,31 @@ class DownloadRunner(
                     return@launch
                 }
 
+                if (isM3u8 && task.segmentsOnly) {
+                    task.outputPath = ""
+                    task.cacheFolderPath = outFile.absolutePath
+                    task.progress = 100
+                    task.speedText = "分片已就绪"
+                    task.status = TaskStatus.COMPLETED
+                    task.missingSegmentsSummary = ""
+                    completedSuccess = true
+                    completionMsg = "仅分片下载完成（未合并 · 目录: ${outFile.name}）"
+                    onProgress()
+                    return@launch
+                }
+
                 task.outputPath = outFile.absolutePath
                 task.totalBytes = outFile.length()
                 task.downloadedBytes = outFile.length()
                 task.progress = 100
                 task.speedText = "完成"
                 task.status = TaskStatus.COMPLETED
+                task.missingSegmentsSummary = ""
 
-                // 清理该任务所有临时分片目录 (.parts_* / seg_* / dash_*)
-                try { File(context.cacheDir, "seg_${task.id}").deleteRecursively() } catch (_: Exception) {}
+                // 清理该任务非保留的临时分片目录
+                if (!task.keepSegments) {
+                    try { File(context.cacheDir, "seg_${task.id}").deleteRecursively() } catch (_: Exception) {}
+                }
                 try { File(context.cacheDir, "dash_${task.id}").deleteRecursively() } catch (_: Exception) {}
                 try { File(outFile.parentFile, ".parts_${outFile.name}").deleteRecursively() } catch (_: Exception) {}
 
@@ -522,11 +781,13 @@ class DownloadRunner(
         tmpDir: File,
         prefix: String,
         progressBase: Int,
-        progressSpan: Int
-    ): File = coroutineScope {
+        progressSpan: Int,
+        skipMerge: Boolean = false
+    ): File? = coroutineScope {
         val totalCount = parsed.segments.size
         val doneCount = AtomicInteger(0)
         val totalDownloaded = AtomicLong(0)
+        val failedIndices1Based = ConcurrentHashMap.newKeySet<Int>()
         val threads = (if (task.threadOverride > 0) task.threadOverride else AppConfig.threadCount).coerceIn(1, 24)
         val semaphore = Semaphore(threads)
         val monitor = ThrottleMonitor()
@@ -543,13 +804,17 @@ class DownloadRunner(
                 semaphore.withPermit {
                     if (cancelled.get()) return@withPermit
                     val mediaSeq = parsed.originalIndices.getOrNull(idx) ?: idx
-                    val segFile = File(tmpDir, "${prefix}_%05d.ts".format(idx))
+                    val segFile = File(tmpDir, "${prefix}_%05d.ts".format(mediaSeq))
                     val bytesLen: Long
                     if (segFile.exists() && segFile.length() > 0) {
                         bytesLen = segFile.length()
                     } else {
-                        var bytes = fetchBytes(segUrl) ?: throw Exception("分片 #$idx 拉取失败")
-                        bytes = unwrapMediaBytes(bytes)
+                        val rawBytes = fetchBytes(segUrl)
+                        if (rawBytes == null) {
+                            failedIndices1Based.add(mediaSeq + 1)
+                            return@withPermit
+                        }
+                        var bytes = unwrapMediaBytes(rawBytes)
                         if (parsed.aesKey != null) {
                             bytes = decryptAes128(bytes, parsed.aesKey, parsed.aesIv ?: defaultIv(mediaSeq))
                         }
@@ -580,12 +845,31 @@ class DownloadRunner(
         jobs.awaitAll()
         if (cancelled.get()) throw CancellationException()
 
+        if (failedIndices1Based.isNotEmpty()) {
+            val sortedMiss = failedIndices1Based.toList().sorted()
+            val (_, missRangeStr) = SegmentCacheHelper.formatIndexRanges(sortedMiss)
+            task.missingSegmentsSummary = missRangeStr
+            task.cacheFolderPath = tmpDir.absolutePath
+            throw Exception("部分分片下载失败 (缺失 $missRangeStr，已保留成功分片于目录 ${tmpDir.name})")
+        }
+
+        if (skipMerge) {
+            return@coroutineScope null
+        }
+
         val extOut = if (initBytes != null) "mp4" else "ts"
         val mergedFile = File(tmpDir, "${prefix}_merged.$extOut")
+        val targetFiles: List<File> = if (task.mergeScope == "with_existing" && prefix == "vseg") {
+            SegmentCacheHelper.listSortedSegmentFiles(tmpDir)
+        } else {
+            parsed.segments.indices.map { i ->
+                val seq = parsed.originalIndices.getOrNull(i) ?: i
+                File(tmpDir, "${prefix}_%05d.ts".format(seq))
+            }
+        }
         FileOutputStream(mergedFile).use { fos ->
             if (initBytes != null) fos.write(initBytes)
-            for (idx in parsed.segments.indices) {
-                val segFile = File(tmpDir, "${prefix}_%05d.ts".format(idx))
+            for (segFile in targetFiles) {
                 if (segFile.exists()) {
                     segFile.inputStream().use { it.copyTo(fos) }
                 }
@@ -656,37 +940,80 @@ class DownloadRunner(
             }
         }
 
-        // 确定性分片缓存目录，确保暂停/刷新令牌/重连可断点续传不重下
-        val tmpDir = File(context.cacheDir, "seg_${task.id}")
-        tmpDir.mkdirs()
+        // 统一视频分片缓存目录（同视频多次分片/失败断点/补下共用同一文件夹，并保存清单元数据）
+        val resolvedBaseTitle = task.baseTitle.ifBlank { SegmentCacheHelper.stripSegmentSuffix(safeName) }
+        val tmpDir = SegmentCacheHelper.resolveVideoSegmentFolder(context, task.url, resolvedBaseTitle, task.targetFolder)
+        SegmentCacheHelper.writeSegMeta(tmpDir, task.url, resolvedBaseTitle, parsedVideoRaw.segments.size)
+        task.cacheFolderPath = tmpDir.absolutePath
         LocalStreamProxy.registerTaskCacheDir(task.id, tmpDir)
 
         var completedOk = false
+        var keepDueToOtherHistory = false
         try {
             val videoSpan = if (parsedAudio != null) 75 else 95
-            val mergedVideo = downloadPlaylistSegments(parsedVideo, tmpDir, "vseg", 0, videoSpan)
+            val mergedVideo = downloadPlaylistSegments(
+                parsed = parsedVideo,
+                tmpDir = tmpDir,
+                prefix = "vseg",
+                progressBase = 0,
+                progressSpan = videoSpan,
+                skipMerge = task.segmentsOnly
+            )
             val mergedAudio = if (parsedAudio != null) {
-                downloadPlaylistSegments(parsedAudio, tmpDir, "aseg", 75, 20)
+                downloadPlaylistSegments(
+                    parsed = parsedAudio,
+                    tmpDir = tmpDir,
+                    prefix = "aseg",
+                    progressBase = 75,
+                    progressSpan = 20,
+                    skipMerge = task.segmentsOnly
+                )
             } else null
+
+            if (task.segmentsOnly) {
+                completedOk = true
+                keepDueToOtherHistory = true
+                return@coroutineScope tmpDir
+            }
+
+            if (mergedVideo == null) {
+                throw Exception("未生成可供合并的视频流分片")
+            }
 
             task.status = TaskStatus.MUXING
             task.progress = 96
             task.speedText = if (task.transcodeMp4) "FFmpeg 合成转码 MP4 中..." else "FFmpeg 无损混流封装中..."
             onProgress()
 
-            val finalMp4 = File(outDir, "$safeName.mp4")
+            val curBatch1Based = parsedVideo.originalIndices.map { it + 1 }
+            val resolvedOutName = SegmentCacheHelper.resolveMergeOutputName(
+                rawName = resolvedBaseTitle,
+                mergeScope = task.mergeScope,
+                segIndices1Based = curBatch1Based,
+                fallbackStart = task.segmentStart,
+                fallbackEnd = task.segmentEnd
+            )
+            val finalMp4 = File(outDir, "$resolvedOutName.mp4")
+
+            val batchSegFiles = parsedVideo.originalIndices.map { File(tmpDir, "vseg_%05d.ts".format(it)) }
+            val allSegFiles = SegmentCacheHelper.listSortedSegmentFiles(tmpDir)
+            if (task.mergeScope == "current_only") {
+                val batchSet = batchSegFiles.map { it.name }.toSet()
+                keepDueToOtherHistory = allSegFiles.any { it.name !in batchSet }
+            }
+
             if (mergedAudio != null && AndroidMediaMuxer.muxVideoAndAudio(mergedVideo, mergedAudio, finalMp4)) {
                 completedOk = true
                 return@coroutineScope finalMp4
             }
-            val segFiles = parsedVideo.segments.indices.map { File(tmpDir, "vseg_%05d.ts".format(it)) }
+            val segFilesToUse = if (task.mergeScope == "with_existing" && allSegFiles.isNotEmpty()) allSegFiles else batchSegFiles
             val initF = File(tmpDir, "vseg_init.bin").takeIf { it.exists() && it.length() > 0 }
-            val hasDiscont = parsedVideo.discontinuities.distinct().size > 1
+            val hasDiscont = task.mergeScope == "current_only" && parsedVideo.discontinuities.distinct().size > 1
             if ((hasDiscont || task.transcodeMp4) && AndroidMediaMuxer.mergeSegmentsToMp4(
                     tmpDir = tmpDir,
-                    segFiles = segFiles,
+                    segFiles = segFilesToUse,
                     initFile = initF,
-                    discontinuityGroups = parsedVideo.discontinuities,
+                    discontinuityGroups = if (task.mergeScope == "current_only") parsedVideo.discontinuities else null,
                     outputMp4 = finalMp4,
                     transcodeMp4 = task.transcodeMp4
                 )
@@ -699,13 +1026,15 @@ class DownloadRunner(
                 return@coroutineScope finalMp4
             }
             val fallbackExt = mergedVideo.extension.ifBlank { "ts" }
-            val fallbackFile = File(outDir, "$safeName.$fallbackExt")
+            val fallbackFile = File(outDir, "$resolvedOutName.$fallbackExt")
             mergedVideo.copyTo(fallbackFile, overwrite = true)
             completedOk = true
             return@coroutineScope fallbackFile
         } finally {
             LocalStreamProxy.unregisterTaskCacheDir(task.id)
-            if (completedOk && !task.keepSegments) tmpDir.deleteRecursively()
+            if (completedOk && !task.keepSegments && !task.segmentsOnly && !keepDueToOtherHistory) {
+                tmpDir.deleteRecursively()
+            }
         }
     }
 

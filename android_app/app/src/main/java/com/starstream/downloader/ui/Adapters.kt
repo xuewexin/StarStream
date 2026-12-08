@@ -219,7 +219,7 @@ class DownloadTaskAdapter(
             TaskStatus.WAITING -> "等待中" to "暂停"
             TaskStatus.DOWNLOADING -> "下载中 ${t.progress}%" to "暂停"
             TaskStatus.MUXING -> "FFmpeg混流" to "处理中"
-            TaskStatus.COMPLETED -> "已完成" to "打开"
+            TaskStatus.COMPLETED -> if (t.segmentsOnly) "分片已就绪" to "合并" else "已完成" to "打开"
             TaskStatus.PAUSED -> "已暂停" to "继续"
             TaskStatus.ERROR -> "失败" to "重试"
         }

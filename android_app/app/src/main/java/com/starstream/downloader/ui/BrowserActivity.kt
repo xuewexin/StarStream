@@ -93,6 +93,7 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private val uaProfiles = listOf(
+        "native_android" to "本机默认(过CF)",
         "chrome_pc" to "Chrome 桌面",
         "chrome_mobile" to "Chrome 手机",
         "edge_pc" to "Edge 桌面",
@@ -339,6 +340,7 @@ class BrowserActivity : AppCompatActivity() {
         tabs.forEach { it.webView?.settings?.userAgentString = cachedUserAgent }
         if (currentTab().isStartPage) {
             renderStartPageHeaders()
+            renderBookmarks()
             renderHistoryPreview()
         }
     }
@@ -452,6 +454,9 @@ class BrowserActivity : AppCompatActivity() {
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = true
+            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(true)
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             useWideViewPort = true
@@ -551,6 +556,33 @@ class BrowserActivity : AppCompatActivity() {
                     }
                 }
             }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: android.os.Message?
+            ): Boolean {
+                val msg = resultMsg ?: return false
+                val tmpWv = WebView(this@BrowserActivity).apply {
+                    settings.javaScriptEnabled = true
+                    settings.userAgentString = cachedUserAgent
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
+                            val targetUrl = request?.url?.toString() ?: return true
+                            if (targetUrl.startsWith("http")) {
+                                view?.loadUrl(targetUrl)
+                            }
+                            v?.destroy()
+                            return true
+                        }
+                    }
+                }
+                val transport = msg.obj as? WebView.WebViewTransport ?: return false
+                transport.webView = tmpWv
+                msg.sendToTarget()
+                return true
+            }
         }
 
         wv.webViewClient = object : WebViewClient() {
@@ -580,12 +612,38 @@ class BrowserActivity : AppCompatActivity() {
                         etUrl.setText(safeUrl)
                         updateBookmarkIcon(safeUrl)
                     }
-                    view?.title?.takeIf { it.isNotBlank() }?.let { tab.currentTitle = it }
+                    val pageTitle = view?.title?.trim().orEmpty()
+                    if (pageTitle.isNotBlank()) tab.currentTitle = pageTitle
                     if (safeUrl.startsWith("http")) {
                         AppConfig.recordHistory(tab.currentTitle, safeUrl)
                         persistTabsState()
                     }
-                    view?.evaluateJavascript(SnifferScripts.buildInjectSnifferJs(AppConfig.getSniffExtensions()), null)
+                    try {
+                        CookieManager.getInstance().flush()
+                    } catch (_: Throwable) {}
+
+                    // 关键防风控：处于 Cloudflare / 人机验证质询页时，严禁注入嗅探钩子，避免破坏 Turnstile 原生浏览器完整性校验
+                    val lowUrl = safeUrl.lowercase()
+                    val lowTitle = pageTitle.lowercase()
+                    val isCfChallenge =
+                        lowUrl.contains("/cdn-cgi/challenge-platform") ||
+                        lowUrl.contains("challenges.cloudflare.com") ||
+                        lowUrl.contains("/cdn-cgi/l/chk_") ||
+                        lowTitle.contains("just a moment") ||
+                        lowTitle.contains("attention required") ||
+                        lowTitle.contains("请稍候")
+
+                    if (isCfChallenge) {
+                        if (AppConfig.uaProfile != "native_android" && AppConfig.uaProfile != "chrome_mobile") {
+                            Toast.makeText(
+                                this@BrowserActivity,
+                                "检测到 Cloudflare 验证：建议切为「本机默认(过CF)」UA 以避免桌面指纹冲突",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } else {
+                        view?.evaluateJavascript(SnifferScripts.buildInjectSnifferJs(AppConfig.getSniffExtensions()), null)
+                    }
                 }
             }
 
@@ -596,7 +654,8 @@ class BrowserActivity : AppCompatActivity() {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 val u = uri.toString()
-                if (isMediaCandidate(u)) {
+                val lowU = u.lowercase()
+                if (!lowU.contains("challenges.cloudflare.com") && !lowU.contains("/cdn-cgi/challenge-platform") && isMediaCandidate(u)) {
                     recordCandidate(tab, u, "", tab.currentTitle, tab.currentUrl, 0, "", 0L)
                 }
                 return super.shouldInterceptRequest(view, request)
@@ -623,7 +682,9 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun renderStartPageHeaders() {
+        val p = ThemeManager.current()
         tvEngineHint.text = "${AppConfig.getUaLabel()} · ${AppConfig.getSearchEngineLabel()} · 下拉网页即可刷新"
+        tvEngineHint.setTextColor(p.textMuted)
 
         uaChipsRow.removeAllViews()
         val curUa = AppConfig.uaProfile
@@ -633,10 +694,14 @@ class BrowserActivity : AppCompatActivity() {
                 text = name
                 textSize = 11.5f
                 setPadding(24, 10, 24, 10)
-                setTextColor(getColor(if (selected) R.color.accent_blue else R.color.text_secondary))
-                setBackgroundResource(if (selected) R.drawable.bg_card else R.drawable.bg_input)
+                setTextColor(if (selected) ThemeManager.contrastOn(p.accent) else p.textSecondary)
+                background = if (selected) {
+                    ThemeManager.makeRoundedBg(p.accent, 8f, 0, 0f, this@BrowserActivity)
+                } else {
+                    ThemeManager.makeRoundedBg(p.bgInput, 8f, p.border, 1f, this@BrowserActivity)
+                }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = 14
+                    marginEnd = 12
                 }
                 setOnClickListener {
                     AppConfig.uaProfile = id
@@ -656,10 +721,14 @@ class BrowserActivity : AppCompatActivity() {
                 text = name
                 textSize = 11.5f
                 setPadding(24, 10, 24, 10)
-                setTextColor(getColor(if (selected) R.color.accent_cyan else R.color.text_secondary))
-                setBackgroundResource(if (selected) R.drawable.bg_card else R.drawable.bg_input)
+                setTextColor(if (selected) ThemeManager.contrastOn(p.accent) else p.textSecondary)
+                background = if (selected) {
+                    ThemeManager.makeRoundedBg(p.accent, 8f, 0, 0f, this@BrowserActivity)
+                } else {
+                    ThemeManager.makeRoundedBg(p.bgInput, 8f, p.border, 1f, this@BrowserActivity)
+                }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = 14
+                    marginEnd = 12
                 }
                 setOnClickListener {
                     AppConfig.searchEngine = id
@@ -751,6 +820,7 @@ class BrowserActivity : AppCompatActivity() {
         val folders = listOf("全部") + AppConfig.getBookmarkFolders()
         if (selectedBookmarkFolder !in folders) selectedBookmarkFolder = "全部"
 
+        val p = ThemeManager.current()
         bookmarkFoldersRow.removeAllViews()
         folders.forEach { folderName ->
             val selected = folderName == selectedBookmarkFolder
@@ -758,10 +828,14 @@ class BrowserActivity : AppCompatActivity() {
                 text = folderName
                 textSize = 11.5f
                 setPadding(24, 10, 24, 10)
-                setTextColor(getColor(if (selected) R.color.accent_amber else R.color.text_secondary))
-                setBackgroundResource(if (selected) R.drawable.bg_card else R.drawable.bg_input)
+                setTextColor(if (selected) ThemeManager.contrastOn(p.accent) else p.textSecondary)
+                background = if (selected) {
+                    ThemeManager.makeRoundedBg(p.accent, 8f, 0, 0f, this@BrowserActivity)
+                } else {
+                    ThemeManager.makeRoundedBg(p.bgInput, 8f, p.border, 1f, this@BrowserActivity)
+                }
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = 12
+                    marginEnd = 10
                 }
                 setOnClickListener {
                     selectedBookmarkFolder = folderName
@@ -794,15 +868,16 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun renderBookmarkRowsInto(container: LinearLayout, list: List<AppConfig.BookmarkEntry>, onOpen: () -> Unit) {
+        val p = ThemeManager.current()
         container.removeAllViews()
         list.forEach { bm ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setBackgroundResource(R.drawable.bg_input)
+                background = ThemeManager.makeRoundedBg(p.bgInput, 10f, p.border, 0.8f, this@BrowserActivity)
                 setPadding(24, 18, 14, 18)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = 12
+                    bottomMargin = 10
                 }
                 setOnClickListener {
                     onOpen()
@@ -815,14 +890,14 @@ class BrowserActivity : AppCompatActivity() {
             }
             textCol.addView(TextView(this).apply {
                 text = "[${bm.folder}] ${bm.title}"
-                setTextColor(getColor(R.color.text_primary))
+                setTextColor(p.textPrimary)
                 textSize = 13f
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
             })
             textCol.addView(TextView(this).apply {
                 text = bm.url
-                setTextColor(getColor(R.color.text_muted))
+                setTextColor(p.textMuted)
                 textSize = 10.5f
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
@@ -843,16 +918,21 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun renderTabsDrawer() {
+        val p = ThemeManager.current()
         drawerTabsList.removeAllViews()
         tabs.forEachIndexed { idx, tab ->
             val isActive = idx == activeTabIndex
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setBackgroundResource(if (isActive) R.drawable.bg_card else R.drawable.bg_input)
+                background = if (isActive) {
+                    ThemeManager.makeRoundedBg(p.bgCard, 10f, p.accent, 1.2f, this@BrowserActivity)
+                } else {
+                    ThemeManager.makeRoundedBg(p.bgInput, 10f, p.border, 0.8f, this@BrowserActivity)
+                }
                 setPadding(20, 18, 14, 18)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = 12
+                    bottomMargin = 10
                 }
                 setOnClickListener {
                     switchToTab(idx)
@@ -861,12 +941,12 @@ class BrowserActivity : AppCompatActivity() {
             }
             row.addView(ImageView(this).apply {
                 setImageResource(if (tab.isStartPage) R.drawable.ic_home else R.drawable.ic_browser)
-                setColorFilter(getColor(if (isActive) R.color.accent_cyan else R.color.text_muted))
+                setColorFilter(if (isActive) p.accent else p.textMuted)
                 layoutParams = LinearLayout.LayoutParams(36, 36).apply { marginEnd = 16 }
             })
             row.addView(TextView(this).apply {
                 text = if (tab.isStartPage) "极简起始页" else "${tab.currentTitle} (${tab.sniffedList.size})"
-                setTextColor(getColor(if (isActive) R.color.accent_cyan else R.color.text_primary))
+                setTextColor(if (isActive) p.accent else p.textPrimary)
                 textSize = 13f
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
@@ -942,6 +1022,7 @@ class BrowserActivity : AppCompatActivity() {
 
     private fun renderHistoryPreview() {
         if (!::historyPreviewContainer.isInitialized) return
+        val p = ThemeManager.current()
         val list = AppConfig.getHistory().take(5)
         historyPreviewContainer.removeAllViews()
         tvHistoryEmpty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
@@ -950,7 +1031,7 @@ class BrowserActivity : AppCompatActivity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setBackgroundResource(R.drawable.bg_input)
+                background = ThemeManager.makeRoundedBg(p.bgInput, 10f, p.border, 0.8f, this@BrowserActivity)
                 setPadding(24, 16, 14, 16)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = 10
@@ -963,14 +1044,14 @@ class BrowserActivity : AppCompatActivity() {
             }
             col.addView(TextView(this).apply {
                 text = entry.title
-                setTextColor(getColor(R.color.text_primary))
+                setTextColor(p.textPrimary)
                 textSize = 13f
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
             })
             col.addView(TextView(this).apply {
                 text = "${fmt.format(java.util.Date(entry.timestamp))} · ${entry.url}"
-                setTextColor(getColor(R.color.text_muted))
+                setTextColor(p.textMuted)
                 textSize = 10.5f
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
@@ -1397,24 +1478,32 @@ class BrowserActivity : AppCompatActivity() {
                 dlg.dismiss()
             },
             onSegments = { item ->
+                val cands = (item.titleCandidates + currentTab().titleCandidates).distinct()
                 SegmentPickerDialog.show(
                     activity = this@BrowserActivity,
                     scope = scope,
                     initialTitle = item.title,
                     m3u8Url = item.url,
-                    headers = item.headers
-                ) { editedTitle, startIdx, endIdx, transcodeMp4, keepSegs ->
-                    item.title = editedTitle
+                    headers = item.headers,
+                    candidateTitles = cands
+                ) { cfg ->
+                    item.title = cfg.baseTitle
                     sniffAdapter.notifyDataSetChanged()
                     TaskManager.addFromSniffed(
                         context = this@BrowserActivity,
                         m = item,
-                        segmentStart = startIdx,
-                        segmentEnd = endIdx,
-                        transcodeMp4 = transcodeMp4,
-                        keepSegments = keepSegs
+                        segmentStart = cfg.startIdx,
+                        segmentEnd = cfg.endIdx,
+                        transcodeMp4 = cfg.transcodeMp4,
+                        keepSegments = cfg.keepSegments,
+                        segmentsOnly = cfg.segmentsOnly,
+                        mergeScope = cfg.mergeScope,
+                        targetFolder = cfg.targetFolder,
+                        baseTitle = cfg.baseTitle
                     )
-                    Toast.makeText(this@BrowserActivity, "已开始分片下载（停留在当前页面）: $editedTitle", Toast.LENGTH_SHORT).show()
+                    val msg = if (cfg.segmentsOnly) "已开始仅下载分片（不合并，停留在当前页）: ${cfg.resolvedTitle}"
+                    else "已开始分片下载（停留在当前页面）: ${cfg.resolvedTitle}"
+                    Toast.makeText(this@BrowserActivity, msg, Toast.LENGTH_SHORT).show()
                 }
             }
         )
@@ -1534,25 +1623,33 @@ class BrowserActivity : AppCompatActivity() {
             })
             btnSeg.setOnClickListener {
                 val edited = etTitle.text.toString().trim().ifBlank { item.title }
+                val cands = (item.titleCandidates + currentTab().titleCandidates).distinct()
                 SegmentPickerDialog.show(
                     activity = this,
                     scope = scope,
                     initialTitle = edited,
                     m3u8Url = item.url,
-                    headers = item.headers
-                ) { finalTitle, startIdx, endIdx, transcodeMp4, keepSegs ->
-                    item.title = finalTitle
-                    etTitle.setText(finalTitle)
+                    headers = item.headers,
+                    candidateTitles = cands
+                ) { cfg ->
+                    item.title = cfg.baseTitle
+                    etTitle.setText(cfg.baseTitle)
                     onMetadataUpdated()
                     TaskManager.addFromSniffed(
                         context = this,
                         m = item,
-                        segmentStart = startIdx,
-                        segmentEnd = endIdx,
-                        transcodeMp4 = transcodeMp4,
-                        keepSegments = keepSegs
+                        segmentStart = cfg.startIdx,
+                        segmentEnd = cfg.endIdx,
+                        transcodeMp4 = cfg.transcodeMp4,
+                        keepSegments = cfg.keepSegments,
+                        segmentsOnly = cfg.segmentsOnly,
+                        mergeScope = cfg.mergeScope,
+                        targetFolder = cfg.targetFolder,
+                        baseTitle = cfg.baseTitle
                     )
-                    Toast.makeText(this, "已开始分片下载（停留在当前页面）: $finalTitle", Toast.LENGTH_SHORT).show()
+                    val msg = if (cfg.segmentsOnly) "已开始仅下载分片（不合并，停留在当前页）: ${cfg.resolvedTitle}"
+                    else "已开始分片下载（停留在当前页面）: ${cfg.resolvedTitle}"
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
             }
         }

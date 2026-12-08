@@ -1729,7 +1729,7 @@
       const pVal = proxySelect.value;
       let finalProxy = '';
       if (pVal === 'auto' || pVal === 'browser') {
-        finalProxy = detectedProxy.proxyUrl || 'direct';
+        finalProxy = detectedProxy.proxyUrl || (detectedProxy.mode === 'direct' ? 'direct' : 'auto');
       } else if (pVal === 'custom') {
         finalProxy = customProxyInput.value.trim();
       } else {
@@ -2296,9 +2296,10 @@
     if (!modal) return;
 
     document.getElementById('closeSegmentsBtn')?.addEventListener('click', () => {
-      segDownloadAborted = true;
       modal.classList.add('hidden');
-      clearPreviewHeaders();
+      if (!segDownloading) {
+        clearPreviewHeaders();
+      }
     });
 
 
@@ -2332,10 +2333,184 @@
 
     document.getElementById('btnSegCancel')?.addEventListener('click', () => {
       segDownloadAborted = true;
+      chrome.runtime.sendMessage({ action: 'CANCEL_SEGMENT_JOB' }, () => { void chrome.runtime.lastError; });
     });
 
     document.getElementById('btnSegPushClient')?.addEventListener('click', pushRangeTaskToClient);
     document.getElementById('btnSegBrowserMerge')?.addEventListener('click', downloadSegmentsInBrowserAndMerge);
+
+    const mergeModeSel = document.getElementById('segMergeMode');
+    const mergeScopeSel = document.getElementById('segMergeScopeSelect');
+    const titleSel = document.getElementById('segTitleSelect');
+    const outNameInp = document.getElementById('segOutputName');
+    const scopeRow = document.getElementById('segMergeScopeRow');
+    const keepChk = document.getElementById('segKeepSegments');
+    const btnBrowserRun = document.getElementById('btnSegBrowserMerge');
+    const btnPushRun = document.getElementById('btnSegPushClient');
+
+    window.__stripSegSuffix = (nameStr) => {
+      return String(nameStr || '')
+        .replace(/(?:_seg\d+[-~_]\d+|\s*\[分片\d+[-~]\d+\])$/i, '')
+        .replace(/[\\/*?:"<>|]/g, '_')
+        .trim() || 'video';
+    };
+
+    window.__computeSegFinalName = (rawBase, sIdx, eIdx, mode, scopeVal) => {
+      const base = window.__stripSegSuffix(rawBase);
+      if (mode === 'segments_only') return base;
+      if (scopeVal === 'current_only') {
+        const a = Math.max(1, parseInt(sIdx, 10) || 1);
+        const b = Math.max(a, parseInt(eIdx, 10) || a);
+        return `${base}_seg${a}-${b}`;
+      }
+      return base;
+    };
+
+    const updateSegNamePreview = () => {
+      const prevEl = document.getElementById('segNamePreview');
+      if (!prevEl) return;
+      const mode = mergeModeSel ? mergeModeSel.value : 'copy';
+      const scopeVal = mergeScopeSel ? mergeScopeSel.value : 'with_existing';
+      const sIdx = parseInt(document.getElementById('segStartInput')?.value, 10) || 1;
+      const eIdx = parseInt(document.getElementById('segEndInput')?.value, 10) || (currentSegList.length || 1);
+      const rawBase = (outNameInp?.value || currentSegItem?.pageTitle || 'video').trim();
+      const base = window.__stripSegSuffix(rawBase);
+      if (mode === 'segments_only') {
+        prevEl.textContent = `缓存目录视频名：${base}（仅下载分片，暂不生成 MP4）`;
+      } else if (scopeVal === 'current_only') {
+        const fn = window.__computeSegFinalName(rawBase, sIdx, eIdx, mode, scopeVal);
+        prevEl.textContent = `合并本次输出：${fn}.mp4`;
+      } else {
+        prevEl.textContent = `完整合并输出：${base}.mp4`;
+      }
+    };
+    window.__updateSegNamePreview = updateSegNamePreview;
+
+    const updateSegModeButtons = () => {
+      const segOnly = mergeModeSel && mergeModeSel.value === 'segments_only';
+      if (scopeRow) scopeRow.classList.toggle('hidden', segOnly);
+      if (segOnly && keepChk) keepChk.checked = true;
+      if (btnBrowserRun) btnBrowserRun.textContent = segOnly ? '浏览器仅下载分片（不合并）' : '浏览器下载并合并 MP4';
+      if (btnPushRun) btnPushRun.textContent = segOnly ? '推送只下分片到客户端' : '推送区间到客户端';
+      updateSegNamePreview();
+    };
+    window.__updateSegModeButtons = updateSegModeButtons;
+    mergeModeSel?.addEventListener('change', updateSegModeButtons);
+    mergeScopeSel?.addEventListener('change', updateSegNamePreview);
+    outNameInp?.addEventListener('input', updateSegNamePreview);
+    titleSel?.addEventListener('change', (e) => {
+      const chosen = (e.target.value || '').trim();
+      if (chosen && outNameInp) {
+        outNameInp.value = chosen.replace(/[\\/*?:"<>|]/g, '_').trim();
+        if (currentSegItem) currentSegItem.pageTitle = chosen;
+        updateSegNamePreview();
+      }
+    });
+    updateSegModeButtons();
+
+    const folderSel = document.getElementById('segTargetFolderSelect');
+    const missingTip = document.getElementById('segMissingTipBar');
+    folderSel?.addEventListener('change', () => {
+      const opt = folderSel.options[folderSel.selectedIndex];
+      const missStr = opt ? (opt.dataset.missing || '') : '';
+      const fStart = opt ? parseInt(opt.dataset.firstStart || '0', 10) : 0;
+      const fEnd = opt ? parseInt(opt.dataset.firstEnd || '0', 10) : 0;
+      if (missingTip) {
+        if (missStr) {
+          missingTip.textContent = `⚠️ 该目录缺失分片: ${missStr}${fStart > 0 ? ' （点此自动填入首段缺失区间）' : ''}`;
+          missingTip.dataset.firstStart = String(fStart || 0);
+          missingTip.dataset.firstEnd = String(fEnd || 0);
+          missingTip.classList.remove('hidden');
+        } else {
+          missingTip.classList.add('hidden');
+        }
+      }
+    });
+    missingTip?.addEventListener('click', () => {
+      const a = parseInt(missingTip.dataset.firstStart || '0', 10);
+      const b = parseInt(missingTip.dataset.firstEnd || '0', 10);
+      if (a > 0 && b >= a && currentSegList.length > 0) {
+        setSegRange(a, Math.min(b, currentSegList.length));
+        showToast(`✅ 已自动定位缺失区间 #${a} ~ #${b}`);
+      }
+    });
+
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (msg && msg.action === 'SEGMENT_JOB_UPDATE' && msg.state) {
+        applySegmentJobStateToUI(msg.state);
+      }
+    });
+  }
+
+  async function loadClientTargetFolders() {
+    const sel = document.getElementById('segTargetFolderSelect');
+    const missingTip = document.getElementById('segMissingTipBar');
+    if (!sel) return;
+    const prevVal = sel.value;
+    sel.innerHTML = '<option value="">自动对齐本视频统一分片目录（默认）</option>';
+    if (missingTip) missingTip.classList.add('hidden');
+    try {
+      const vidUrl = encodeURIComponent(currentSegPlaylistUrl || (currentSegItem && currentSegItem.url) || '');
+      const resp = await fetch(`http://127.0.0.1:${clientPort}/api/fragments?url=${vidUrl}`, { cache: 'no-store' });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const folders = Array.isArray(data.folders) ? data.folders : [];
+      folders.forEach((f) => {
+        const opt = document.createElement('option');
+        opt.value = f.name;
+        const missText = f.missing_ranges ? ` · 缺 ${f.missing_ranges}` : '';
+        const matchTag = f.is_video_match ? '★ 同视频 · ' : '';
+        opt.textContent = `${matchTag}${f.name} (${f.file_count || 0}片${missText})`;
+        if (f.missing_ranges) opt.dataset.missing = f.missing_ranges;
+        if (Array.isArray(f.first_missing_range) && f.first_missing_range.length === 2) {
+          opt.dataset.firstStart = String(f.first_missing_range[0]);
+          opt.dataset.firstEnd = String(f.first_missing_range[1]);
+        }
+        sel.appendChild(opt);
+      });
+      if (data.matched_folder && data.matched_folder.name) {
+        sel.value = data.matched_folder.name;
+      } else if (prevVal) {
+        sel.value = prevVal;
+      }
+      sel.dispatchEvent(new Event('change'));
+    } catch (e) {}
+  }
+
+  function applySegmentJobStateToUI(state) {
+    if (!state || state.status === 'idle') return;
+    segDownloading = Boolean(state.running);
+    const btnRun = document.getElementById('btnSegBrowserMerge');
+    const progBox = document.getElementById('segProgressBox');
+    const progText = document.getElementById('segProgressText');
+    const progBar = document.getElementById('segProgressBar');
+    if (btnRun) btnRun.disabled = Boolean(state.running);
+    if (progBox && (state.running || state.statusText)) {
+      progBox.classList.remove('hidden');
+    }
+    if (progBar && typeof state.percent === 'number') {
+      progBar.style.width = `${Math.max(0, Math.min(100, state.percent))}%`;
+    }
+    if (progText && state.statusText) {
+      progText.textContent = state.statusText;
+    }
+  }
+
+  function syncSegModalTitleCandidates(item, activeTitle = '') {
+    const row = document.getElementById('segTitleSelectRow');
+    const sel = document.getElementById('segTitleSelect');
+    if (!row || !sel || !item) return;
+    const cands = [];
+    if (activeTitle && !cands.includes(activeTitle)) cands.push(activeTitle);
+    if (item.pageTitle && !cands.includes(item.pageTitle)) cands.push(item.pageTitle);
+    if (Array.isArray(item.titleCandidates)) {
+      item.titleCandidates.forEach((c) => { if (c && !cands.includes(c)) cands.push(c); });
+    }
+    if (item.tabId === currentActiveTabId && Array.isArray(activeTabTitleCandidates)) {
+      activeTabTitleCandidates.forEach((c) => { if (c && !cands.includes(c)) cands.push(c); });
+    }
+    populateTitleSelectOptions(sel, cands, activeTitle || item.pageTitle || '');
+    row.classList.toggle('hidden', cands.length <= 1);
   }
 
   async function openSegmentsModal(item) {
@@ -2348,15 +2523,38 @@
     currentSegMapUrl = '';
     segDownloadAborted = false;
 
-    const cleanTitle = (item.pageTitle || 'video').replace(/[\\/*?:"<>|]/g, '_').trim();
+    const cardTitleVal = mediaListContainer?.querySelector(`.media-card[data-id="${item.id}"] .card-title-input`)?.value?.trim() || '';
+    const initialTitle = cardTitleVal || item.pageTitle || 'video';
+    const cleanTitle = (typeof window.__stripSegSuffix === 'function')
+      ? window.__stripSegSuffix(initialTitle)
+      : initialTitle.replace(/[\\/*?:"<>|]/g, '_').trim();
     const outInput = document.getElementById('segOutputName');
     if (outInput) outInput.value = cleanTitle;
+
+    syncSegModalTitleCandidates(item, initialTitle);
 
     document.getElementById('segVariantRow')?.classList.add('hidden');
     document.getElementById('segListContainer')?.classList.add('hidden');
     document.getElementById('btnSegToggleList').textContent = '展开分片列表';
     document.getElementById('segProgressBox')?.classList.add('hidden');
+    if (typeof window.__updateSegModeButtons === 'function') window.__updateSegModeButtons();
     modal.classList.remove('hidden');
+
+    loadClientTargetFolders();
+    probeActiveTabTitleCandidates().then(() => {
+      if (currentSegItem === item && !modal.classList.contains('hidden')) {
+        syncSegModalTitleCandidates(item, document.getElementById('segOutputName')?.value?.trim() || initialTitle);
+      }
+    });
+
+    chrome.runtime.sendMessage({ action: 'GET_SEGMENT_JOB_STATE' }, (resp) => {
+      if (!chrome.runtime.lastError && resp && resp.state) {
+        const st = resp.state;
+        if (st.running || (st.playlistUrl && st.playlistUrl === item.url && st.statusText)) {
+          applySegmentJobStateToUI(st);
+        }
+      }
+    });
 
     await loadM3u8Segments(item, item.url);
   }
@@ -2610,6 +2808,7 @@
 
     const selDur = Math.max(0, lastSeg.endTime - firstSeg.startTime);
     document.getElementById('segSelCountLabel').textContent = `已选 ${b - a + 1}/${total} 片 (${formatHms(selDur)})`;
+    if (typeof window.__updateSegNamePreview === 'function') window.__updateSegNamePreview();
 
     if (!document.getElementById('segListContainer').classList.contains('hidden')) {
       renderSegmentPreviewList();
@@ -2719,18 +2918,24 @@
     if (!currentSegItem || !currentSegList.length) return;
     const sIdx = parseInt(document.getElementById('segStartInput').value, 10) || 1;
     const eIdx = parseInt(document.getElementById('segEndInput').value, 10) || currentSegList.length;
-    const total = currentSegList.length;
-    const isFull = sIdx === 1 && eIdx === total;
-    const outName = (document.getElementById('segOutputName').value || currentSegItem.pageTitle || 'video').trim();
-    const transcodeMp4 = document.getElementById('segMergeMode').value === 'transcode';
-    const keepSegments = !!document.getElementById('segKeepSegments').checked;
-    const finalName = isFull ? outName : `${outName}_seg${sIdx}-${eIdx}`;
+    const rawBase = (document.getElementById('segOutputName').value || currentSegItem.pageTitle || 'video').trim();
+    const baseTitle = (typeof window.__stripSegSuffix === 'function') ? window.__stripSegSuffix(rawBase) : rawBase.replace(/[\\/*?:"<>|]/g, '_').trim();
+    const mergeMode = document.getElementById('segMergeMode').value;
+    const segmentsOnly = mergeMode === 'segments_only';
+    const transcodeMp4 = mergeMode === 'transcode';
+    const mergeScope = document.getElementById('segMergeScopeSelect')?.value || 'with_existing';
+    const keepSegments = segmentsOnly || !!document.getElementById('segKeepSegments').checked;
+    const targetFolder = (document.getElementById('segTargetFolderSelect')?.value || '').trim();
+    const finalName = (typeof window.__computeSegFinalName === 'function')
+      ? window.__computeSegFinalName(rawBase, sIdx, eIdx, mergeMode, mergeScope)
+      : (mergeScope === 'current_only' && !segmentsOnly ? `${baseTitle}_seg${sIdx}-${eIdx}` : baseTitle);
     const ref = currentSegItem.referer || currentSegItem.pageUrl || '';
     const ua = currentSegItem.userAgent || navigator.userAgent;
 
     const taskPayload = {
       url: currentSegPlaylistUrl || currentSegItem.url,
       title: finalName,
+      baseTitle,
       saveName: finalName,
       mediaType: 'm3u8',
       resolution: getItemResolution(currentSegItem),
@@ -2746,7 +2951,12 @@
       segmentStart: sIdx,
       segmentEnd: eIdx,
       transcodeMp4,
+      segmentsOnly,
+      autoMerge: !segmentsOnly,
+      mergeScope,
       keepSegments,
+      targetFolder,
+      proxy: detectedProxy.proxyUrl || (detectedProxy.mode === 'direct' ? 'direct' : 'auto'),
       auto_start: true
     };
     try {
@@ -2756,7 +2966,7 @@
         body: JSON.stringify(taskPayload)
       });
       if (resp.ok) {
-        showToast(`✅ 已推送区间任务 (#${sIdx}~#${eIdx}) 到星流客户端！`);
+        showToast(segmentsOnly ? `✅ 已推送仅分片下载任务 (#${sIdx}~#${eIdx}，不合并)！` : `✅ 已推送区间任务 (#${sIdx}~#${eIdx}) 到星流客户端！`);
       } else {
         showToast('❌ 推送失败，请确认星流客户端在线');
       }
@@ -2777,167 +2987,57 @@
     btnRun.disabled = true;
     progBox.classList.remove('hidden');
     progBar.style.width = '0%';
+    progText.textContent = '正在移交后台引擎开始下载（关闭弹窗不会中断）...';
 
     const sIdx = parseInt(document.getElementById('segStartInput').value, 10) || 1;
     const eIdx = parseInt(document.getElementById('segEndInput').value, 10) || currentSegList.length;
     const slice = currentSegList.slice(sIdx - 1, eIdx);
-    const total = slice.length;
-    const isFull = sIdx === 1 && eIdx === currentSegList.length;
     const rawOutName = (document.getElementById('segOutputName').value || currentSegItem.pageTitle || 'video').trim();
-    const outName = (isFull ? rawOutName : `${rawOutName}_seg${sIdx}-${eIdx}`).replace(/[\\/*?:"<>|]/g, '_');
-    const transcode = document.getElementById('segMergeMode').value === 'transcode';
-    const keepSegments = !!document.getElementById('segKeepSegments').checked;
+    const baseTitle = (typeof window.__stripSegSuffix === 'function') ? window.__stripSegSuffix(rawOutName) : rawOutName.replace(/[\\/*?:"<>|]/g, '_').trim();
+    const mergeMode = document.getElementById('segMergeMode').value;
+    const segmentsOnly = mergeMode === 'segments_only';
+    const transcode = mergeMode === 'transcode';
+    const mergeScope = document.getElementById('segMergeScopeSelect')?.value || 'with_existing';
+    const outName = (typeof window.__computeSegFinalName === 'function')
+      ? window.__computeSegFinalName(rawOutName, sIdx, eIdx, mergeMode, mergeScope)
+      : (mergeScope === 'current_only' && !segmentsOnly ? `${baseTitle}_seg${sIdx}-${eIdx}` : baseTitle);
+    const keepSegments = segmentsOnly || !!document.getElementById('segKeepSegments').checked;
+    const targetFolder = (document.getElementById('segTargetFolderSelect')?.value || '').trim();
     const sessionId = 'ext_' + Date.now();
 
-    // 探测本地星流桌面客户端是否在线
-    let serverOnline = false;
-    try {
-      const stR = await fetch(`http://127.0.0.1:${clientPort}/api/status`, { cache: 'no-store' });
-      serverOnline = stR.ok;
-    } catch (e) {}
-
-    await new Promise((resolve) => setPreviewHeaders(currentSegItem, resolve));
-
-    try {
-      // 1. 拉取初始化分片 (#EXT-X-MAP) 与 AES-128 密钥
-      let initBuf = null;
-      if (currentSegMapUrl) {
-        progText.textContent = '正在拉取 fMP4 初始化头部...';
-        const mr = await fetch(currentSegMapUrl, { credentials: 'omit' });
-        if (mr.ok) {
-          initBuf = unwrapMediaBytesJS(new Uint8Array(await mr.arrayBuffer()));
-          if (serverOnline) {
-            await fetch(`http://127.0.0.1:${clientPort}/api/segments/session/upload?session_id=${encodeURIComponent(sessionId)}&index=0&is_init=1`, {
-              method: 'POST',
-              body: initBuf
-            });
-          }
+    chrome.runtime.sendMessage({
+      action: 'START_SEGMENT_JOB',
+      data: {
+        sessionId,
+        targetFolder,
+        totalPlaylistCount: currentSegList.length,
+        clientPort,
+        baseTitle,
+        outName,
+        transcode,
+        segmentsOnly,
+        mergeScope,
+        keepSegments,
+        mapUrl: currentSegMapUrl || '',
+        playlistUrl: currentSegPlaylistUrl || currentSegItem.url,
+        slice,
+        item: {
+          url: currentSegItem.url,
+          referer: currentSegItem.referer || currentSegItem.pageUrl || '',
+          pageUrl: currentSegItem.pageUrl || '',
+          userAgent: currentSegItem.userAgent || navigator.userAgent,
+          cookie: currentSegItem.cookie || ''
         }
       }
-
-      const keyCache = new Map();
-      for (const seg of slice) {
-        if (seg.key && seg.key.method === 'AES-128' && seg.key.keyUrl && !keyCache.has(seg.key.keyUrl)) {
-          progText.textContent = '正在拉取 AES-128 解密密钥...';
-          const kr = await fetch(seg.key.keyUrl, { credentials: 'omit' });
-          if (!kr.ok) throw new Error('无法拉取 AES-128 密钥');
-          keyCache.set(seg.key.keyUrl, await kr.arrayBuffer());
-        }
+    }, (res) => {
+      if (chrome.runtime.lastError || !res || !res.success) {
+        segDownloading = false;
+        btnRun.disabled = false;
+        const errMsg = (chrome.runtime.lastError && chrome.runtime.lastError.message) || (res && res.error) || '后台服务启动失败';
+        progText.textContent = `❌ 错误: ${errMsg}`;
+      } else if (res.state) {
+        applySegmentJobStateToUI(res.state);
       }
-
-      // 2. 并发拉取分片 -> 解密 -> 直传本地会话目录 (或离线时内存收集)
-      let done = 0;
-      let nextCursor = 0;
-      const offlineChunks = serverOnline ? null : new Array(total);
-      const discGroups = {};
-
-      async function worker() {
-        while (!segDownloadAborted) {
-          const i = nextCursor++;
-          if (i >= total) return;
-          const seg = slice[i];
-          discGroups[String(seg.index)] = seg.discGroup || 0;
-
-          let bytes = null;
-          for (let retry = 0; retry < 3; retry++) {
-            if (segDownloadAborted) return;
-            try {
-              const fOpts = { credentials: 'omit' };
-              if (seg.byteRange) {
-                fOpts.headers = { Range: `bytes=${seg.byteRange[0]}-${seg.byteRange[1]}` };
-              }
-              const r = await fetch(seg.url, fOpts);
-              if (r.ok) {
-                let raw = new Uint8Array(await r.arrayBuffer());
-                if (seg.byteRange && r.status === 200 && raw.length > seg.byteRange[1]) {
-                  raw = raw.subarray(seg.byteRange[0], seg.byteRange[1] + 1);
-                }
-                raw = unwrapMediaBytesJS(raw);
-                if (seg.key && seg.key.method === 'AES-128' && seg.key.keyUrl) {
-                  raw = await decryptAes128JS(raw, keyCache.get(seg.key.keyUrl), seg.key.iv, seg.seq);
-                }
-                bytes = raw;
-                break;
-              }
-            } catch (err) {}
-            await new Promise((r) => setTimeout(r, 600));
-          }
-          if (!bytes) throw new Error(`分片 #${seg.index} 下载失败`);
-
-          if (serverOnline) {
-            const up = await fetch(
-              `http://127.0.0.1:${clientPort}/api/segments/session/upload?session_id=${encodeURIComponent(sessionId)}&index=${seg.index}&is_init=0`,
-              { method: 'POST', body: bytes }
-            );
-            if (!up.ok) throw new Error(`本地写入分片 #${seg.index} 失败`);
-          } else {
-            offlineChunks[i] = bytes;
-          }
-
-          done++;
-          const pct = Math.round((done / total) * (serverOnline ? 88 : 96));
-          progBar.style.width = `${pct}%`;
-          progText.textContent = `浏览器下载分片中: ${done}/${total} (${pct}%)`;
-        }
-      }
-
-      const workers = [];
-      const concurrency = Math.min(4, total);
-      for (let w = 0; w < concurrency; w++) workers.push(worker());
-      await Promise.all(workers);
-
-      if (segDownloadAborted) {
-        progText.textContent = '已取消分片下载';
-        return;
-      }
-
-      // 3. 本地合成转码为完整 MP4
-      if (serverOnline) {
-        progBar.style.width = '92%';
-        progText.textContent = `分片拉取完毕，正在本地调用 FFmpeg ${transcode ? '转码' : '封装'}合成为完整 MP4...`;
-        const expectedDur = slice.reduce((acc, s) => acc + (s.duration || 0), 0);
-        const mRes = await fetch(`http://127.0.0.1:${clientPort}/api/segments/session/merge`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            session_id: sessionId,
-            output_name: outName,
-            transcode,
-            keep_segments: keepSegments,
-            disc_groups: discGroups,
-            expected_duration: expectedDur
-          })
-        });
-        const mData = await mRes.json();
-        if (!mRes.ok || !mData.success) {
-          throw new Error(mData.error || '本地 FFmpeg 合成失败');
-        }
-        progBar.style.width = '100%';
-        progText.textContent = `✅ 合成完成: ${mData.filename} (${mData.duration_str || ''} · ${mData.size_formatted || ''})`;
-        showToast(`✅ 本地合成 MP4 成功: ${mData.filename}`);
-      } else {
-        // 离线兜底：浏览器端直接二进制拼装并导出保存
-        progText.textContent = '客户端离线，正在浏览器内拼装流文件导出...';
-        const parts = initBuf ? [initBuf, ...offlineChunks] : offlineChunks;
-        const ext = initBuf ? 'mp4' : 'ts';
-        const blob = new Blob(parts, { type: initBuf ? 'video/mp4' : 'video/mp2t' });
-        const blobUrl = URL.createObjectURL(blob);
-        if (chrome.downloads && chrome.downloads.download) {
-          chrome.downloads.download({ url: blobUrl, filename: `${outName}.${ext}`, saveAs: true });
-        } else {
-          const a = document.createElement('a');
-          a.href = blobUrl;
-          a.download = `${outName}.${ext}`;
-          a.click();
-        }
-        progBar.style.width = '100%';
-        progText.textContent = `✅ 浏览器已导出 ${outName}.${ext}（启动星流客户端可自动转码为标准 MP4）`;
-      }
-    } catch (e) {
-      progText.textContent = `❌ 错误: ${e.message || e}`;
-    } finally {
-      segDownloading = false;
-      btnRun.disabled = false;
-    }
+    });
   }
 })();

@@ -9,7 +9,7 @@ import struct
 import sys
 import tempfile
 import zlib
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QPalette, QColor
 from catcatch_app.core.config import config
 
 
@@ -186,150 +186,182 @@ def get_css_font_stack():
 THEMES = {
     "dark": {
         "id": "dark",
-        "name": "暗黑曜石 (经典深色)",
-        "icon_color": "#3875f6",
-        "bg_main": "#0b0f19",
-        "bg_panel": "#111827",
-        "bg_tree": "#0e1422",
-        "bg_card": "#162033",
-        "bg_alt_row": "#0f1626",
-        "bg_hover": "#1e293b",
-        "bg_selected": "#1e40af",
+        "name": "深海曜石 (护眼深色)",
+        "icon_color": "#3b82f6",
+        "bg_main": "#0e131d",
+        "bg_panel": "#151c2b",
+        "bg_tree": "#111725",
+        "bg_card": "#1b2436",
+        "bg_alt_row": "#121826",
+        "bg_hover": "#232f46",
+        "bg_selected": "#1d4ed8",
         "selected_text": "#ffffff",
-        "border": "#28354d",
-        "border_subtle": "#182235",
+        "border": "#2d3b54",
+        "border_subtle": "#1b2436",
         "border_focus": "#38bdf8",
-        "accent": "#2563eb",
-        "accent_hover": "#3b82f6",
+        "accent": "#3b82f6",
+        "accent_hover": "#60a5fa",
         "accent_text": "#ffffff",
         "accent_gradient_end": "#38bdf8",
-        "text": "#f8fafc",
+        "text": "#f1f5f9",
         "text_secondary": "#cbd5e1",
         "text_muted": "#94a3b8",
         "header_text": "#cbd5e1",
-        "progress_bg": "#111827",
+        "progress_bg": "#151c2b",
         "progress_text": "#ffffff",
-        "scroll_handle": "#2b3852",
-        "scroll_handle_hover": "#475569",
+        "scroll_handle": "#31415c",
+        "scroll_handle_hover": "#4b6288",
         "is_light": False,
     },
     "midnight": {
         "id": "midnight",
-        "name": "暗夜星河 (极客紫夜)",
-        "icon_color": "#a855f7",
-        "bg_main": "#0c0916",
-        "bg_panel": "#161128",
-        "bg_tree": "#110d20",
-        "bg_card": "#1c1636",
-        "bg_alt_row": "#110e20",
-        "bg_hover": "#2d2354",
-        "bg_selected": "#5b21b6",
+        "name": "星云靛蓝 (柔和冷紫)",
+        "icon_color": "#8b5cf6",
+        "bg_main": "#101220",
+        "bg_panel": "#17192e",
+        "bg_tree": "#131528",
+        "bg_card": "#1f223d",
+        "bg_alt_row": "#141629",
+        "bg_hover": "#2b2f54",
+        "bg_selected": "#6d28d9",
         "selected_text": "#ffffff",
-        "border": "#33295c",
-        "border_subtle": "#221b3d",
-        "border_focus": "#c084fc",
+        "border": "#363b66",
+        "border_subtle": "#222544",
+        "border_focus": "#a78bfa",
         "accent": "#8b5cf6",
         "accent_hover": "#a78bfa",
         "accent_text": "#ffffff",
         "accent_gradient_end": "#38bdf8",
-        "text": "#f8fafc",
-        "text_secondary": "#e2e8f0",
-        "text_muted": "#b4befe",
-        "header_text": "#ddd6fe",
-        "progress_bg": "#161128",
+        "text": "#f3f4f8",
+        "text_secondary": "#d6d9f0",
+        "text_muted": "#9da4d0",
+        "header_text": "#d6d9f0",
+        "progress_bg": "#17192e",
         "progress_text": "#ffffff",
-        "scroll_handle": "#33295c",
-        "scroll_handle_hover": "#4c3d85",
+        "scroll_handle": "#363b66",
+        "scroll_handle_hover": "#4f5694",
         "is_light": False,
     },
     "emerald": {
         "id": "emerald",
-        "name": "青黛碧玉 (翠绿护眼)",
+        "name": "青黛松烟 (柔和森绿)",
         "icon_color": "#10b981",
-        "bg_main": "#06130e",
-        "bg_panel": "#0c2119",
-        "bg_tree": "#091a14",
-        "bg_card": "#112b22",
-        "bg_alt_row": "#0a1c15",
-        "bg_hover": "#183e31",
-        "bg_selected": "#065f46",
+        "bg_main": "#0b1512",
+        "bg_panel": "#11201b",
+        "bg_tree": "#0d1a16",
+        "bg_card": "#172b24",
+        "bg_alt_row": "#0e1c17",
+        "bg_hover": "#1f3a31",
+        "bg_selected": "#047857",
         "selected_text": "#ecfdf5",
-        "border": "#1e4738",
-        "border_subtle": "#133026",
+        "border": "#26473b",
+        "border_subtle": "#152b23",
         "border_focus": "#34d399",
-        "accent": "#059669",
-        "accent_hover": "#10b981",
+        "accent": "#10b981",
+        "accent_hover": "#34d399",
         "accent_text": "#ffffff",
         "accent_gradient_end": "#34d399",
-        "text": "#f0fdf4",
-        "text_secondary": "#bbf7d0",
-        "text_muted": "#86efac",
+        "text": "#ecfdf5",
+        "text_secondary": "#bae6d0",
+        "text_muted": "#7bb69e",
         "header_text": "#a7f3d0",
-        "progress_bg": "#0c2119",
+        "progress_bg": "#11201b",
         "progress_text": "#ffffff",
-        "scroll_handle": "#1e4738",
-        "scroll_handle_hover": "#2c6651",
+        "scroll_handle": "#26473b",
+        "scroll_handle_hover": "#366655",
         "is_light": False,
     },
     "cyberpunk": {
         "id": "cyberpunk",
-        "name": "赛博暗金 (琥珀暖金)",
+        "name": "钛金琥珀 (温润暗金)",
         "icon_color": "#f59e0b",
-        "bg_main": "#120e07",
-        "bg_panel": "#1f170b",
-        "bg_tree": "#181209",
-        "bg_card": "#291e0e",
-        "bg_alt_row": "#171209",
-        "bg_hover": "#3d2c14",
-        "bg_selected": "#92400e",
-        "selected_text": "#fefce8",
-        "border": "#4a3517",
-        "border_subtle": "#2e210e",
+        "bg_main": "#14120f",
+        "bg_panel": "#1d1a15",
+        "bg_tree": "#171511",
+        "bg_card": "#26221b",
+        "bg_alt_row": "#181511",
+        "bg_hover": "#363026",
+        "bg_selected": "#b45309",
+        "selected_text": "#fffbeb",
+        "border": "#423a2d",
+        "border_subtle": "#29241b",
         "border_focus": "#fbbf24",
-        "accent": "#d97706",
-        "accent_hover": "#f59e0b",
-        "accent_text": "#ffffff",
+        "accent": "#f59e0b",
+        "accent_hover": "#fbbf24",
+        "accent_text": "#1c1917",
         "accent_gradient_end": "#fbbf24",
-        "text": "#fefce8",
-        "text_secondary": "#fde68a",
-        "text_muted": "#d6b672",
-        "header_text": "#fcd34d",
-        "progress_bg": "#1f170b",
+        "text": "#faf6ee",
+        "text_secondary": "#e6d8be",
+        "text_muted": "#b5a58b",
+        "header_text": "#f3dfb8",
+        "progress_bg": "#1d1a15",
         "progress_text": "#ffffff",
-        "scroll_handle": "#4a3517",
-        "scroll_handle_hover": "#6b4d21",
+        "scroll_handle": "#423a2d",
+        "scroll_handle_hover": "#5e5240",
         "is_light": False,
     },
     "light": {
         "id": "light",
-        "name": "皓月晨曦 (纯净浅色)",
+        "name": "晨雾浅瓷 (护眼浅色)",
         "icon_color": "#2563eb",
-        "bg_main": "#f4f7fb",
-        "bg_panel": "#ffffff",
-        "bg_tree": "#edf2f8",
+        "bg_main": "#eef2f7",
+        "bg_panel": "#f8fafc",
+        "bg_tree": "#e5ebf3",
         "bg_card": "#ffffff",
-        "bg_alt_row": "#f8fafc",
-        "bg_hover": "#e2e8f0",
+        "bg_alt_row": "#f4f7fb",
+        "bg_hover": "#dce4f0",
         "bg_selected": "#dbeafe",
-        "selected_text": "#0f172a",
-        "border": "#cbd5e1",
+        "selected_text": "#1e3a8a",
+        "border": "#cdd7e6",
         "border_subtle": "#e2e8f0",
         "border_focus": "#2563eb",
         "accent": "#2563eb",
         "accent_hover": "#1d4ed8",
         "accent_text": "#ffffff",
         "accent_gradient_end": "#60a5fa",
-        "text": "#0f172a",
-        "text_secondary": "#334155",
+        "text": "#1e293b",
+        "text_secondary": "#475569",
         "text_muted": "#64748b",
         "header_text": "#475569",
-        "progress_bg": "#e2e8f0",
-        "progress_text": "#0f172a",
+        "progress_bg": "#dce4f0",
+        "progress_text": "#1e293b",
         "scroll_handle": "#94a3b8",
         "scroll_handle_hover": "#64748b",
         "is_light": True,
     }
 }
+
+
+def build_qt_palette(theme_key=None):
+    """生成完整 QPalette（显式包含 PlaceholderText，彻底消除深色输入框黑字占位符问题）"""
+    if theme_key is None:
+        theme_key = config.get("theme", "dark")
+    t = THEMES.get(theme_key, THEMES["dark"])
+    pal = QPalette()
+    bg_main = QColor(t["bg_main"])
+    bg_card = QColor(t["bg_card"])
+    bg_panel = QColor(t["bg_panel"])
+    fg_text = QColor(t["text"])
+    fg_muted = QColor(t["text_muted"])
+    sel_bg = QColor(t["bg_selected"])
+    sel_fg = QColor(t["selected_text"])
+
+    for grp in (QPalette.Active, QPalette.Inactive, QPalette.Disabled):
+        text_col = fg_muted if grp == QPalette.Disabled else fg_text
+        pal.setColor(grp, QPalette.Window, bg_main)
+        pal.setColor(grp, QPalette.WindowText, text_col)
+        pal.setColor(grp, QPalette.Base, bg_card)
+        pal.setColor(grp, QPalette.AlternateBase, QColor(t["bg_alt_row"]))
+        pal.setColor(grp, QPalette.ToolTipBase, bg_panel)
+        pal.setColor(grp, QPalette.ToolTipText, fg_text)
+        pal.setColor(grp, QPalette.Text, text_col)
+        pal.setColor(grp, QPalette.Button, bg_card)
+        pal.setColor(grp, QPalette.ButtonText, text_col)
+        pal.setColor(grp, QPalette.Highlight, sel_bg)
+        pal.setColor(grp, QPalette.HighlightedText, sel_fg)
+        if hasattr(QPalette, "PlaceholderText"):
+            pal.setColor(grp, QPalette.PlaceholderText, fg_muted)
+    return pal
 
 
 def get_current_theme():
@@ -625,9 +657,10 @@ QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QComboBox {{
 QLineEdit#toolbarSearchEdit {{
     border-radius: 15px;
     padding: 5px 12px;
-    font-size: 12px;
-    background-color: {bg_tree_css};
+    font-size: 12.5px;
+    background-color: {bg_card_css};
     color: {t["text"]};
+    border: 1px solid {t["border"]};
 }}
 
 QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus {{

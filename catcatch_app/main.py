@@ -22,7 +22,7 @@ from catcatch_app.core.server import local_server
 from catcatch_app.core.task_manager import task_manager
 from catcatch_app.ui.main_window import MainWindow
 from catcatch_app.ui.icons import get_app_icon
-from catcatch_app.ui.styles import get_standard_font
+from catcatch_app.ui.styles import get_standard_font, build_qt_palette
 
 
 def main():
@@ -38,7 +38,9 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     app.setFont(get_standard_font(9))
+    app.setPalette(build_qt_palette())
     install_qt_translator(app, get_current_language())
     app.setApplicationName(t("app_title"))
     app.setOrganizationName("StarStream")

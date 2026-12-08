@@ -1058,84 +1058,182 @@ body {
   font-size: 13px;
 }
 
-/* 分片下载与区间合成转码 MP4 模态样式 */
+/* 分片下载与区间合成转码 MP4 模态样式 (全面重构：清晰垂直排版，绝不挤压截断) */
 .seg-modal-card {
-  max-height: 560px;
+  width: 100%;
+  max-width: 424px;
+  max-height: 552px;
   display: flex;
   flex-direction: column;
+  background-color: #111827;
+  border: 1px solid #2b3952;
+  box-sizing: border-box;
+}
+.seg-modal-card .modal-header {
+  flex-shrink: 0;
+  padding: 10px 14px;
+  background: #161f30;
+  border-bottom: 1px solid #26334a;
 }
 .seg-modal-body {
-  padding: 10px 12px;
+  padding: 10px 12px 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  background-color: var(--bg-card);
+  background-color: #0e1421;
   overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
 }
-.seg-range-panel, .seg-options-box {
-  background: rgba(15, 23, 42, 0.72);
-  border: 1px solid var(--border-color);
+.seg-head-box {
+  background: #151e30;
+  border: 1px solid #28364e;
   border-radius: 8px;
   padding: 8px 10px;
+}
+.seg-title-txt {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #60a5fa;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.seg-meta-txt {
+  font-size: 11px;
+  color: #94a3b8;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.seg-range-panel, .seg-options-box {
+  background: #141c2c;
+  border: 1px solid #26344b;
+  border-radius: 8px;
+  padding: 9px 10px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
+  box-sizing: border-box;
 }
 .seg-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   font-size: 11.5px;
+  min-width: 0;
 }
 .seg-lbl {
-  color: var(--text-muted);
-  min-width: 56px;
+  color: #94a3b8;
+  width: 54px;
   flex-shrink: 0;
-}
-.seg-num-input {
-  width: 68px;
-  background: #0b1120;
-  border: 1px solid var(--border-color);
-  border-radius: 5px;
-  color: var(--text-main);
   font-size: 11.5px;
-  padding: 3px 6px;
-  outline: none;
 }
-.seg-time-input {
-  width: 74px;
-  background: #0b1120;
-  border: 1px solid var(--border-color);
-  border-radius: 5px;
-  color: var(--text-main);
+.seg-ctrl {
+  flex: 1;
+  min-width: 0;
+  background: #0b111e;
+  border: 1px solid #2c3b54;
+  color: #f1f5f9;
+  border-radius: 6px;
+  padding: 5px 8px;
   font-size: 11.5px;
-  padding: 3px 6px;
+  box-sizing: border-box;
+}
+.seg-inline-pair {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+.seg-num-input, .seg-time-input {
+  flex: 1;
+  min-width: 0;
+  max-width: 82px;
+  background: #0b111e;
+  border: 1px solid #2c3b54;
+  border-radius: 6px;
+  color: #f1f5f9;
+  font-size: 11.5px;
+  padding: 4px 7px;
   outline: none;
   text-align: center;
+  box-sizing: border-box;
 }
-.seg-num-input:focus, .seg-time-input:focus {
-  border-color: var(--accent-cyan);
+.seg-num-input:focus, .seg-time-input:focus, .seg-ctrl:focus {
+  border-color: #3b82f6;
 }
 .seg-sep {
-  color: var(--text-muted);
+  color: #64748b;
+  flex-shrink: 0;
 }
 .seg-count-tag {
   margin-left: auto;
   font-size: 11px;
   color: #38bdf8;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .seg-presets {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   flex-wrap: wrap;
+  padding-top: 2px;
+}
+.seg-list-toggle {
+  margin-left: auto;
+  color: #60a5fa;
+  border-color: rgba(59, 130, 246, 0.35);
+}
+.seg-missing-banner {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  color: #fbbf24;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  word-break: break-all;
+}
+.seg-missing-banner:hover {
+  background: rgba(245, 158, 11, 0.2);
+}
+.seg-name-preview {
+  font-size: 11px;
+  color: #38bdf8;
+  padding-left: 62px;
+  margin-top: -3px;
+  line-height: 1.35;
+  word-break: break-all;
+}
+.seg-chk-row {
+  padding-top: 1px;
+}
+.seg-opt-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  color: #cbd5e1;
+  font-size: 11.5px;
+}
+.seg-opt-check input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: #3b82f6;
+  margin: 0;
+  cursor: pointer;
 }
 .seg-list-box {
-  max-height: 120px;
+  max-height: 115px;
   overflow-y: auto;
-  background: #0b1120;
-  border: 1px solid var(--border-color);
+  background: #0b111e;
+  border: 1px solid #26344b;
   border-radius: 8px;
   padding: 5px;
   display: flex;
@@ -1147,18 +1245,18 @@ body {
   align-items: center;
   gap: 6px;
   font-size: 11px;
-  padding: 3px 6px;
+  padding: 4px 6px;
   border-radius: 4px;
   background: rgba(30, 41, 59, 0.35);
   color: #cbd5e1;
   cursor: pointer;
 }
 .seg-item-row.in-range {
-  background: rgba(56, 189, 248, 0.14);
-  border-left: 2px solid #38bdf8;
+  background: rgba(59, 130, 246, 0.16);
+  border-left: 2px solid #3b82f6;
 }
 .seg-item-idx {
-  color: #38bdf8;
+  color: #60a5fa;
   font-weight: 600;
   min-width: 34px;
 }
@@ -1170,12 +1268,12 @@ body {
   color: #94a3b8;
 }
 .seg-item-dur {
-  color: #a1a1aa;
+  color: #94a3b8;
   flex-shrink: 0;
 }
 .seg-progress-box {
-  background: rgba(15, 23, 42, 0.85);
-  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: #141c2c;
+  border: 1px solid rgba(59, 130, 246, 0.42);
   border-radius: 8px;
   padding: 7px 10px;
   display: flex;
@@ -1186,8 +1284,14 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 11px;
   color: #e2e8f0;
+}
+.seg-cancel-btn {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.35);
+  flex-shrink: 0;
 }
 .seg-prog-track {
   width: 100%;
@@ -1198,12 +1302,22 @@ body {
 }
 .seg-prog-fill {
   height: 100%;
-  background: linear-gradient(90deg, #38bdf8, #8b5cf6);
+  background: linear-gradient(90deg, #3b82f6, #38bdf8);
   transition: width 0.2s;
 }
 .seg-actions-footer {
   display: flex;
   gap: 8px;
+  padding-top: 2px;
+}
+.seg-action-btn {
+  flex: 1;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  border-radius: 7px;
+  text-align: center;
 }
 .frag-merge-btn {
   background: rgba(37, 99, 235, 0.25);

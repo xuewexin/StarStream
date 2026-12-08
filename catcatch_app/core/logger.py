@@ -223,6 +223,15 @@ def record_download_error(task_data, raw_error="", log_lines=None):
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
 
     diag_title, diag_hint = diagnose_error(log_lines, raw_error, url)
+    miss_str = task_data.get("missing_segments_str") or ""
+    if miss_str:
+        tmp_dir_name = os.path.basename(str(task_data.get("tmp_dir") or ""))
+        diag_hint = (
+            f"{diag_hint}\n\n"
+            f"📌 缺失分片区间: {miss_str}\n"
+            f"📂 已保留缓存分片目录: {tmp_dir_name or 'Temp_Segments'}\n"
+            f"💡 可直接在浏览器扩展「分片抓取与区间合并」面板选择该目录并仅补下上述区间，自动结合历史分片封装完整 MP4！"
+        )
 
     # 1. 写入单任务独立日志 Logs/task_{task_id}.log
     task_log_file = os.path.join(LOGS_DIR, f"task_{task_id}.log")

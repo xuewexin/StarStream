@@ -436,6 +436,7 @@ class TaskManager(QObject):
             "url": url,
             "audio_url": audio_url,
             "title": raw_title,
+            "base_title": (task_info.get("base_title") or "").strip(),
             "resolution": res_formatted,
             "duration": dur_formatted,
             "media_type": media_type,
@@ -455,6 +456,10 @@ class TaskManager(QObject):
             "segment_start": seg_start,
             "segment_end": seg_end,
             "transcode_mp4": bool(task_info.get("transcode_mp4", False)),
+            "segments_only": bool(task_info.get("segments_only", False)),
+            "auto_merge": bool(task_info.get("auto_merge", True)),
+            "merge_scope": (task_info.get("merge_scope") or "with_existing").strip(),
+            "target_folder": (task_info.get("target_folder") or "").strip(),
             "status": "error" if is_blob else ("waiting" if auto_start else "paused"),
             "progress": 0.0,
             "speed": "失败" if is_blob else "",
@@ -733,6 +738,25 @@ class TaskManager(QObject):
             final_status = task.get("status", "paused")
             try:
                 if success:
+                    is_seg_only_dir = bool(output_path and os.path.isdir(output_path))
+                    if is_seg_only_dir:
+                        with self._lock:
+                            if self._active_workers.get(task_id) is not cur_w:
+                                need_schedule = False
+                                return
+                            task["status"] = "completed"
+                            task["progress"] = 100.0
+                            task["speed"] = "分片已就绪"
+                            task["eta"] = "--"
+                            task["output_file"] = output_path
+                            task["error_msg"] = ""
+                            task["error_reason"] = ""
+                            task["error_hint"] = ""
+                            self._active_workers.pop(task_id, None)
+                            final_status = "completed"
+                        self.task_completed.emit(task_id, output_path)
+                        return
+
                     if not output_path or not os.path.exists(output_path) or os.path.getsize(output_path) <= 0:
                         found_fallback = _find_completed_output_on_disk(task)
                         if found_fallback and os.path.exists(found_fallback) and os.path.getsize(found_fallback) > 0:
@@ -794,40 +818,44 @@ class TaskManager(QObject):
                             self.task_updated.emit(task_id, dict(task))
 
                             def _on_enh_done(enh_ok, _enh_msg):
-                                if enh_ok and os.path.exists(hd_out) and os.path.getsize(hd_out) > 4096:
-                                    mi = {}
-                                    orig_mi = {}
-                                    try:
-                                        sz_hd = os.path.getsize(hd_out)
-                                        mi = probe_media_info(hd_out)
-                                        orig_mi = probe_media_info(output_path)
-                                    except Exception:
-                                        sz_hd = 0
-                                    hd_dur = float(mi.get("duration") or 0)
-                                    orig_dur = float(orig_mi.get("duration") or 0)
-                                    if orig_dur > 10.0 and (hd_dur <= 0 or hd_dur < orig_dur * 0.9):
+                                try:
+                                    if enh_ok and os.path.exists(hd_out) and os.path.getsize(hd_out) > 4096:
+                                        mi = {}
+                                        orig_mi = {}
                                         try:
-                                            os.remove(hd_out)
+                                            sz_hd = os.path.getsize(hd_out)
+                                            mi = probe_media_info(hd_out)
+                                            orig_mi = probe_media_info(output_path)
                                         except Exception:
-                                            pass
-                                    else:
-                                        with self._lock:
-                                            task["output_file"] = hd_out
-                                            if sz_hd > 0:
-                                                task["total_bytes"] = sz_hd
-                                                task["downloaded_bytes"] = sz_hd
-                                            if mi.get("resolution") and mi.get("resolution") != "未知":
-                                                task["resolution"] = format_resolution(mi.get("resolution"))
-                                        # 增强成功后清理未增强原文件，避免 Downloads 目录同时保留两份视频
-                                        try:
-                                            if output_path and os.path.exists(output_path) and os.path.abspath(hd_out) != os.path.abspath(output_path):
-                                                os.remove(output_path)
-                                        except Exception:
-                                            pass
-                                with self._lock:
-                                    task["speed"] = "完成"
-                                self.save_tasks()
-                                self.task_completed.emit(task_id, task.get("output_file", output_path))
+                                            sz_hd = 0
+                                        hd_dur = float(mi.get("duration") or 0)
+                                        orig_dur = float(orig_mi.get("duration") or 0)
+                                        if orig_dur > 10.0 and (hd_dur <= 0 or hd_dur < orig_dur * 0.9):
+                                            try:
+                                                os.remove(hd_out)
+                                            except Exception:
+                                                pass
+                                        else:
+                                            with self._lock:
+                                                task["output_file"] = hd_out
+                                                if sz_hd > 0:
+                                                    task["total_bytes"] = sz_hd
+                                                    task["downloaded_bytes"] = sz_hd
+                                                if mi.get("resolution") and mi.get("resolution") != "未知":
+                                                    task["resolution"] = format_resolution(mi.get("resolution"))
+                                            # 增强成功后清理未增强原文件，避免 Downloads 目录同时保留两份视频
+                                            try:
+                                                if output_path and os.path.exists(output_path) and os.path.abspath(hd_out) != os.path.abspath(output_path):
+                                                    os.remove(output_path)
+                                            except Exception:
+                                                pass
+                                except Exception as ex_done:
+                                    print(f"[TaskManager] 画质增强收尾异常: {ex_done}")
+                                finally:
+                                    with self._lock:
+                                        task["speed"] = "完成"
+                                    self.save_tasks()
+                                    self.task_completed.emit(task_id, task.get("output_file", output_path))
 
                             if mode == "ai" and find_realesrgan_path():
                                 enhance_video_ai(output_path, hd_out, scale=scale, on_finished=_on_enh_done)

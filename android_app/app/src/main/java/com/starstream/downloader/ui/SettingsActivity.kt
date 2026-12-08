@@ -28,6 +28,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var tvThemeName: TextView
 
     private val uaOptions = listOf(
+        "native_android" to "本机默认(过CF)",
         "chrome_pc" to "Chrome 桌面",
         "chrome_mobile" to "Chrome 手机",
         "edge_pc" to "Edge 桌面",
@@ -361,8 +362,8 @@ class SettingsActivity : AppCompatActivity() {
 
         val tvFooter = findViewById<TextView>(R.id.tv_settings_footer)
         val curVer = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.3.3"
-        } catch (_: Exception) { "3.3.3" }
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.3.4"
+        } catch (_: Exception) { "3.3.4" }
         tvFooter.text = "星流媒体嗅探与下载器 (StarStream Pro) Android v$curVer\n作者: xuewexin · github.com/xuewexin/StarStream\n内置 FFmpeg 无损混流 · 全站音画合一 · 自定义嗅探扩展名"
 
         findViewById<Button>(R.id.btn_replay_guide).setOnClickListener {

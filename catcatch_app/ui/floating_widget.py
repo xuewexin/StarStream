@@ -9,6 +9,7 @@ CatCatch Downloader - Advanced Vendor-Grade Floating Desktop Widget (大厂级�
 支持全量缩放调节 (80% ~ 150%)、拖拽移动、拖拽网址直连下载、全局置顶切换
 支持单击弹出极速任务监控微面板与快捷文件格式转换工具中心
 """
+import ctypes
 import math
 import os
 import random
@@ -27,6 +28,46 @@ from catcatch_app.core.config import config
 from catcatch_app.core.task_manager import task_manager
 from catcatch_app.ui.icons import get_icon, get_app_icon
 from catcatch_app.core.i18n import t
+
+
+def _sync_win32_hidden_state(widget, is_hidden: bool):
+    """在 Windows 平台彻底同步隐藏/穿透状态，杜绝 WA_TranslucentBackground + Qt.Tool 隐藏后幽灵捕获鼠标点击"""
+    if os.name != "nt":
+        return
+    try:
+        if not widget.testAttribute(Qt.WA_WState_Created):
+            return
+        wid = widget.internalWinId()
+        if not wid:
+            return
+        hwnd = int(wid)
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_TRANSPARENT = 0x00000020
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SWP_HIDEWINDOW = 0x0080
+        SWP_FRAMECHANGED = 0x0020
+
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        if is_hidden:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TRANSPARENT)
+            user32.ShowWindow(hwnd, 0)  # SW_HIDE
+            user32.SetWindowPos(
+                hwnd, 0, 0, 0, 0, 0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED
+            )
+        else:
+            if ex_style & WS_EX_TRANSPARENT:
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style & ~WS_EX_TRANSPARENT)
+                user32.SetWindowPos(
+                    hwnd, 0, 0, 0, 0, 0,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED
+                )
+    except Exception:
+        pass
 
 
 class FloatingDashboardPanel(QWidget):
@@ -52,14 +93,21 @@ class FloatingDashboardPanel(QWidget):
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(self.refresh_data)
-        self._refresh_timer.start(1000)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setEnabled(False)
 
     def hideEvent(self, event):
         if hasattr(self, "_refresh_timer") and self._refresh_timer.isActive():
             self._refresh_timer.stop()
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setEnabled(False)
+        _sync_win32_hidden_state(self, True)
         super().hideEvent(event)
 
     def showEvent(self, event):
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+        self.setEnabled(True)
+        _sync_win32_hidden_state(self, False)
         if hasattr(self, "_refresh_timer") and not self._refresh_timer.isActive():
             self._refresh_timer.start(1000)
         super().showEvent(event)
@@ -526,10 +574,11 @@ class FloatingWidget(QWidget):
         self._update_widget_size()
         self._restore_position()
 
-        # 高平滑度轻量定时动画 (约 30 FPS)
+        # 高平滑度轻量定时动画 (约 30 FPS，仅在显示时运行)
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._on_anim_tick)
-        self._anim_timer.start(33)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setEnabled(False)
 
     def _load_custom_pixmap(self):
         if self.custom_image_path and os.path.exists(self.custom_image_path):
@@ -582,11 +631,30 @@ class FloatingWidget(QWidget):
     def hideEvent(self, event):
         if hasattr(self, "_anim_timer") and self._anim_timer.isActive():
             self._anim_timer.stop()
-        if hasattr(self, "_dashboard") and self._dashboard.isVisible():
-            self._dashboard.hide()
+        self._is_dragging = False
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setEnabled(False)
+        self.setAcceptDrops(False)
+        try:
+            self.setMask(QRegion(-100, -100, 1, 1))
+        except Exception:
+            pass
+        if hasattr(self, "_dashboard"):
+            try:
+                self._dashboard.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                self._dashboard.setEnabled(False)
+                self._dashboard.hide()
+                _sync_win32_hidden_state(self._dashboard, True)
+            except Exception:
+                pass
+        _sync_win32_hidden_state(self, True)
         super().hideEvent(event)
 
     def showEvent(self, event):
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+        self.setEnabled(True)
+        self.setAcceptDrops(True)
+        _sync_win32_hidden_state(self, False)
         if hasattr(self, "_anim_timer") and not self._anim_timer.isActive():
             self._anim_timer.start(33)
         self._update_widget_mask()
@@ -1022,6 +1090,9 @@ class FloatingWidget(QWidget):
 
     # --- 鼠标拖拽移动与微面板弹出交互 ---
     def mousePressEvent(self, event):
+        if not self.isVisible() or not self.isEnabled():
+            event.ignore()
+            return
         if event.button() == Qt.LeftButton:
             self._press_global_pos = event.globalPos()
             self._drag_pos = event.globalPos() - self.frameGeometry().topLeft()
@@ -1029,6 +1100,9 @@ class FloatingWidget(QWidget):
             event.accept()
 
     def mouseMoveEvent(self, event):
+        if not self.isVisible() or not self.isEnabled():
+            event.ignore()
+            return
         if event.buttons() == Qt.LeftButton:
             if (event.globalPos() - self._press_global_pos).manhattanLength() > 5:
                 self._is_dragging = True
@@ -1039,6 +1113,9 @@ class FloatingWidget(QWidget):
                 event.accept()
 
     def mouseReleaseEvent(self, event):
+        if not self.isVisible() or not self.isEnabled():
+            event.ignore()
+            return
         if event.button() == Qt.LeftButton:
             if not self._is_dragging:
                 # 纯粹单击: 切换展开/关闭监控与快捷工具面板
@@ -1049,12 +1126,19 @@ class FloatingWidget(QWidget):
                 config.set("floating_widget_y", self.y())
 
     def mouseDoubleClickEvent(self, event):
+        if not self.isVisible() or not self.isEnabled():
+            event.ignore()
+            return
         if event.button() == Qt.LeftButton:
             # 双击悬浮球同样仅控制悬浮快捷面板，不主动弹出主程序窗口
             self._toggle_dashboard()
 
     def _toggle_dashboard(self):
         try:
+            if not self.isVisible() or not self.isEnabled():
+                if hasattr(self, "_dashboard"):
+                    self._dashboard.hide()
+                return
             if self._dashboard.isVisible():
                 self._dashboard.hide()
             else:
@@ -1084,6 +1168,9 @@ class FloatingWidget(QWidget):
         self._dashboard.move(target_x, target_y)
 
     def contextMenuEvent(self, event):
+        if not self.isVisible() or not self.isEnabled():
+            event.ignore()
+            return
         menu = QMenu(self)
 
         # 皮肤形象切换子菜单
@@ -1166,9 +1253,15 @@ class FloatingWidget(QWidget):
         self.update()
 
     def _action_close_floating(self):
-        self.hide()
-        if hasattr(self, "_dashboard") and self._dashboard.isVisible():
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setEnabled(False)
+        if hasattr(self, "_dashboard"):
+            self._dashboard.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self._dashboard.setEnabled(False)
             self._dashboard.hide()
+            _sync_win32_hidden_state(self._dashboard, True)
+        self.hide()
+        _sync_win32_hidden_state(self, True)
         config.set("show_floating_widget", False)
 
     def _set_skin(self, skin_name):
@@ -1217,12 +1310,18 @@ class FloatingWidget(QWidget):
 
     # --- 拖拽 URL 一键下载 ---
     def dragEnterEvent(self, event):
+        if not self.isVisible() or not self.isEnabled():
+            event.ignore()
+            return
         if event.mimeData().hasText():
             text = event.mimeData().text().strip()
             if text.startswith("http://") or text.startswith("https://"):
                 event.acceptProposedAction()
 
     def dropEvent(self, event):
+        if not self.isVisible() or not self.isEnabled():
+            event.ignore()
+            return
         url = event.mimeData().text().strip()
         if url.startswith("http://") or url.startswith("https://"):
             self.request_new_task_url.emit(url)

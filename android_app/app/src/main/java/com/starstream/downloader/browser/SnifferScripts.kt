@@ -320,10 +320,10 @@ object SnifferScripts {
                 const clean = absUrl.split('#')[0].toLowerCase();
                 const path = clean.split('?')[0];
                 if (window.__starstream_ignore_re && window.__starstream_ignore_re.test(path)) return;
-                if (/(init\.mp4|init\.m4s|\/bfs\/|bvc_preview|sprite|thumb\.(jpg|png|webp|gif)|cover\.(jpg|png|webp)|avatar)/i.test(clean)) return;
+                if (/(init\.mp4|init\.m4s|\/bfs\/|bvc_preview|sprite|storyboard|manifest\.json|thumb(?:nail)?\.(jpg|png|webp|gif)|cover\.(jpg|png|webp)|avatar)/i.test(clean)) return;
                 const matchedCustom = window.__starstream_ext_re && window.__starstream_ext_re.test(clean);
                 const matchedAudio = /\.(mp3|m4a|aac|flac|wav|ogg|opus)(\?|#|${'$'})|302\d{2}\.m4s|mime(?:_type)?=audio|\/ies-music\/|douyinstatic\.com.*\.(mp3|m4a)/i.test(clean);
-                const matchedPlatform = /(\/upgcxcode\/|playurl|douyinvod\.com|iesdouyin\.com|douyinstatic\.com|bytevcloudvod\.com|googlevideo\.com\/videoplayback|kwaicdn\.com|xhscdn\.com|\/api\/hls\/|302\d{2}\.m4s)/i.test(clean);
+                const matchedPlatform = /(\/upgcxcode\/|douyinvod\.com\/.*?(?:video|media|play|v\d)|bytevcloudvod\.com|googlevideo\.com\/videoplayback|\/api\/hls\/|302\d{2}\.m4s)/i.test(clean);
                 if (matchedCustom || matchedPlatform || matchedAudio || mediaType === 'm3u8' || mediaType === 'video') {
                   updateDomVideoMeta();
                   const isVid = !matchedAudio && (/\.(m3u8|mpd|mp4|m4s|flv|webm|mkv|mov|avi)(\?|#|${'$'})/i.test(clean) || matchedPlatform || mediaType === 'm3u8');
@@ -414,7 +414,7 @@ object SnifferScripts {
                     const norm = txt.replace(/\\\//g, '/').replace(/\\u002[fF]/g, '/').replace(/\\u0026/g, '&');
                     const urls = norm.match(/https?:\/\/[^"'<>\s\\`]+\.(?:m3u8|mpd|mp4|flv)(?:\?[^"'<>\s\\`]*)?/gi);
                     if (urls) {
-                      urls.slice(0, 10).forEach(function(u) { report(u, '', 0, '', null, ''); });
+                      urls.slice(0, 4).forEach(function(u) { report(u, '', 0, '', null, ''); });
                     }
                   });
                 } catch (e) {}
@@ -425,25 +425,25 @@ object SnifferScripts {
                 window.fetch = function(input, init) {
                   try {
                     const u = typeof input === 'string' ? input : (input && input.url);
-                    report(u, '', 0, '', null, '');
+                    if (u && window.__starstream_ext_re && window.__starstream_ext_re.test(u)) report(u, '', 0, '', null, '');
                   } catch (e) {}
                   const p = origFetch.apply(this, arguments);
                   p.then(function(res) {
                     try {
-                      if (!res || !res.headers) return;
+                      if (!res || !res.ok || !res.headers) return;
                       const ctype = (res.headers.get('content-type') || '').toLowerCase();
                       const fu = res.url || '';
                       if (ctype.includes('mpegurl') || ctype.includes('dash+xml') || ctype.startsWith('video/') || ctype.startsWith('audio/')) {
                         report(fu, ctype.includes('mpegurl') ? 'm3u8' : (ctype.startsWith('audio/') ? 'audio' : 'video'), 0, '', null, '');
-                      } else if (ctype.includes('json') || ctype.includes('text/plain')) {
+                      } else if (ctype.includes('text/plain') || (ctype.includes('json') && /(playurl|play_url|video_info|player|detail|stream|vod)/i.test(fu))) {
                         res.clone().text().then(function(txt) {
                           if (!txt || txt.length > 250000) return;
                           if (txt.trim().startsWith('#EXTM3U')) {
                             report(fu, 'm3u8', 0, '', null, '');
-                          } else {
+                          } else if (ctype.includes('json')) {
                             const norm = txt.replace(/\\\//g, '/').replace(/\\u002[fF]/g, '/').replace(/\\u0026/g, '&');
                             const m = norm.match(/https?:\/\/[^"'<>\s\\]+\.(?:m3u8|mpd|mp4|flv)(?:\?[^"'<>\s\\]*)?/gi);
-                            if (m) m.slice(0, 8).forEach(function(mu) { report(mu, '', 0, '', null, ''); });
+                            if (m) m.slice(0, 4).forEach(function(mu) { report(mu, '', 0, '', null, ''); });
                           }
                         }).catch(function() {});
                       }
@@ -455,7 +455,9 @@ object SnifferScripts {
               const origOpen = XMLHttpRequest.prototype.open;
               XMLHttpRequest.prototype.open = function(method, url) {
                 this.__ss_url = url;
-                try { report(url, '', 0, '', null, ''); } catch (e) {}
+                try {
+                  if (url && window.__starstream_ext_re && window.__starstream_ext_re.test(url)) report(url, '', 0, '', null, '');
+                } catch (e) {}
                 return origOpen.apply(this, arguments);
               };
               const origSend = XMLHttpRequest.prototype.send;

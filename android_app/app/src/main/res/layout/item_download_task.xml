@@ -18,7 +18,8 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginEnd="6dp"
-            android:buttonTint="@color/accent_cyan"
+            android:background="@null"
+            android:buttonTint="@null"
             android:minWidth="0dp"
             android:minHeight="0dp"
             android:visibility="gone" />

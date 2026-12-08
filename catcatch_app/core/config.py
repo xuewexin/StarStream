@@ -10,7 +10,7 @@ import uuid
 import re
 import urllib.request
 
-APP_VERSION = "v3.3.3"
+APP_VERSION = "v3.3.4"
 
 if getattr(sys, 'frozen', False):
     ROOT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -321,6 +321,17 @@ def detect_local_active_proxies(force_refresh=False):
             return {"id": pid, "name": f"{name} (在线)", "url": url, "port": port}
         except Exception:
             return None
+
+    sys_cand = detect_system_proxy()
+    if sys_cand:
+        try:
+            sp = normalize_proxy_url(sys_cand)
+            u_sp = urlparse(sp)
+            if u_sp.hostname in ("127.0.0.1", "localhost") and u_sp.port:
+                if not any(c[4] == u_sp.port for c in candidates):
+                    candidates.insert(0, ("sys_local", f"系统代理 ({u_sp.port})", sp, "127.0.0.1", int(u_sp.port)))
+        except Exception:
+            pass
 
     active = []
     with ThreadPoolExecutor(max_workers=len(candidates)) as pool:

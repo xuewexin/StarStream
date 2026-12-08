@@ -41,27 +41,30 @@
                     android:id="@+id/tv_toolbar_title"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="4dp"
                     android:layout_weight="1"
-                    android:text="星流下载器"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:singleLine="true"
+                    android:text="星流下载"
                     android:textColor="@color/text_primary"
-                    android:textSize="17.5sp"
+                    android:textSize="15.5sp"
                     android:textStyle="bold" />
 
                 <LinearLayout
                     android:id="@+id/btn_toolbar_browser"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="4dp"
                     android:background="@drawable/bg_input"
                     android:gravity="center"
                     android:orientation="horizontal"
-                    android:paddingHorizontal="10dp">
+                    android:paddingHorizontal="8dp">
 
                     <ImageView
-                        android:layout_width="15dp"
-                        android:layout_height="15dp"
-                        android:layout_marginEnd="5dp"
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
+                        android:layout_marginEnd="4dp"
                         android:contentDescription="浏览器"
                         android:src="@drawable/ic_browser"
                         app:tint="@color/accent_cyan" />
@@ -69,25 +72,26 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:singleLine="true"
                         android:text="浏览器"
                         android:textColor="@color/accent_cyan"
-                        android:textSize="12sp"
+                        android:textSize="11.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
 
                 <LinearLayout
                     android:id="@+id/btn_toolbar_parser"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
+                    android:layout_height="32dp"
                     android:layout_marginEnd="4dp"
                     android:background="@drawable/bg_input"
                     android:gravity="center"
                     android:orientation="horizontal"
-                    android:paddingHorizontal="10dp">
+                    android:paddingHorizontal="8dp">
 
                     <ImageView
-                        android:layout_width="15dp"
-                        android:layout_height="15dp"
+                        android:layout_width="14dp"
+                        android:layout_height="14dp"
                         android:layout_marginEnd="4dp"
                         android:contentDescription="解析"
                         android:src="@drawable/ic_bolt"
@@ -96,23 +100,25 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:singleLine="true"
                         android:text="解析"
                         android:textColor="@color/accent_purple"
-                        android:textSize="12sp"
+                        android:textSize="11.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
 
                 <TextView
                     android:id="@+id/btn_toolbar_select"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginEnd="4dp"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="2dp"
                     android:background="@drawable/bg_input"
                     android:gravity="center"
-                    android:paddingHorizontal="10dp"
+                    android:paddingHorizontal="8dp"
+                    android:singleLine="true"
                     android:text="多选"
                     android:textColor="@color/text_primary"
-                    android:textSize="12sp" />
+                    android:textSize="11.5sp" />
 
                 <ImageButton
                     android:id="@+id/btn_toolbar_more"

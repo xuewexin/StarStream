@@ -4,12 +4,20 @@
   if (window.__CATCATCH_INJECTED__) return;
   window.__CATCATCH_INJECTED__ = true;
 
-  // 1. 媒体核心正则定义
+  // 1. 媒体核心正则定义（严格对齐真实流媒体特征，避免误抓 HTML/JSON/图片/清单图标）
   const PLAYLIST_REGEX = /\.(m3u8|mpd)(\?|#|$)/i;
   const AUDIO_REGEX = /\.(mp3|m4a|aac|wav|ogg|flac|opus)(\?|#|$)|302\d{2}\.m4s|mime(?:_type)?=audio|\/ies-music\/|douyinstatic\.com.*\.(mp3|m4a)/i;
   const MEDIA_REGEX = /\.(m3u8|mpd|mp4|webm|flv|f4v|mkv|avi|mov|wmv|mp3|m4a|aac|wav|ogg|flac|opus)(\?|#|$)/i;
-  const SHORT_VIDEO_CDN_REGEX = /(douyinvod\.com|snssdk\.com|iesdouyin\.com|douyinstatic\.com|bilivideo\.(com|cn)|hdslb\.com|kwaicdn\.com|kwai\.net|xhscdn\.com|weibo\.com\/.*\.mp4)/i;
-  const STREAM_KEYWORD_REGEX = /((\.m3u8|\.mpd|\.flv|\.mp4|\.m4s|manifest|\/dash\/|\/hls\/|\/playlist|\/master)([\?&#\/]|$))|(\b(playurl|play_url|videoplayurl|getvideo|getstream)\b)/i;
+  const SHORT_VIDEO_CDN_REGEX = /(douyinvod\.com\/.*?(?:video|media|play|v\d)|bytevcloudvod\.com|bilivideo\.(com|cn)\/.*?\.(m4s|mp4|flv)|googlevideo\.com\/videoplayback)/i;
+  const STREAM_KEYWORD_REGEX = /((\.m3u8|\.mpd|\.flv|\.mp4|\.m4s|\/playlist\.m3u8|\/master\.m3u8)([\?&#\/]|$))/i;
+  const NOISE_MEDIA_URL_REGEX = /(\.(jpg|jpeg|png|webp|avif|gif|svg|ico|css|js|jsx|ts|tsx|json|xml|html|htm|php|asp|woff2?|ttf|eot|wasm|vtt|srt|ass)(\?|#|$))|(\/(manifest\.json|avatar|favicon|sprite|bvc_preview|storyboard|thumb(?:nail)?)\b)/i;
+
+  function isLikelyNoiseUrl(u) {
+    if (!u) return true;
+    const clean = String(u).split('#')[0];
+    if (PLAYLIST_REGEX.test(clean) || isBiliDashUrl(clean)) return false;
+    return NOISE_MEDIA_URL_REGEX.test(clean);
+  }
 
   function guessMediaType(url) {
     if (PLAYLIST_REGEX.test(url)) return 'm3u8';
@@ -249,7 +257,7 @@
     if (url.startsWith('blob:') || url.startsWith('data:') || url.startsWith('chrome:') || url.startsWith('javascript:')) {
       return;
     }
-    if (isFragment(url)) {
+    if (isFragment(url) || isLikelyNoiseUrl(url)) {
       return;
     }
 
@@ -384,7 +392,7 @@
       reqUrl = input.url;
     }
 
-    if (reqUrl && (MEDIA_REGEX.test(reqUrl) || SHORT_VIDEO_CDN_REGEX.test(reqUrl) || STREAM_KEYWORD_REGEX.test(reqUrl)) && !isFragment(reqUrl) && !reqUrl.startsWith('blob:')) {
+    if (reqUrl && MEDIA_REGEX.test(reqUrl) && !isLikelyNoiseUrl(reqUrl) && !isFragment(reqUrl) && !reqUrl.startsWith('blob:')) {
       notifyMedia({
         url: reqUrl,
         mediaType: guessMediaType(reqUrl),
@@ -395,10 +403,10 @@
     const p = origFetch.apply(this, arguments);
     p.then((res) => {
       try {
-        if (!res || !res.headers) return;
+        if (!res || !res.ok || !res.headers) return;
         const ctype = (res.headers.get('content-type') || '').toLowerCase();
         const finalUrl = res.url || reqUrl;
-        if (!finalUrl || finalUrl.startsWith('blob:') || isFragment(finalUrl)) return;
+        if (!finalUrl || finalUrl.startsWith('blob:') || isFragment(finalUrl) || isLikelyNoiseUrl(finalUrl)) return;
 
         if (ctype.includes('mpegurl') || ctype.includes('dash+xml') || ctype.startsWith('video/') || ctype.startsWith('audio/')) {
           notifyMedia({
@@ -407,18 +415,20 @@
             mimeType: ctype,
             sourceType: 'fetch_content_type'
           });
-        } else if (ctype.includes('json') || ctype.includes('javascript')) {
+        } else if (ctype.includes('json')) {
+          // 仅从明确的播放信息接口中提取媒体流，避免推荐列表 API 污染抓包列表
+          if (!/(playurl|play_url|video_info|player|detail|stream|vod)/i.test(finalUrl)) return;
           res.clone().text().then((text) => {
-            if (!text || text.length > 400000) return;
+            if (!text || text.length > 350000) return;
             const norm = text.replace(/\\\//g, '/').replace(/\\u002[fF]/g, '/').replace(/\\u0026/g, '&');
             const matches = norm.match(/https?:\/\/[^"'<>\s\\]+\.(?:m3u8|mpd|mp4|flv|webm)(?:\?[^"'<>\s\\]*)?/gi);
             if (matches) {
               const seenApi = new Set();
               for (const rawU of matches) {
-                if (seenApi.has(rawU) || isFragment(rawU)) continue;
+                if (seenApi.has(rawU) || isFragment(rawU) || isLikelyNoiseUrl(rawU) || seenApi.size >= 4) continue;
                 seenApi.add(rawU);
                 const idx = norm.indexOf(rawU);
-                const near = norm.slice(Math.max(0, idx - 360), Math.min(norm.length, idx + 360));
+                const near = norm.slice(Math.max(0, idx - 320), Math.min(norm.length, idx + 320));
                 const tm = near.match(/["'](?:title|video_title|vod_name|name|desc)["']\s*:\s*["']([^"'\\]{2,100})["']/i);
                 const nearTitle = tm ? cleanFeedTitle(tm[1]) : '';
                 notifyMedia({
@@ -459,7 +469,7 @@
   XMLHttpRequest.prototype.open = function (method, url) {
     this.__catcatch_url = url;
     try {
-      if (url && typeof url === 'string' && (MEDIA_REGEX.test(url) || SHORT_VIDEO_CDN_REGEX.test(url) || STREAM_KEYWORD_REGEX.test(url)) && !isFragment(url) && !url.startsWith('blob:')) {
+      if (url && typeof url === 'string' && MEDIA_REGEX.test(url) && !isLikelyNoiseUrl(url) && !isFragment(url) && !url.startsWith('blob:')) {
         notifyMedia({
           url: url,
           mediaType: guessMediaType(url),
@@ -604,16 +614,20 @@
   function checkExistingMedia() {
     checkBilibiliPlayInfo();
 
-    // 扫描 performance 资源加载记录
+    // 扫描 performance 资源加载记录 (仅真实音视频后缀/流，避免图片/脚本/接口噪声)
     try {
       if (window.performance && typeof window.performance.getEntriesByType === 'function') {
         const resources = window.performance.getEntriesByType('resource');
         for (let i = 0; i < resources.length; i++) {
-          const u = resources[i].name;
-          if (u && (MEDIA_REGEX.test(u) || SHORT_VIDEO_CDN_REGEX.test(u) || STREAM_KEYWORD_REGEX.test(u)) && !isFragment(u) && !u.startsWith('blob:')) {
+          const entry = resources[i];
+          const u = entry.name;
+          if (!u || u.startsWith('blob:') || isFragment(u) || isLikelyNoiseUrl(u)) continue;
+          const isExplicitMedia = MEDIA_REGEX.test(u) || PLAYLIST_REGEX.test(u) || isBiliDashUrl(u);
+          const isRealVideoEntry = (entry.initiatorType === 'video' || entry.initiatorType === 'audio') && SHORT_VIDEO_CDN_REGEX.test(u);
+          if (isExplicitMedia || isRealVideoEntry) {
             notifyMedia({
               url: u,
-              mediaType: PLAYLIST_REGEX.test(u) ? 'm3u8' : 'video',
+              mediaType: PLAYLIST_REGEX.test(u) ? 'm3u8' : (AUDIO_REGEX.test(u) ? 'audio' : 'video'),
               sourceType: 'performance_resource'
             });
           }
@@ -699,7 +713,7 @@
         if (urls) {
           const seenSc = new Set();
           for (const rawU of urls) {
-            if (seenSc.has(rawU) || isFragment(rawU) || seenSc.size >= 12) continue;
+            if (seenSc.has(rawU) || isFragment(rawU) || isLikelyNoiseUrl(rawU) || seenSc.size >= 4) continue;
             seenSc.add(rawU);
             const idx = norm.indexOf(rawU);
             const near = norm.slice(Math.max(0, idx - 320), Math.min(norm.length, idx + 320));

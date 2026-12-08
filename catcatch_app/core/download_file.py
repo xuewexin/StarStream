@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import requests
 
-from .config import config, is_proxy_alive, detect_local_active_proxies, should_bypass_proxy, get_temp_segments_dir
+from .config import config, is_proxy_alive, detect_local_active_proxies, detect_system_proxy, normalize_proxy_url, should_bypass_proxy, get_temp_segments_dir
 from .ffmpeg_engine import get_ffmpeg_path
 
 
@@ -25,10 +25,23 @@ def format_size(bytes_val):
     return f"{bytes_val:.2f} PB"
 
 
+def _normalize_requests_proxy(proxy):
+    if not proxy:
+        return None
+    p = normalize_proxy_url(proxy)
+    low = p.lower()
+    if low.startswith("socks5://"):
+        p = "socks5h://" + p[9:]
+    elif low.startswith("socks4://"):
+        p = "socks4a://" + p[9:]
+    return p
+
+
 def get_requests_session(proxy=None):
     s = requests.Session()
-    if proxy:
-        s.proxies = {"http": proxy, "https": proxy}
+    p_norm = _normalize_requests_proxy(proxy)
+    if p_norm:
+        s.proxies = {"http": p_norm, "https": p_norm}
     else:
         s.trust_env = False
     return s
@@ -233,43 +246,68 @@ class FileDownloadTask:
             elif self.on_log:
                 self.on_log("[音画提示] 检测到单轨流，正在按视频标准格式下载...")
 
-        # 1. 探测资源头部信息
+        allow_proxy_fallback = (
+            (not task_p or task_p.upper() in ["AUTO", "DEFAULT", "GLOBAL"])
+            and not should_bypass_proxy(url)
+            and urlparse(url).hostname not in ("127.0.0.1", "localhost", "::1")
+        )
+        # 1. 探测资源头部信息 (直连超时时自动切换本机在线代理兜底)
         content_length = 0
         accept_ranges = False
         final_filename = save_name
+        head_resp = None
+        probe_succeeded = False
 
-        try:
-            head_resp = self.session.head(url, headers=req_headers, allow_redirects=True, timeout=10)
-            if head_resp.status_code < 400:
-                content_length = int(head_resp.headers.get("Content-Length", 0))
-                accept_ranges = "bytes" in head_resp.headers.get("Accept-Ranges", "").lower()
-                cd = head_resp.headers.get("Content-Disposition", "")
-                if not final_filename and cd:
-                    cd_match = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';\r\n]+)', cd)
-                    if cd_match:
-                        final_filename = unquote(cd_match.group(1))
-        except Exception:
-            pass
-
-        # 兜底探测: 针对部分不响应 HEAD 的国内 CDN 进行 Range 0-0 轻量嗅探
-        if content_length <= 0:
+        def _probe_head_and_range():
+            nonlocal content_length, accept_ranges, final_filename, head_resp
+            ok_any = False
             try:
-                probe_headers = dict(req_headers)
-                probe_headers["Range"] = "bytes=0-0"
-                with self.session.get(url, headers=probe_headers, stream=True, timeout=8) as pr:
-                    if pr.status_code in (200, 206):
-                        accept_ranges = (pr.status_code == 206)
-                        cr = pr.headers.get("Content-Range", "")
-                        if "/" in cr:
-                            tot_s = cr.split("/")[-1].strip()
-                            if tot_s.isdigit():
-                                content_length = int(tot_s)
-                        if content_length <= 0:
-                            cl = pr.headers.get("Content-Length", "")
-                            if cl.isdigit() and pr.status_code == 200:
-                                content_length = int(cl)
+                head_resp = self.session.head(url, headers=req_headers, allow_redirects=True, timeout=10)
+                if head_resp.status_code < 400:
+                    ok_any = True
+                    content_length = int(head_resp.headers.get("Content-Length", 0))
+                    accept_ranges = "bytes" in head_resp.headers.get("Accept-Ranges", "").lower()
+                    cd = head_resp.headers.get("Content-Disposition", "")
+                    if not final_filename and cd:
+                        cd_match = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';\r\n]+)', cd)
+                        if cd_match:
+                            final_filename = unquote(cd_match.group(1))
             except Exception:
                 pass
+
+            if content_length <= 0:
+                try:
+                    probe_headers = dict(req_headers)
+                    probe_headers["Range"] = "bytes=0-0"
+                    with self.session.get(url, headers=probe_headers, stream=True, timeout=8) as pr:
+                        if pr.status_code in (200, 206):
+                            ok_any = True
+                            accept_ranges = (pr.status_code == 206)
+                            cr = pr.headers.get("Content-Range", "")
+                            if "/" in cr:
+                                tot_s = cr.split("/")[-1].strip()
+                                if tot_s.isdigit():
+                                    content_length = int(tot_s)
+                            if content_length <= 0:
+                                cl = pr.headers.get("Content-Length", "")
+                                if cl.isdigit() and pr.status_code == 200:
+                                    content_length = int(cl)
+                except Exception:
+                    pass
+            return ok_any
+
+        probe_succeeded = _probe_head_and_range()
+        if not probe_succeeded and not self.proxy and allow_proxy_fallback:
+            fb_cand = detect_system_proxy()
+            if not (fb_cand and is_proxy_alive(fb_cand, timeout=0.5)[0]):
+                actives = detect_local_active_proxies(force_refresh=True)
+                fb_cand = actives[0]["url"] if actives else ""
+            if fb_cand and is_proxy_alive(fb_cand, timeout=0.5)[0]:
+                if self.on_log:
+                    self.on_log(f"[代理智能自愈] 直连目标超时/受阻，自动切换本机活跃代理: {fb_cand}")
+                self.proxy = fb_cand
+                self.session = get_requests_session(fb_cand)
+                _probe_head_and_range()
 
         # 若未指定文件名，从 URL 解析
         if not final_filename:

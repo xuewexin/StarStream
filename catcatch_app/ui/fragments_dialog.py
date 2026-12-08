@@ -17,7 +17,7 @@ from catcatch_app.core.cache_cleaner import (
 )
 from catcatch_app.core.download_file import format_size
 from catcatch_app.core.ffmpeg_engine import merge_segments_to_mp4, probe_media_info
-from catcatch_app.core.download_stream import _inspect_tmp_m3u8_and_segments
+from catcatch_app.core.download_stream import _inspect_tmp_m3u8_and_segments, inspect_segment_folder_gaps
 from catcatch_app.core.i18n import t
 from catcatch_app.ui.icons import get_icon, get_app_icon
 from catcatch_app.ui.styles import get_current_theme
@@ -142,7 +142,13 @@ class FragmentsDialog(QDialog):
                 item_name.setData(Qt.UserRole, f["path"])
                 item_name.setToolTip(f["path"])
 
-                item_cnt = QTableWidgetItem(t("frag_files_fmt", n=f["ts_count"]))
+                item_cnt_txt = t("frag_files_fmt", n=f["ts_count"])
+                gaps = inspect_segment_folder_gaps(f["path"])
+                if gaps.get("missing_ranges"):
+                    item_cnt_txt += f" (缺 {gaps['missing_ranges']})"
+                item_cnt = QTableWidgetItem(item_cnt_txt)
+                if gaps.get("missing_ranges"):
+                    item_cnt.setToolTip(f"缺失分片区间: {gaps['missing_ranges']}\n可在浏览器扩展选择该目录补齐分片并合成 MP4")
                 item_cnt.setTextAlignment(Qt.AlignCenter)
 
                 item_sz = QTableWidgetItem(format_size(f["size"]))

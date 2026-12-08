@@ -31,7 +31,13 @@ data class DownloadTask(
     var segmentStart: Int = 0,
     var segmentEnd: Int = 0,
     var transcodeMp4: Boolean = false,
-    var keepSegments: Boolean = false
+    var keepSegments: Boolean = false,
+    var baseTitle: String = "",
+    var segmentsOnly: Boolean = false,
+    var mergeScope: String = "with_existing",
+    var targetFolder: String = "",
+    var cacheFolderPath: String = "",
+    var missingSegmentsSummary: String = ""
 )
 
 data class SniffedMedia(
@@ -94,9 +100,20 @@ object AppConfig {
     private const val PREF_NAME = "starstream_prefs"
     private lateinit var prefs: SharedPreferences
 
+    private var deviceDefaultUa: String = ""
+
     fun init(context: Context) {
         if (!::prefs.isInitialized) {
             prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        }
+        if (deviceDefaultUa.isEmpty()) {
+            try {
+                val raw = android.webkit.WebSettings.getDefaultUserAgent(context.applicationContext)
+                deviceDefaultUa = raw
+                    .replace("; wv)", ")")
+                    .replace(Regex("\\s+Version/\\d+\\.\\d+\\s+"), " ")
+                    .trim()
+            } catch (_: Throwable) {}
         }
     }
 
@@ -173,7 +190,7 @@ object AppConfig {
         set(v) = prefs.edit().putString("search_engine", v).apply()
 
     var uaProfile: String
-        get() = prefs.getString("ua_profile", "chrome_pc") ?: "chrome_pc"
+        get() = prefs.getString("ua_profile", "native_android") ?: "native_android"
         set(v) = prefs.edit().putString("ua_profile", v).apply()
 
     var adBlockEnabled: Boolean
@@ -253,6 +270,9 @@ object AppConfig {
         val patch = 110 + (uaBuildSeed % 89)
         val chromeVer = "126.0.6478.$patch"
         return when (uaProfile) {
+            "native_android" -> deviceDefaultUa.ifBlank {
+                "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Mobile Safari/537.36"
+            }
             "chrome_mobile" -> "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Mobile Safari/537.36"
             "edge_pc" -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36 Edg/126.0.2592.$patch"
             "safari_ios" -> "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.${5 + (uaBuildSeed % 2)} Mobile/15E148 Safari/604.1"
@@ -268,6 +288,7 @@ object AppConfig {
 
     fun getUaLabel(): String {
         return when (uaProfile) {
+            "native_android" -> "本机浏览器"
             "chrome_mobile" -> "Chrome 手机"
             "edge_pc" -> "Edge 桌面"
             "safari_ios" -> "Safari iOS"
