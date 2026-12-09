@@ -34,8 +34,66 @@ const SEGMENT_EXT_REGEX = /\.(ts|m4s|m4v|mp2t|cmfv|cmfa|vtt|srt|ass|key)(\?|#|$)
 const NON_MEDIA_EXT_REGEX = /\.(html?|php|asp|aspx|jsp|json|xml|css|js|jsx|mjs|tsx?|jpg|jpeg|png|webp|avif|gif|svg|ico|bmp|woff2?|ttf|eot|otf|wasm)(\?|#|$)/i;
 
 // 针对抖音/快手/B站/小红书等短视频完整媒体 CDN 的精确识别（排除图片/脚本/接口域名全匹配）
-const SHORT_VIDEO_CDN_REGEX = /(douyinvod\.com\/.*?(?:video|media|play|v\d)|bytevcloudvod\.com|bilivideo\.(com|cn)\/.*?\.(m4s|mp4|flv)|googlevideo\.com\/videoplayback)/i;
+const SHORT_VIDEO_CDN_REGEX = /(douyinvod\.com|bytevcloudvod\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play|bilivideo\.(com|cn)\/.*?\.(m4s|mp4|flv)|googlevideo\.com\/videoplayback)/i;
 const STREAM_KEYWORD_REGEX = /((\.m3u8|\.mpd|\.flv|\.mp4|\.m4s|\/playlist\.m3u8|\/master\.m3u8)([\?&#\/]|$))/i;
+
+function isDouyinSiteUrl(url) {
+  if (!url) return false;
+  return /(?:^|\/\/|\.)(douyin|iesdouyin)\.com/i.test(String(url));
+}
+
+function isDouyinVodUrl(url) {
+  if (!url) return false;
+  return /(douyinvod\.com|bytevcloudvod\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play)/i.test(String(url));
+}
+
+function isDouyinAudioUrl(url, contentType = "") {
+  const ct = String(contentType || "").toLowerCase();
+  if (ct.startsWith("audio/")) return true;
+  return /(mime(?:_type)?=audio|media[_-]type=audio|\/audio\/tos\/|\/media-audio-|vtype=audio|\/ies-music\/)/i.test(String(url || ""));
+}
+
+function extractDouyinUrlKeys(url) {
+  const keys = [];
+  if (!url || typeof url !== "string") return keys;
+  try {
+    const parsed = new URL(url);
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    if (cleanPath && cleanPath.length > 6 && !/^\/aweme\/v\d+\/play$/i.test(cleanPath)) {
+      keys.push("p:" + cleanPath);
+    }
+    const vid = parsed.searchParams.get("video_id") || parsed.searchParams.get("vid") || parsed.searchParams.get("file_id");
+    if (vid && vid.length >= 6) keys.push("v:" + vid);
+    const itemId = parsed.searchParams.get("item_id") || parsed.searchParams.get("aweme_id");
+    if (itemId && itemId.length >= 10) keys.push("a:" + itemId);
+  } catch (e) {}
+  return keys;
+}
+
+function extractPrimaryDouyinKey(url) {
+  const keys = extractDouyinUrlKeys(url);
+  const vidKey = keys.find((k) => k.startsWith("v:"));
+  if (vidKey) return vidKey;
+  const aidKey = keys.find((k) => k.startsWith("a:"));
+  if (aidKey) return aidKey;
+  return keys[0] || "";
+}
+
+// 抖音按标签页隔离的目录索引与活跃视频状态（防止预加载前后视频污染或错配音轨）
+const douyinTabState = new Map();
+function getDouyinTabState(tabId) {
+  let st = douyinTabState.get(tabId);
+  if (!st) {
+    st = {
+      activeAwemeId: "",
+      byAwemeId: new Map(),
+      pathToInfo: new Map(),
+      httpMetaByKey: new Map()
+    };
+    douyinTabState.set(tabId, st);
+  }
+  return st;
+}
 
 // 在 onBeforeSendHeaders 阶段暂存真实请求头，待 onHeadersReceived 确认 MIME/状态码/体积后一并消费
 const reqHeadersCache = new Map();
@@ -70,10 +128,11 @@ function isFragmentUrl(url) {
   const clean = String(url).split('#')[0];
   if (PLAYLIST_EXT_REGEX.test(clean)) return false; // 清单优先放行
   if (isBiliDashUrl(clean)) return false; // B站音视频独立轨为完整媒体文件，放行！
-  if (SEGMENT_EXT_REGEX.test(clean)) return true;
   if (/(^|\/)(init\.mp4|init\.m4s)$/i.test(clean.split('?')[0])) return true;
   if (/(^|\/)(segment|chunk|frag|seg|part)[-_.]?\d+\.(ts|m4s|mp4|m4v)/i.test(clean)) return true;
   if (/\/stream\/segment\//i.test(clean)) return true;
+  if (isDouyinVodUrl(clean)) return false; // 抖音音视频分离/直链完整媒体轨放行！
+  if (SEGMENT_EXT_REGEX.test(clean)) return true;
   return false;
 }
 
@@ -153,11 +212,32 @@ function shouldBypassProxy(url) {
 // 常见广告切片流与推广联盟正则识别
 const AD_URL_REGEX = /((\/|\b)(ad|ads|adv|advert|union|guanggao|tyad|googleads|doubleclick|popads|vpaid|preroll|midroll|postroll|alicdn.*\/ad\/|gdt.*\/ad\/)(\/|\.|\?|$))|(\b(adjump|ad_video|video_ad|unionad)\b)/i;
 
-// 黑名单过滤（过滤广告、统计追踪）
-const BLACKLIST_REGEX = /(google-analytics|cnzz|stat|beacon|doubleclick|clarity\.ms|hm\.baidu\.com|sentry\.io|segment\.ts\?)/i;
+// 黑名单过滤（过滤广告、统计追踪；避免把 stat 子串误杀抖音/B站 CDN 参数）
+const BLACKLIST_REGEX = /(google-analytics|cnzz\.com|\/stat\/|\bstat\.|beacon|doubleclick|clarity\.ms|hm\.baidu\.com|sentry\.io|segment\.ts\?)/i;
+
+async function ensureMainWorldInjectScript() {
+  if (!chrome.scripting || typeof chrome.scripting.registerContentScripts !== "function") return;
+  try {
+    const existing = await chrome.scripting.getRegisteredContentScripts({ ids: ["starstream_main_inject"] });
+    if (existing && existing.length > 0) return;
+    await chrome.scripting.registerContentScripts([
+      {
+        id: "starstream_main_inject",
+        matches: ["*://*/*"],
+        js: ["inject.js"],
+        runAt: "document_start",
+        world: "MAIN",
+        allFrames: true
+      }
+    ]);
+  } catch (e) {}
+}
+
+ensureMainWorldInjectScript();
 
 // 初始化存储
 chrome.runtime.onInstalled.addListener(() => {
+  ensureMainWorldInjectScript();
   chrome.storage.local.get(["mediaList", "settings"], (res) => {
     if (!res.mediaList) {
       chrome.storage.local.set({ mediaList: [] });
@@ -180,6 +260,7 @@ chrome.runtime.onInstalled.addListener(() => {
 
 // 浏览器启动时立即清理已关闭网页的残留爬取记录
 chrome.runtime.onStartup.addListener(() => {
+  ensureMainWorldInjectScript();
   purgeClosedTabsMedia();
 });
 
@@ -205,7 +286,9 @@ chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     const url = details.url;
     const cachedReqHeaders = popRequestHeaders(details.requestId);
-    if (details.tabId === undefined || details.tabId === null || details.tabId < 0) return;
+    const hasValidTab = details.tabId !== undefined && details.tabId !== null && details.tabId >= 0;
+    const isWorkerDouyin = !hasValidTab && isDouyinVodUrl(url) && /douyin|iesdouyin/i.test(String(details.initiator || ""));
+    if (!hasValidTab && !isWorkerDouyin) return;
 
     // 监测目标站点访问异常与风控人机验证状态 (HTTP 412 / sec.bilibili.com)
     if (details.statusCode === 412 || (details.url && details.url.includes("sec.bilibili.com"))) {
@@ -250,8 +333,8 @@ chrome.webRequest.onHeadersReceived.addListener(
       if (rangeTotal > contentLength) contentLength = rangeTotal;
     }
 
-    // 过滤纯粹微小切片类型 (video/mp2t 为 TS 切片, video/iso.segment 为 DASH 分片)
-    if (contentType.includes("mp2t") || contentType.includes("segment")) {
+    // 过滤纯粹微小切片类型 (video/mp2t 为 TS 切片, video/iso.segment 为 DASH 分片；抖音分离流若命中需放行)
+    if (contentType.includes("mp2t") || (contentType.includes("segment") && !isDouyinVodUrl(url))) {
       return;
     }
 
@@ -290,8 +373,15 @@ chrome.webRequest.onHeadersReceived.addListener(
       (contentType.startsWith("video/") || contentType.startsWith("audio/")) &&
       !isFragmentUrl(url);
 
-    // 过滤非清单的超小碎片响应 (< 32KB)，排除缩略图/试看心跳/空响应，B站音视频轨不限此阈值
-    if (contentLength > 0 && contentLength < 32 * 1024 && !isMasterStream && !hasExplicitPlaylistExt && !isBiliDashUrl(url)) {
+    // 过滤非清单的超小碎片响应 (< 32KB)，排除缩略图/试看心跳/空响应，B站/抖音音视频轨放宽阈值
+    if (
+      contentLength > 0 &&
+      contentLength < 32 * 1024 &&
+      !isMasterStream &&
+      !hasExplicitPlaylistExt &&
+      !isBiliDashUrl(url) &&
+      !(isDouyinVodUrl(url) && contentLength >= 4 * 1024)
+    ) {
       return;
     }
 
@@ -443,18 +533,105 @@ async function captureMediaRequest(details, respInfo) {
     } catch (e) {}
   }
 
-  // 针对明确传入的 audioUrl (如 inject.js 对 B站 __playinfo__ 的深度配对) 优先处理
-  if (details.audioUrl || details.mediaType === 'bili_dash') {
-    const cleanTitle = (details.pageTitle || pageTitle || 'B站高清视频').replace(/^【.*?】\s*/, '').trim();
+  // 抖音目录映射与预加载隔离：非当前播放视频的预加载网络流仅缓存 HTTP 元数据，不直接污染列表
+  let dyCatalogItem = null;
+  let dyRole = "";
+  let resolvedAwemeId = details.awemeId || "";
+  let resolvedVid = details.vid || "";
+  let resolvedDuration = Number(details.duration) || 0;
+  let resolvedResolution = details.resolution || "";
+  let resolvedAudioUrl = details.audioUrl || "";
+  let resolvedIsActive = Boolean(details.isActivePlay);
+
+  if (tabId >= 0 && (isDouyinVodUrl(url) || isDouyinSiteUrl(pageUrl) || resolvedAwemeId)) {
+    const dyState = getDouyinTabState(tabId);
+    let dyHit = null;
+    for (const k of extractDouyinUrlKeys(url)) {
+      const h = dyState.pathToInfo.get(k);
+      if (h) { dyHit = h; break; }
+    }
+    if (dyHit) {
+      resolvedAwemeId = resolvedAwemeId || dyHit.awemeId;
+      dyRole = dyHit.role || "";
+      dyCatalogItem = dyState.byAwemeId.get(resolvedAwemeId) || null;
+    } else if (resolvedAwemeId && dyState.byAwemeId.has(resolvedAwemeId)) {
+      dyCatalogItem = dyState.byAwemeId.get(resolvedAwemeId);
+    }
+
+    if (dyState && resolvedAwemeId) {
+      const metaRole = dyRole || (isDouyinAudioUrl(url, respInfo ? respInfo.contentType : "") ? "audio" : "video");
+      const metaKey = `${resolvedAwemeId}:${metaRole}`;
+      if (respInfo && (respInfo.contentLength || respInfo.contentType || cookie || referer)) {
+        dyState.httpMetaByKey.set(metaKey, {
+          contentLength: respInfo.contentLength || 0,
+          contentType: respInfo.contentType || "",
+          referer,
+          userAgent,
+          cookie
+        });
+        if (dyState.httpMetaByKey.size > 240) {
+          const fk = dyState.httpMetaByKey.keys().next().value;
+          dyState.httpMetaByKey.delete(fk);
+        }
+      } else if (!respInfo) {
+        const cachedMeta = dyState.httpMetaByKey.get(metaKey) || dyState.httpMetaByKey.get(`${resolvedAwemeId}:video`);
+        const cachedAudMeta = dyState.httpMetaByKey.get(`${resolvedAwemeId}:audio`);
+        if (cachedMeta) {
+          if (!referer && cachedMeta.referer) referer = cachedMeta.referer;
+          if (!userAgent && cachedMeta.userAgent) userAgent = cachedMeta.userAgent;
+          if (!cookie && cachedMeta.cookie) cookie = cachedMeta.cookie;
+          respInfo = {
+            contentType: cachedMeta.contentType || "video/mp4",
+            contentLength: (cachedMeta.contentLength || 0) + (cachedAudMeta ? (cachedAudMeta.contentLength || 0) : 0)
+          };
+        }
+      }
+
+      if (resolvedIsActive) {
+        dyState.activeAwemeId = resolvedAwemeId;
+      } else if (dyState.activeAwemeId && resolvedAwemeId !== dyState.activeAwemeId) {
+        // 已确定正在播放另一个视频：预加载的上一条/下一条视频仅保留元数据缓存，不塞入列表
+        return;
+      } else if (dyState.activeAwemeId && resolvedAwemeId === dyState.activeAwemeId) {
+        resolvedIsActive = true;
+      }
+    }
+
+    if (dyCatalogItem) {
+      if (dyCatalogItem.title && !isGenericSiteTitle(dyCatalogItem.title)) {
+        pageTitle = cleanSniffedTitle(dyCatalogItem.title) || dyCatalogItem.title;
+        titleMatched = true;
+      }
+      if (!resolvedVid && dyCatalogItem.vid) resolvedVid = dyCatalogItem.vid;
+      if (!resolvedDuration && dyCatalogItem.duration) resolvedDuration = dyCatalogItem.duration;
+      if (!resolvedResolution && dyCatalogItem.resolution) resolvedResolution = dyCatalogItem.resolution;
+      if (!resolvedAudioUrl && dyCatalogItem.audioUrl && dyRole !== "audio") {
+        resolvedAudioUrl = dyCatalogItem.audioUrl;
+      }
+    }
+  }
+
+  // 针对明确传入的 audioUrl (B站 __playinfo__ / 抖音分离音画双流) 优先处理
+  if (resolvedAudioUrl || details.mediaType === 'bili_dash' || details.mediaType === 'dual_dash') {
+    const isBili = isBiliDashUrl(url) || /bilibili\.com/i.test(pageUrl || "") || details.mediaType === 'bili_dash';
+    const isDy = !isBili && (isDouyinVodUrl(url) || isDouyinSiteUrl(pageUrl) || Boolean(resolvedAwemeId));
+    const tagPrefix = isBili ? "【B站音画合一】" : (isDy ? "【抖音音画合一】" : "【音画合一】");
+    const defaultName = isBili ? "B站高清视频" : (isDy ? "抖音高清视频" : "高清音画视频");
+    const cleanTitle = (details.pageTitle || pageTitle || defaultName).replace(/^【.*?】\s*/, '').trim();
+    const stableId = isDy && resolvedAwemeId
+      ? `dy_${tabId}_${resolvedAwemeId}`
+      : (isBili ? `bili_dash_${tabId}_${Date.now()}` : `dual_${tabId}_${Date.now()}`);
     const compositeItem = {
-      id: `bili_dash_${tabId}_${Date.now()}`,
+      id: stableId,
       url: details.url,
-      audioUrl: details.audioUrl || '',
+      audioUrl: resolvedAudioUrl || '',
       tabId: tabId,
-      pageTitle: `【B站音画合一】${cleanTitle}`,
+      pageTitle: `${tagPrefix}${cleanTitle}`,
+      titleMatched: titleMatched,
+      titleCandidates: titleCandidates,
       pageUrl: details.pageUrl || pageUrl,
-      mediaType: 'bili_dash',
-      referer: referer || 'https://www.bilibili.com/',
+      mediaType: isBili ? 'bili_dash' : 'dual_dash',
+      referer: referer || (isDy ? 'https://www.douyin.com/' : 'https://www.bilibili.com/'),
       userAgent: userAgent,
       cookie: cookie,
       baseUrl: details.url.substring(0, details.url.lastIndexOf('/') + 1),
@@ -462,13 +639,19 @@ async function captureMediaRequest(details, respInfo) {
       contentLength: (respInfo && respInfo.contentLength) || 0,
       frameId: details.frameId || 0,
       timestamp: Date.now(),
-      duration: 0,
-      resolution: '1080P',
+      activeTimestamp: resolvedIsActive ? Date.now() : 0,
+      isActive: resolvedIsActive,
+      awemeId: resolvedAwemeId,
+      vid: resolvedVid,
+      douyinKey: extractPrimaryDouyinKey(details.url),
+      duration: resolvedDuration,
+      resolution: resolvedResolution || extractQualityFromUrl(details.url) || (isBili ? '1080P' : ''),
       hasKey: false,
       isAd: false,
       isFeature: true,
       isMaster: true,
-      isBiliDash: true
+      isBiliDash: isBili,
+      isDualDash: !isBili
     };
     storageQueue = storageQueue.then(() => insertIntoStorage(compositeItem)).catch(() => {});
     await storageQueue;
@@ -583,7 +766,19 @@ async function captureMediaRequest(details, respInfo) {
   }
 
   const detectedType = detectMediaType(url, respInfo ? respInfo.contentType : "");
-  const mediaType = details.mediaType || (details.audioUrl ? "bili_dash" : detectedType);
+  const isDyAudio =
+    dyRole === "audio" ||
+    (isDouyinVodUrl(url) && isDouyinAudioUrl(url, respInfo ? respInfo.contentType : ""));
+  const mediaType = isDyAudio ? "audio" : (details.mediaType || (resolvedAudioUrl ? "dual_dash" : detectedType));
+
+  // 抖音独立音频流如果同一 awemeId 已有音频或已在 catalog 中配对音频，则避免重复生成独立卡片
+  if (isDyAudio && resolvedAwemeId && tabId >= 0) {
+    const dyStateCheck = douyinTabState.get(tabId);
+    const catHit = dyStateCheck && dyStateCheck.byAwemeId.get(resolvedAwemeId);
+    if (catHit && catHit.videoUrl && catHit.audioUrl) {
+      return;
+    }
+  }
 
   let baseUrl = "";
   try {
@@ -596,10 +791,13 @@ async function captureMediaRequest(details, respInfo) {
   }
 
   const isAdByUrl = AD_URL_REGEX.test(url);
+  const stableDyId = (isDouyinVodUrl(url) || isDouyinSiteUrl(pageUrl)) && resolvedAwemeId && mediaType !== "audio"
+    ? `dy_${tabId}_${resolvedAwemeId}`
+    : (Date.now().toString(36) + Math.random().toString(36).slice(2, 7));
   const entry = {
-    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+    id: stableDyId,
     url: url,
-    audioUrl: details.audioUrl || "",
+    audioUrl: resolvedAudioUrl || "",
     tabId: tabId,
     pageTitle: pageTitle,
     titleMatched: titleMatched,
@@ -617,13 +815,18 @@ async function captureMediaRequest(details, respInfo) {
     requestType: details.type || "",
     initiator: details.initiator || "",
     timestamp: Date.now(),
-    duration: 0,
-    resolution: extractQualityFromUrl(url),
+    activeTimestamp: resolvedIsActive ? Date.now() : 0,
+    isActive: resolvedIsActive,
+    awemeId: resolvedAwemeId,
+    vid: resolvedVid,
+    douyinKey: details.douyinKey || extractPrimaryDouyinKey(url),
+    duration: resolvedDuration,
+    resolution: resolvedResolution || extractQualityFromUrl(url),
     hasKey: false,
     keyUrl: "",
     isAd: isAdByUrl,
     adReason: isAdByUrl ? "URL匹配广告特征" : "",
-    isFeature: false,
+    isFeature: resolvedIsActive,
     isMaster: false
   };
 
@@ -676,33 +879,96 @@ function extractQualityFromUrl(url) {
   return "";
 }
 
-// 插入存储并去重，同时执行音画双轨自动配对
+function canPairDualTracks(videoItem, audioItem) {
+  if (!videoItem || !audioItem) return false;
+  const sameTab = videoItem.tabId === audioItem.tabId || (audioItem.pageUrl && videoItem.pageUrl === audioItem.pageUrl);
+  if (!sameTab) return false;
+  const isDy = isDouyinVodUrl(videoItem.url) || isDouyinVodUrl(audioItem.url) ||
+    isDouyinSiteUrl(videoItem.pageUrl) || Boolean(videoItem.awemeId) || Boolean(audioItem.awemeId);
+  if (!isDy) return true;
+
+  if (videoItem.awemeId && audioItem.awemeId) {
+    return videoItem.awemeId === audioItem.awemeId;
+  }
+  if (videoItem.vid && audioItem.vid) {
+    return videoItem.vid === audioItem.vid;
+  }
+  if (videoItem.douyinKey && audioItem.douyinKey) {
+    return videoItem.douyinKey === audioItem.douyinKey;
+  }
+  if (videoItem.awemeId || audioItem.awemeId) {
+    return Boolean(videoItem.isActive && audioItem.isActive);
+  }
+  if (videoItem.isActive && audioItem.isActive) return true;
+  return Math.abs((videoItem.timestamp || 0) - (audioItem.timestamp || 0)) <= 2000;
+}
+
+function applyDualDashBadgeAndTitle(videoItem, audioUrl) {
+  if (!videoItem || !audioUrl) return;
+  videoItem.audioUrl = audioUrl;
+  const isBili = isBiliDashUrl(videoItem.url) || /bilibili\.com/i.test(videoItem.pageUrl || "");
+  const isDy = !isBili && (isDouyinVodUrl(videoItem.url) || isDouyinSiteUrl(videoItem.pageUrl || "") || Boolean(videoItem.awemeId));
+  videoItem.mediaType = isBili ? "bili_dash" : "dual_dash";
+  videoItem.isBiliDash = isBili;
+  videoItem.isDualDash = !isBili;
+  videoItem.isFeature = true;
+  videoItem.isMaster = true;
+  const tagPrefix = isBili ? "【B站音画合一】" : (isDy ? "【抖音音画合一】" : "【音画合一】");
+  if (!String(videoItem.pageTitle || "").includes("音画合一")) {
+    videoItem.pageTitle = `${tagPrefix}${String(videoItem.pageTitle || (isDy ? "抖音视频" : "视频")).replace(/^【.*?】\s*/, "")}`;
+  }
+}
+
+// 插入存储并去重，同时执行音画双轨自动配对与抖音活跃视频置顶
 async function insertIntoStorage(entry) {
   let { mediaList = [] } = await chrome.storage.local.get("mediaList");
   mediaList = mediaList.filter((item) => !item.url.startsWith("blob:") && !isFragmentUrl(item.url));
 
-  const existIdx = mediaList.findIndex((item) => (entry.id && item.id === entry.id) || item.url === entry.url);
+  if (entry.isActive && entry.tabId >= 0) {
+    mediaList.forEach((it) => {
+      if (it.tabId === entry.tabId) {
+        it.isActive = false;
+      }
+    });
+  }
+
+  const existIdx = mediaList.findIndex((item) =>
+    (entry.id && item.id === entry.id) ||
+    item.url === entry.url ||
+    (entry.awemeId && item.awemeId === entry.awemeId && item.tabId === entry.tabId && item.mediaType !== "audio" && entry.mediaType !== "audio") ||
+    (entry.douyinKey && item.douyinKey && item.douyinKey === entry.douyinKey && item.tabId === entry.tabId && item.mediaType !== "audio" && entry.mediaType !== "audio")
+  );
   if (existIdx >= 0) {
     const old = mediaList[existIdx];
+    if (entry.isActive && entry.url && old.awemeId && entry.awemeId === old.awemeId && entry.mediaType !== "audio") {
+      old.url = entry.url;
+    }
     old.referer = entry.referer || old.referer;
     old.userAgent = entry.userAgent || old.userAgent;
     old.cookie = entry.cookie || old.cookie;
+    if (entry.awemeId && !old.awemeId) old.awemeId = entry.awemeId;
+    if (entry.vid && !old.vid) old.vid = entry.vid;
+    if (entry.douyinKey && !old.douyinKey) old.douyinKey = entry.douyinKey;
     if (entry.audioUrl) {
-      old.audioUrl = entry.audioUrl;
+      applyDualDashBadgeAndTitle(old, entry.audioUrl);
     }
     if (entry.contentLength) old.contentLength = entry.contentLength;
+    if (entry.duration && (!old.duration || entry.isActive)) old.duration = entry.duration;
     if (entry.contentType) {
       old.contentType = entry.contentType;
       if (old.mediaType === "other" || !old.mediaType) {
         old.mediaType = detectMediaType(old.url, entry.contentType);
       }
     }
-    if (entry.mediaType && entry.mediaType !== "other") {
+    if (entry.mediaType && entry.mediaType !== "other" && !old.audioUrl) {
       old.mediaType = entry.mediaType;
     }
     if (entry.pageTitle && !isGenericSiteTitle(entry.pageTitle)) {
+      const hasMuxTag = String(old.pageTitle || "").includes("音画合一");
       if (entry.titleMatched) {
-        old.pageTitle = entry.pageTitle;
+        old.pageTitle = hasMuxTag && !entry.pageTitle.includes("音画合一")
+          ? `${String(old.pageTitle).match(/^【.*?】/)?.[0] || "【音画合一】"}${entry.pageTitle.replace(/^【.*?】\s*/, "")}`
+          : entry.pageTitle;
         old.titleMatched = true;
       } else if (!old.titleMatched && (!old.pageTitle || old.pageTitle.includes("未命名") || old.pageTitle === "B站视频" || isGenericSiteTitle(old.pageTitle) || entry.sourceType === "event_play")) {
         old.pageTitle = entry.pageTitle;
@@ -722,50 +988,79 @@ async function insertIntoStorage(entry) {
     if (entry.resolution && (!old.resolution || old.resolution === "720P")) {
       old.resolution = entry.resolution;
     }
+    if (entry.isActive) {
+      old.isActive = true;
+      old.activeTimestamp = entry.activeTimestamp || Date.now();
+      old.timestamp = Date.now();
+      old.isFeature = true;
+      mediaList.splice(existIdx, 1);
+      mediaList.unshift(old);
+    }
     await chrome.storage.local.set({ mediaList });
+    if (old.tabId >= 0) {
+      const tabCount = mediaList.filter((it) => it.tabId === old.tabId).length;
+      updateBadgeForTab(old.tabId, tabCount);
+    }
     return;
   }
 
   // 跨轨智能自动配对：应用到 B站、抖音及所有音视频分离网站（有单独音频与视频即自动配对为一键合并）
-  if (entry.mediaType === "audio" || (entry.url && /302\d{2}\.m4s|mime(?:_type)?=audio|\/ies-music\//i.test(entry.url))) {
+  const entryIsAudio = entry.mediaType === "audio" || (entry.url && (/302\d{2}\.m4s/i.test(entry.url) || isDouyinAudioUrl(entry.url, entry.contentType)));
+  if (entryIsAudio) {
     const matchingVideo = mediaList.find(
       (it) =>
         (it.mediaType === "video" || it.mediaType === "bili_dash" || it.mediaType === "dual_dash") &&
         !it.audioUrl &&
-        (it.tabId === entry.tabId || (entry.pageUrl && it.pageUrl === entry.pageUrl))
+        canPairDualTracks(it, entry)
     );
     if (matchingVideo) {
-      matchingVideo.audioUrl = entry.url;
-      const isBili = isBiliDashUrl(matchingVideo.url) || /bilibili\.com/i.test(matchingVideo.pageUrl || "");
-      const isDy = /douyinvod\.com|douyin\.com|iesdouyin\.com/i.test(matchingVideo.url || matchingVideo.pageUrl || "");
-      matchingVideo.mediaType = isBili ? "bili_dash" : "dual_dash";
-      const tagPrefix = isBili ? "【B站音画合一】" : (isDy ? "【抖音音画合一】" : "【音画合一】");
-      if (!matchingVideo.pageTitle.includes("音画合一")) {
-        matchingVideo.pageTitle = `${tagPrefix}${matchingVideo.pageTitle.replace(/^【.*?】\s*/, "")}`;
+      applyDualDashBadgeAndTitle(matchingVideo, entry.url);
+      if (isDouyinVodUrl(entry.url) || isDouyinSiteUrl(entry.pageUrl)) {
+        await chrome.storage.local.set({ mediaList });
+        return;
+      }
+    } else if (isDouyinVodUrl(entry.url) || isDouyinSiteUrl(entry.pageUrl)) {
+      const existingPaired = mediaList.find(
+        (it) =>
+          (it.mediaType === "video" || it.mediaType === "dual_dash") &&
+          it.audioUrl &&
+          canPairDualTracks(it, entry)
+      );
+      if (existingPaired) {
+        return;
       }
     }
   } else if (entry.mediaType === "video" || entry.mediaType === "bili_dash" || entry.mediaType === "dual_dash") {
-    // 若新录入视频轨且无音频，自动从同标签页已有的独立音频轨中配对
+    // 若新录入视频轨且无音频，自动从同视频匹配的独立音频轨中配对
     if (!entry.audioUrl) {
-      const matchingAudio = mediaList.find(
+      const matchingAudioIdx = mediaList.findIndex(
         (it) =>
-          (it.mediaType === "audio" || (it.url && /302\d{2}\.m4s|mime(?:_type)?=audio|\/ies-music\//i.test(it.url))) &&
-          (it.tabId === entry.tabId || (entry.pageUrl && it.pageUrl === entry.pageUrl))
+          (it.mediaType === "audio" || (it.url && (/302\d{2}\.m4s/i.test(it.url) || isDouyinAudioUrl(it.url, it.contentType)))) &&
+          canPairDualTracks(entry, it)
       );
-      if (matchingAudio) {
-        entry.audioUrl = matchingAudio.url;
-        const isBili = isBiliDashUrl(entry.url) || /bilibili\.com/i.test(entry.pageUrl || "");
-        const isDy = /douyinvod\.com|douyin\.com|iesdouyin\.com/i.test(entry.url || entry.pageUrl || "");
-        entry.mediaType = isBili ? "bili_dash" : "dual_dash";
-        const tagPrefix = isBili ? "【B站音画合一】" : (isDy ? "【抖音音画合一】" : "【音画合一】");
-        if (!entry.pageTitle.includes("音画合一")) {
-          entry.pageTitle = `${tagPrefix}${entry.pageTitle.replace(/^【.*?】\s*/, "")}`;
+      if (matchingAudioIdx >= 0) {
+        const matchingAudio = mediaList[matchingAudioIdx];
+        applyDualDashBadgeAndTitle(entry, matchingAudio.url);
+        if (isDouyinVodUrl(entry.url) || isDouyinSiteUrl(entry.pageUrl)) {
+          mediaList.splice(matchingAudioIdx, 1);
         }
       }
     }
   }
 
   mediaList.unshift(entry);
+
+  // 抖音信息流滚动会产生较多历史记录：保留同标签页最近 12 条（优先保留当前播放），避免挤占全局列表
+  if ((isDouyinSiteUrl(entry.pageUrl) || isDouyinVodUrl(entry.url)) && entry.tabId >= 0) {
+    let dyCount = 0;
+    mediaList = mediaList.filter((it) => {
+      if (it.tabId !== entry.tabId) return true;
+      if (it.isActive) { dyCount++; return true; }
+      dyCount++;
+      return dyCount <= 12;
+    });
+  }
+
   if (mediaList.length > MAX_ITEMS) {
     mediaList.length = MAX_ITEMS;
   }
@@ -802,6 +1097,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
             const oldUrl = new URL(prevPage);
             // 只有顶级域名完全改变时，才清理该标签页的历史记录
             if (oldUrl.host !== newUrl.host) {
+              douyinTabState.delete(tabId);
               const filtered = mediaList.filter((it) => it.tabId !== tabId);
               await chrome.storage.local.set({ mediaList: filtered });
               chrome.action.setBadgeText({ tabId, text: "" });
@@ -813,8 +1109,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   }
 });
 
-// 标签页关闭时清除记录
+// 标签页关闭时清除记录并停止音频捕获
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  douyinTabState.delete(tabId);
+  try {
+    chrome.runtime.sendMessage({ action: "OFFSCREEN_TAB_GAIN_STOP", tabId }).catch(() => {});
+  } catch (e) {}
   try {
     chrome.action.setBadgeText({ tabId, text: "" });
   } catch (e) {}
@@ -1020,6 +1320,63 @@ async function parseM3u8Metadata(entry) {
 
 // 4. 与本地桌面客户端通信
 chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
+  if (req && req.action === "GET_TAB_AUDIO_GAIN") {
+    (async () => {
+      try {
+        await ensureOffscreenDocument();
+        const res = await chrome.runtime.sendMessage({
+          action: "OFFSCREEN_TAB_GAIN_STATUS",
+          tabId: req.tabId
+        });
+        sendResponse(res || { active: false, volume: 1.0, muted: false });
+      } catch (e) {
+        sendResponse({ active: false, volume: 1.0, muted: false });
+      }
+    })();
+    return true;
+  }
+
+  if (req && req.action === "SET_TAB_AUDIO_GAIN") {
+    (async () => {
+      await ensureOffscreenDocument();
+      const res = await chrome.runtime.sendMessage({
+        action: "OFFSCREEN_TAB_GAIN",
+        tabId: req.tabId,
+        streamId: req.streamId || "",
+        volume: req.volume,
+        muted: Boolean(req.muted)
+      });
+      sendResponse(res || { ok: false });
+    })().catch((e) => {
+      sendResponse({ ok: false, error: String(e && e.message ? e.message : e) });
+    });
+    return true;
+  }
+
+  if (req.action === "PAGE_RELOADED") {
+    const tabId = sender.tab ? sender.tab.id : -1;
+    if (tabId >= 0) {
+      chrome.storage.local.get(["settings"]).then(async ({ settings = {} }) => {
+        if (settings.onlyLiveTabs !== false) {
+          douyinTabState.delete(tabId);
+          storageQueue = storageQueue.then(async () => {
+            const { mediaList = [] } = await chrome.storage.local.get("mediaList");
+            const filtered = mediaList.filter((it) => it.tabId !== tabId);
+            if (filtered.length !== mediaList.length) {
+              await chrome.storage.local.set({ mediaList: filtered });
+            }
+            updateBadgeForTab(tabId, 0);
+          }).catch(() => {});
+          await storageQueue;
+        }
+        sendResponse({ success: true });
+      }).catch(() => sendResponse({ success: false }));
+      return true;
+    }
+    sendResponse({ success: true });
+    return true;
+  }
+
   if (req.action === "PURGE_CLOSED_TABS") {
     purgeClosedTabsMedia().then((cleanedList) => sendResponse({ success: true, count: cleanedList.length }));
     return true;
@@ -1071,11 +1428,13 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           if (it.tabId !== tabId) return;
 
           // 有精确的流地址时只更新这一条（以及它的 master 展开项），
-          // 绝不能把播放器时长/尺寸写给它旁边的 6 秒广告切片
+          // 绝不能把播放器时长/尺寸写给它旁边的 6 秒广告切片；MSE 活跃视频允许回填给 isActive 项
           let targeted = false;
           if (streamUrl) {
             targeted = it.url === streamUrl || it.masterUrl === streamUrl || it.url === req.data.videoSrc;
             if (!targeted) return;
+          } else if (it.isActive && (!req.data.videoSrc || String(req.data.videoSrc).startsWith("blob:"))) {
+            targeted = true;
           } else if (it.mediaType !== "m3u8" && it.url !== req.data.videoSrc) {
             return;
           }
@@ -1119,13 +1478,138 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
     return true;
   }
 
+  if (req.action === "DOUYIN_CATALOG" && req.data) {
+    const tabId = sender.tab ? sender.tab.id : -1;
+    if (tabId >= 0 && Array.isArray(req.data.items)) {
+      const dyState = getDouyinTabState(tabId);
+      req.data.items.forEach((it) => {
+        if (!it || !it.awemeId) return;
+        dyState.byAwemeId.set(it.awemeId, it);
+        if (Array.isArray(it.allVideoUrls)) {
+          it.allVideoUrls.forEach((u) => {
+            extractDouyinUrlKeys(u).forEach((k) => dyState.pathToInfo.set(k, { awemeId: it.awemeId, role: "video", url: u }));
+          });
+        }
+        if (Array.isArray(it.allAudioUrls)) {
+          it.allAudioUrls.forEach((u) => {
+            extractDouyinUrlKeys(u).forEach((k) => dyState.pathToInfo.set(k, { awemeId: it.awemeId, role: "audio", url: u }));
+          });
+        }
+        if (it.vid) {
+          dyState.pathToInfo.set("v:" + it.vid, { awemeId: it.awemeId, role: "video", url: it.videoUrl || "" });
+        }
+      });
+      while (dyState.byAwemeId.size > 160) {
+        const fk = dyState.byAwemeId.keys().next().value;
+        dyState.byAwemeId.delete(fk);
+      }
+      while (dyState.pathToInfo.size > 1800) {
+        const fk = dyState.pathToInfo.keys().next().value;
+        dyState.pathToInfo.delete(fk);
+      }
+      if (dyState.activeAwemeId && dyState.byAwemeId.has(dyState.activeAwemeId)) {
+        const activeCat = dyState.byAwemeId.get(dyState.activeAwemeId);
+        if (activeCat && activeCat.videoUrl) {
+          captureMediaRequest(
+            {
+              url: activeCat.videoUrl,
+              audioUrl: activeCat.audioUrl || "",
+              pageTitle: activeCat.title || "",
+              titleMatched: Boolean(activeCat.title),
+              pageUrl: (sender.tab && sender.tab.url) || "https://www.douyin.com/",
+              mediaType: activeCat.audioUrl ? "dual_dash" : "video",
+              awemeId: dyState.activeAwemeId,
+              vid: activeCat.vid || "",
+              duration: activeCat.duration || 0,
+              resolution: activeCat.resolution || "",
+              isActivePlay: true,
+              tabId,
+              frameId: typeof sender.frameId === "number" ? sender.frameId : 0,
+              requestHeaders: [],
+              deepHeaders: {
+                referer: (sender.tab && sender.tab.url) || "https://www.douyin.com/",
+                userAgent: navigator.userAgent,
+                cookie: ""
+              }
+            },
+            null
+          );
+        }
+      }
+    }
+    sendResponse({ success: true });
+    return true;
+  }
+
+  if (req.action === "DOUYIN_ACTIVE_VIDEO" && req.data) {
+    const tabId = sender.tab ? sender.tab.id : -1;
+    const awemeId = String(req.data.awemeId || "");
+    if (tabId >= 0 && awemeId) {
+      const dyState = getDouyinTabState(tabId);
+      dyState.activeAwemeId = awemeId;
+      const catItem = dyState.byAwemeId.get(awemeId);
+      if (catItem && catItem.videoUrl) {
+        captureMediaRequest(
+          {
+            url: catItem.videoUrl,
+            audioUrl: catItem.audioUrl || "",
+            pageTitle: catItem.title || req.data.title || "",
+            titleMatched: Boolean(catItem.title || req.data.title),
+            pageUrl: req.data.pageUrl || (sender.tab ? sender.tab.url : ""),
+            mediaType: catItem.audioUrl ? "dual_dash" : "video",
+            awemeId: awemeId,
+            vid: catItem.vid || req.data.vid || "",
+            duration: catItem.duration || req.data.duration || 0,
+            resolution: catItem.resolution || req.data.resolution || "",
+            isActivePlay: true,
+            tabId,
+            frameId: typeof sender.frameId === "number" ? sender.frameId : 0,
+            requestHeaders: [],
+            deepHeaders: {
+              referer: req.data.pageUrl || "https://www.douyin.com/",
+              userAgent: navigator.userAgent,
+              cookie: ""
+            }
+          },
+          null
+        );
+      } else {
+        storageQueue = storageQueue.then(async () => {
+          const { mediaList = [] } = await chrome.storage.local.get("mediaList");
+          let changed = false;
+          let matchedIdx = -1;
+          mediaList.forEach((it, idx) => {
+            if (it.tabId !== tabId) return;
+            if (it.awemeId === awemeId && it.mediaType !== "audio") {
+              it.isActive = true;
+              it.activeTimestamp = Date.now();
+              it.timestamp = Date.now();
+              matchedIdx = idx;
+              changed = true;
+            } else if (it.isActive) {
+              it.isActive = false;
+              changed = true;
+            }
+          });
+          if (matchedIdx > 0) {
+            const [item] = mediaList.splice(matchedIdx, 1);
+            mediaList.unshift(item);
+          }
+          if (changed) await chrome.storage.local.set({ mediaList });
+        }).catch(() => {});
+      }
+    }
+    sendResponse({ success: true });
+    return true;
+  }
+
   if (req.action === "SNIFFED_MEDIA" && req.data) {
     const rawU = String(req.data.url || "");
     const cleanU = rawU.split("#")[0];
     const allowInjected =
       rawU &&
       !isFragmentUrl(rawU) &&
-      (!NON_MEDIA_EXT_REGEX.test(cleanU) || PLAYLIST_EXT_REGEX.test(cleanU) || isBiliDashUrl(cleanU));
+      (!NON_MEDIA_EXT_REGEX.test(cleanU) || PLAYLIST_EXT_REGEX.test(cleanU) || isBiliDashUrl(cleanU) || isDouyinVodUrl(cleanU));
     if (allowInjected) {
       captureMediaRequest(
         {
@@ -1136,6 +1620,12 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           titleCandidates: Array.isArray(req.data.titleCandidates) ? req.data.titleCandidates : [],
           pageUrl: req.data.pageUrl || "",
           mediaType: req.data.mediaType || "",
+          awemeId: req.data.awemeId || "",
+          vid: req.data.vid || "",
+          douyinKey: req.data.douyinKey || "",
+          duration: Number(req.data.duration) || 0,
+          resolution: req.data.resolution || "",
+          isActivePlay: Boolean(req.data.isActivePlay) || req.data.sourceType === "event_play" || req.data.sourceType === "media_play",
           tabId: sender.tab ? sender.tab.id : -1,
           frameId: typeof sender.frameId === "number" ? sender.frameId : 0,
           requestHeaders: [],
@@ -1517,23 +2007,128 @@ async function injectInlineHlsPlayer(tabId, item) {
         box.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.93);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;";
 
         const bar = document.createElement("div");
-        bar.style.cssText = "width:min(960px,96vw);display:flex;justify-content:space-between;align-items:center;gap:12px;color:#e4e4e7;font:14px/1.4 system-ui,sans-serif;margin-bottom:10px;";
+        bar.style.cssText = "width:min(960px,96vw);display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;color:#e4e4e7;font:14px/1.4 system-ui,sans-serif;margin-bottom:10px;";
 
         const title = document.createElement("span");
-        title.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+        title.style.cssText = "flex:1;min-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
         title.textContent = "星流在线预览 · " + (cfg.title || "视频流");
+
+        const ctrlWrap = document.createElement("div");
+        ctrlWrap.style.cssText = "display:flex;align-items:center;gap:8px;flex-wrap:wrap;";
+
+        const speedLabel = document.createElement("span");
+        speedLabel.textContent = "倍速";
+        speedLabel.style.cssText = "font-size:12px;color:#a1a1aa;";
+
+        const speedSelect = document.createElement("select");
+        speedSelect.style.cssText = "background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer;";
+        [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 8, 12, 16].forEach((rate) => {
+          const opt = document.createElement("option");
+          opt.value = String(rate);
+          opt.textContent = rate + "x";
+          if (rate === 1) opt.selected = true;
+          speedSelect.appendChild(opt);
+        });
+
+        const muteBtn = document.createElement("button");
+        muteBtn.textContent = "🔊";
+        muteBtn.title = "静音切换";
+        muteBtn.style.cssText = "background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:6px;padding:4px 8px;cursor:pointer;font-size:12px;";
+
+        const volRange = document.createElement("input");
+        volRange.type = "range";
+        volRange.min = "0";
+        volRange.max = "800";
+        volRange.value = "100";
+        volRange.style.cssText = "width:90px;accent-color:#3b82f6;cursor:pointer;";
+
+        const volText = document.createElement("span");
+        volText.textContent = "100%";
+        volText.style.cssText = "font-size:12px;color:#a1a1aa;min-width:44px;";
+
+        const boostInp = document.createElement("input");
+        boostInp.type = "number";
+        boostInp.min = "0";
+        boostInp.max = "800";
+        boostInp.step = "1";
+        boostInp.value = "1";
+        boostInp.title = "音频扩大倍数 (最高 800 倍)";
+        boostInp.style.cssText = "width:52px;background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:6px;padding:3px 5px;font-size:12px;";
+
+        const boostUnit = document.createElement("span");
+        boostUnit.textContent = "倍";
+        boostUnit.style.cssText = "font-size:12px;color:#a1a1aa;";
 
         const close = document.createElement("button");
         close.textContent = "✕ 关闭";
         close.style.cssText = "flex:none;background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:13px;";
 
+        ctrlWrap.appendChild(speedLabel);
+        ctrlWrap.appendChild(speedSelect);
+        ctrlWrap.appendChild(muteBtn);
+        ctrlWrap.appendChild(volRange);
+        ctrlWrap.appendChild(volText);
+        ctrlWrap.appendChild(boostInp);
+        ctrlWrap.appendChild(boostUnit);
+        ctrlWrap.appendChild(close);
+
         bar.appendChild(title);
-        bar.appendChild(close);
+        bar.appendChild(ctrlWrap);
 
         const video = document.createElement("video");
         video.controls = true;
         video.autoplay = true;
         video.style.cssText = "width:min(960px,96vw);max-height:76vh;background:#000;border-radius:8px;";
+
+        let inlineGain = null;
+        let inlineAudioCtx = null;
+        const applyInlineVolume = async (mult) => {
+          const m = Math.max(0, Math.min(800, Number(mult)));
+          const safeM = Number.isFinite(m) ? m : 1;
+          video.muted = safeM === 0;
+          if (safeM <= 1) {
+            video.volume = safeM;
+            if (inlineGain) inlineGain.gain.value = 1;
+          } else {
+            video.volume = 1;
+            try {
+              const Ctx = window.AudioContext || window.webkitAudioContext;
+              if (Ctx && !inlineAudioCtx) {
+                inlineAudioCtx = new Ctx();
+              }
+              if (inlineAudioCtx && inlineAudioCtx.state === "suspended") {
+                await inlineAudioCtx.resume().catch(() => {});
+              }
+              if (inlineAudioCtx && inlineAudioCtx.state === "running" && !inlineGain) {
+                const src = inlineAudioCtx.createMediaElementSource(video);
+                inlineGain = inlineAudioCtx.createGain();
+                src.connect(inlineGain);
+                inlineGain.connect(inlineAudioCtx.destination);
+              }
+              if (inlineGain) inlineGain.gain.value = safeM;
+            } catch (e) {}
+          }
+          const pct = Math.round(safeM * 100);
+          volRange.value = String(Math.min(800, pct));
+          volText.textContent = safeM > 8 ? `${safeM.toFixed(safeM >= 10 ? 0 : 1)}倍` : `${pct}%`;
+          boostInp.value = String(Number(safeM.toFixed(2)));
+          muteBtn.textContent = video.muted || safeM === 0 ? "🔇" : "🔊";
+        };
+
+        speedSelect.onchange = () => {
+          video.playbackRate = Math.max(0.25, Math.min(16, parseFloat(speedSelect.value) || 1));
+        };
+        volRange.oninput = () => {
+          const val = parseInt(volRange.value, 10) || 0;
+          applyInlineVolume(val / 100);
+        };
+        boostInp.onchange = () => {
+          applyInlineVolume(parseFloat(boostInp.value) || 0);
+        };
+        muteBtn.onclick = () => {
+          video.muted = !video.muted;
+          muteBtn.textContent = video.muted || video.volume === 0 ? "🔇" : "🔊";
+        };
 
         const status = document.createElement("div");
         status.style.cssText = "width:min(960px,96vw);color:#a1a1aa;font:12px/1.5 system-ui,sans-serif;margin-top:8px;word-break:break-all;";
@@ -1625,8 +2220,8 @@ async function ensureOffscreenDocument() {
   }
   await chrome.offscreen.createDocument({
     url: "offscreen.html",
-    reasons: ["BLOBS"],
-    justification: "Merge offline video/audio segments into Blob URL after popup closes"
+    reasons: ["BLOBS", "USER_MEDIA", "AUDIO_PLAYBACK"],
+    justification: "Merge offline video/audio segments and boost tab media audio gain"
   });
 }
 

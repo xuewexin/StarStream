@@ -15,8 +15,14 @@ from PyQt5.QtWidgets import (
     QSlider, QInputDialog, QCheckBox, QComboBox, QSpinBox, QFormLayout,
     QDialogButtonBox
 )
-from PyQt5.QtCore import Qt, QTimer, QSize
+from PyQt5.QtCore import Qt, QTimer, QSize, QUrl
 from PyQt5.QtGui import QIcon, QColor, QFont, QPainter, QPixmap
+try:
+    from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent
+    from PyQt5.QtMultimediaWidgets import QVideoWidget
+    HAS_QTMULTIMEDIA = True
+except Exception:
+    HAS_QTMULTIMEDIA = False
 
 from catcatch_app.core.config import (
     config, get_nm3u8dl_status, NM3U8DL_RE_DOWNLOAD_URL,
@@ -45,11 +51,209 @@ from catcatch_app.ui.floating_widget import FloatingWidget
 from catcatch_app.ui.shutdown_dialog import ShutdownDialog
 from catcatch_app.ui.mobile_connect_dialog import MobileConnectDialog
 from catcatch_app.ui.update_dialog import UpdateCheckerThread, UpdateDialog, DirectPullUpdateDialog
-from catcatch_app.core.preview_engine import play_task_preview
+from catcatch_app.core.preview_engine import play_task_preview, generate_task_preview
 from catcatch_app.core.logger import get_logs_dir, get_master_error_log_path
 from catcatch_app.core.i18n import (
     t, get_current_language, set_current_language, SUPPORTED_LANGUAGES, register_language_listener
 )
+
+
+class BuiltInPreviewDialog(QDialog):
+    """内置媒体预览播放器（支持 0.25x~16.0x 倍速与音量调节/最高 800 倍音频增益）"""
+    def __init__(self, video_path: str, title: str = "媒体预览", parent=None):
+        super().__init__(parent)
+        self.orig_video_path = video_path
+        self.video_path = video_path
+        self._boost_tmp_files = []
+        self.setWindowTitle(f"内置预览 - {title}")
+        self.resize(900, 580)
+        self._dragging = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        self.video_widget = QVideoWidget(self)
+        self.video_widget.setStyleSheet("background-color: #000000; border-radius: 6px;")
+        layout.addWidget(self.video_widget, 1)
+
+        self.player = QMediaPlayer(self, QMediaPlayer.VideoSurface)
+        self.player.setVideoOutput(self.video_widget)
+
+        # 进度条
+        pos_row = QHBoxLayout()
+        self.pos_slider = QSlider(Qt.Horizontal)
+        self.pos_slider.setRange(0, 0)
+        self.time_lbl = QLabel("00:00 / 00:00")
+        self.time_lbl.setMinimumWidth(95)
+        pos_row.addWidget(self.pos_slider, 1)
+        pos_row.addWidget(self.time_lbl)
+        layout.addLayout(pos_row)
+
+        # 控制栏（播放/暂停 + 最高16x倍速 + 音量 + 最高800倍增益 + 外部播放器兜底）
+        ctrl_row = QHBoxLayout()
+        self.play_btn = QPushButton("暂停")
+        self.play_btn.clicked.connect(self._toggle_play)
+
+        ctrl_row.addWidget(self.play_btn)
+        ctrl_row.addWidget(QLabel("倍速:"))
+        self.speed_combo = QComboBox()
+        self.speed_combo.setEditable(True)
+        for r in ("0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x", "3.0x", "4.0x", "8.0x", "12.0x", "16.0x"):
+            self.speed_combo.addItem(r, float(r[:-1]))
+        self.speed_combo.setCurrentText("1.0x")
+        self.speed_combo.currentIndexChanged.connect(self._on_speed_changed)
+        if self.speed_combo.lineEdit():
+            self.speed_combo.lineEdit().editingFinished.connect(self._on_speed_changed)
+        ctrl_row.addWidget(self.speed_combo)
+
+        self.mute_btn = QPushButton("静音")
+        self.mute_btn.setCheckable(True)
+        self.mute_btn.toggled.connect(self._on_mute_toggled)
+        ctrl_row.addWidget(self.mute_btn)
+
+        ctrl_row.addWidget(QLabel("音量:"))
+        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(100)
+        self.vol_slider.setMaximumWidth(120)
+        self.vol_val_lbl = QLabel("100%")
+        self.vol_slider.valueChanged.connect(self._on_volume_changed)
+        ctrl_row.addWidget(self.vol_slider)
+        ctrl_row.addWidget(self.vol_val_lbl)
+
+        ctrl_row.addWidget(QLabel("放大:"))
+        self.boost_spin = QSpinBox()
+        self.boost_spin.setRange(1, 800)
+        self.boost_spin.setValue(1)
+        self.boost_spin.setSuffix("倍")
+        self.boost_spin.setToolTip("调用内置 FFmpeg 放大音轨并限幅防破音（最高 800 倍）")
+        ctrl_row.addWidget(self.boost_spin)
+        self.apply_boost_btn = QPushButton("应用增益")
+        self.apply_boost_btn.clicked.connect(self._apply_audio_boost)
+        ctrl_row.addWidget(self.apply_boost_btn)
+
+        ctrl_row.addStretch()
+        self.ext_btn = QPushButton("系统播放器打开")
+        self.ext_btn.clicked.connect(self._open_external)
+        ctrl_row.addWidget(self.ext_btn)
+        layout.addLayout(ctrl_row)
+
+        self.pos_slider.sliderPressed.connect(lambda: setattr(self, "_dragging", True))
+        self.pos_slider.sliderReleased.connect(self._seek_released)
+        self.player.positionChanged.connect(self._on_pos_changed)
+        self.player.durationChanged.connect(self._on_dur_changed)
+        self.player.stateChanged.connect(self._on_state_changed)
+
+        self.player.setVolume(100)
+        self.player.setMedia(QMediaContent(QUrl.fromLocalFile(video_path)))
+        self.player.play()
+
+    @staticmethod
+    def _fmt_ms(ms: int) -> str:
+        s = max(0, int(ms // 1000))
+        return f"{s // 60:02d}:{s % 60:02d}"
+
+    def _toggle_play(self):
+        if self.player.state() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def _on_state_changed(self, state):
+        self.play_btn.setText("暂停" if state == QMediaPlayer.PlayingState else "播放")
+
+    def _on_speed_changed(self):
+        txt = (self.speed_combo.currentText() or "1.0").strip().lower().rstrip("x")
+        try:
+            rate = max(0.25, min(16.0, float(txt)))
+        except Exception:
+            rate = float(self.speed_combo.currentData() or 1.0)
+        self.player.setPlaybackRate(rate)
+
+    def _on_mute_toggled(self, muted: bool):
+        self.player.setMuted(muted)
+        self.mute_btn.setText("取消静音" if muted else "静音")
+
+    def _on_volume_changed(self, val: int):
+        self.player.setVolume(val)
+        self.vol_val_lbl.setText(f"{val}%")
+        if val > 0 and self.mute_btn.isChecked():
+            self.mute_btn.setChecked(False)
+
+    def _apply_audio_boost(self):
+        mult = int(self.boost_spin.value())
+        cur_pos = self.player.position()
+        cur_rate = self.player.playbackRate() or 1.0
+        if mult <= 1:
+            self.video_path = self.orig_video_path
+            self.player.setMedia(QMediaContent(QUrl.fromLocalFile(self.orig_video_path)))
+            self.player.setPlaybackRate(cur_rate)
+            self.player.setPosition(cur_pos)
+            self.player.play()
+            return
+        ff_exe = get_ffmpeg_path()
+        if not ff_exe or not os.path.exists(ff_exe):
+            QMessageBox.information(self, "提示", "未检测到内置 FFmpeg，无法生成多倍音频增益")
+            return
+        import tempfile
+        out_path = os.path.join(tempfile.gettempdir(), f"starstream_boost_{os.getpid()}_{mult}x.mp4")
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        cmd = [
+            ff_exe, "-y", "-i", self.orig_video_path,
+            "-c:v", "copy",
+            "-af", f"volume={mult},alimiter=limit=0.95",
+            "-c:a", "aac", "-b:a", "192k",
+            out_path
+        ]
+        try:
+            self.apply_boost_btn.setEnabled(False)
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=60)
+            if res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                self._boost_tmp_files.append(out_path)
+                self.video_path = out_path
+                self.player.setMedia(QMediaContent(QUrl.fromLocalFile(out_path)))
+                self.player.setPlaybackRate(cur_rate)
+                self.player.setPosition(cur_pos)
+                self.player.play()
+            else:
+                QMessageBox.warning(self, "增益失败", "音频增益处理失败，请检查文件是否含有效音轨")
+        except Exception as e:
+            QMessageBox.warning(self, "增益失败", str(e))
+        finally:
+            self.apply_boost_btn.setEnabled(True)
+
+    def _on_dur_changed(self, dur: int):
+        self.pos_slider.setRange(0, max(0, dur))
+
+    def _on_pos_changed(self, pos: int):
+        if not self._dragging:
+            self.pos_slider.setValue(pos)
+        self.time_lbl.setText(f"{self._fmt_ms(pos)} / {self._fmt_ms(self.player.duration())}")
+
+    def _seek_released(self):
+        self._dragging = False
+        self.player.setPosition(self.pos_slider.value())
+
+    def _open_external(self):
+        self.player.pause()
+        try:
+            os.startfile(self.video_path)
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        try:
+            self.player.stop()
+        except Exception:
+            pass
+        for p in self._boost_tmp_files:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        super().closeEvent(event)
 
 
 def parse_speed_to_bytes(spd_str):
@@ -1537,9 +1741,24 @@ class MainWindow(QMainWindow):
         if not ids:
             return
         task_id = ids[0]
-        ok, msg = play_task_preview(task_id)
-        if ok:
+        task = task_manager.get_task(task_id)
+        save_path = (task or {}).get("output_path") or ""
+        if save_path and os.path.exists(save_path) and os.path.getsize(save_path) > 0:
+            ok, video_path, msg = True, save_path, "已加载完成视频"
+        else:
+            ok, video_path, msg = generate_task_preview(task_id)
+        if ok and video_path and os.path.exists(video_path):
             self.statusBar().showMessage(t("mw_preview_started", title=msg), 4000)
+            if HAS_QTMULTIMEDIA:
+                try:
+                    dlg = BuiltInPreviewDialog(video_path, (task or {}).get("title") or os.path.basename(video_path), self)
+                    dlg.exec_()
+                    return
+                except Exception:
+                    pass
+            ok2, msg2 = play_task_preview(task_id)
+            if not ok2:
+                QMessageBox.information(self, t("mw_preview_title"), t("mw_preview_fail", msg=msg2))
         else:
             QMessageBox.information(
                 self, t("mw_preview_title"),

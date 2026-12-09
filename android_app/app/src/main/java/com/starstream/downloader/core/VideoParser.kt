@@ -571,7 +571,7 @@ object VideoParser {
         when (obj) {
             is JSONObject -> {
                 val vid = obj.optJSONObject("video")
-                if (vid != null && vid.has("play_addr")) return obj
+                if (vid != null && (vid.has("play_addr") || vid.has("video_model") || vid.has("bit_rate"))) return obj
                 val keys = obj.keys()
                 while (keys.hasNext()) {
                     val found = findDouyinPlayNode(obj.opt(keys.next()))
@@ -588,6 +588,165 @@ object VideoParser {
         return null
     }
 
+    private fun decodeDouyinUrl(rawVal: String): String {
+        val s = rawVal.trim()
+        if (s.isEmpty()) return ""
+        if (s.startsWith("http://") || s.startsWith("https://")) return s.replace("playwm", "play")
+        if (s.startsWith("//")) return "https:" + s.replace("playwm", "play")
+        return try {
+            val decoded = String(android.util.Base64.decode(s, android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
+            when {
+                decoded.startsWith("http://") || decoded.startsWith("https://") -> decoded.replace("playwm", "play")
+                decoded.startsWith("//") -> "https:" + decoded.replace("playwm", "play")
+                else -> ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun extractDouyinStreams(item: JSONObject): Array<Any> {
+        val video = item.optJSONObject("video") ?: return arrayOf("", "", "1080P", 0)
+        val rawDur = item.optLong("duration", 0L).takeIf { it > 0L } ?: video.optLong("duration", 0L)
+        val durSec = (if (rawDur > 1000L) rawDur / 1000L else rawDur).toInt()
+
+        var bestVUrl = ""
+        var bestVScore = -1L
+        var bestHeight = video.optInt("height", 0)
+        var bestAUrl = ""
+        var bestABr = -1L
+
+        val vmRaw = video.opt("video_model")
+        val vmObj: JSONObject? = when (vmRaw) {
+            is JSONObject -> vmRaw
+            is String -> if (vmRaw.trim().startsWith("{")) try { JSONObject(vmRaw) } catch (_: Exception) { null } else null
+            else -> null
+        }
+        if (vmObj != null) {
+            val dyn = vmObj.optJSONObject("dynamic_video") ?: vmObj
+            val vList = dyn.optJSONArray("dynamic_video_list")
+            if (vList != null) {
+                for (i in 0 until vList.length()) {
+                    val vn = vList.optJSONObject(i) ?: continue
+                    val cand = decodeDouyinUrl(vn.optString("main_url").ifBlank { vn.optString("backup_url") })
+                    if (cand.isBlank()) continue
+                    val vw = vn.optInt("vwidth", vn.optInt("width", 0))
+                    val vh = vn.optInt("vheight", vn.optInt("height", 0))
+                    val br = vn.optLong("bitrate", 0L)
+                    val codec = vn.optString("codec_type", "")
+                    val minSide = if (vw > 0 && vh > 0) minOf(vw, vh) else maxOf(vw, vh)
+                    val score = minSide * 10_000_000L + br + (if (codec.contains("h264")) 5000L else 0L)
+                    if (score > bestVScore) {
+                        bestVScore = score
+                        bestVUrl = cand
+                        if (minSide > 0) bestHeight = minSide
+                    }
+                }
+            }
+            val aList = dyn.optJSONArray("dynamic_audio_list")
+            if (aList != null) {
+                for (i in 0 until aList.length()) {
+                    val an = aList.optJSONObject(i) ?: continue
+                    val candA = decodeDouyinUrl(an.optString("main_url").ifBlank { an.optString("backup_url") })
+                    if (candA.isBlank()) continue
+                    val br = an.optLong("bitrate", 0L)
+                    if (br >= bestABr) {
+                        bestABr = br
+                        bestAUrl = candA
+                    }
+                }
+            }
+        }
+
+        val bitRateArr = video.optJSONArray("bit_rate")
+        if (bitRateArr != null) {
+            for (i in 0 until bitRateArr.length()) {
+                val bn = bitRateArr.optJSONObject(i) ?: continue
+                val pa = bn.optJSONObject("play_addr") ?: continue
+                val urls = pa.optJSONArray("url_list") ?: continue
+                if (urls.length() == 0) continue
+                val cand = decodeDouyinUrl(urls.optString(0, ""))
+                if (cand.isBlank()) continue
+                val vw = pa.optInt("width", bn.optInt("width", 0))
+                val vh = pa.optInt("height", bn.optInt("height", 0))
+                val br = bn.optLong("bit_rate", 0L)
+                val minSide = if (vw > 0 && vh > 0) minOf(vw, vh) else maxOf(vw, vh)
+                val score = minSide * 10_000_000L + br
+                if (score > bestVScore) {
+                    bestVScore = score
+                    bestVUrl = cand
+                    if (minSide > 0) bestHeight = minSide
+                }
+            }
+        }
+
+        val audArr = video.optJSONArray("bit_rate_audio")
+        if (audArr != null) {
+            for (i in 0 until audArr.length()) {
+                val an = audArr.optJSONObject(i) ?: continue
+                val meta = an.optJSONObject("audio_meta") ?: an
+                val ulObj = meta.optJSONObject("url_list")
+                val ulArr = meta.optJSONArray("url_list")
+                val paArr = meta.optJSONObject("play_addr")?.optJSONArray("url_list")
+                val candA = when {
+                    ulObj != null -> decodeDouyinUrl(ulObj.optString("main_url").ifBlank { ulObj.optString("backup_url") })
+                    ulArr != null && ulArr.length() > 0 -> decodeDouyinUrl(ulArr.optString(0, ""))
+                    paArr != null && paArr.length() > 0 -> decodeDouyinUrl(paArr.optString(0, ""))
+                    else -> ""
+                }
+                if (candA.isNotBlank()) {
+                    val br = an.optLong("bit_rate", meta.optLong("bitrate", 0L))
+                    if (br >= bestABr) {
+                        bestABr = br
+                        bestAUrl = candA
+                    }
+                }
+            }
+        }
+
+        if (bestVUrl.isBlank()) {
+            val paUrls = video.optJSONObject("play_addr")?.optJSONArray("url_list")
+            if (paUrls != null && paUrls.length() > 0) {
+                bestVUrl = decodeDouyinUrl(paUrls.optString(0, ""))
+            }
+        }
+        val resLabel = if (bestHeight > 0) "${bestHeight}P" else "1080P"
+        return arrayOf(bestVUrl, bestAUrl, resLabel, durSec)
+    }
+
+    private fun buildDouyinParseResult(item: JSONObject, fallbackTitle: String, headers: MutableMap<String, String>): ParseResult? {
+        val streams = extractDouyinStreams(item)
+        var vUrl = streams[0] as String
+        var aUrl = streams[1] as String
+        val resLabel = streams[2] as String
+        val durSec = streams[3] as Int
+        if (!vUrl.startsWith("http")) return null
+        try {
+            val resolved = httpGetWithCookies(vUrl, headers)
+            if (resolved.finalUrl.startsWith("http")) vUrl = resolved.finalUrl
+        } catch (_: Exception) {}
+        if (aUrl.startsWith("http")) {
+            try {
+                val resolvedA = httpGetWithCookies(aUrl, headers)
+                if (resolvedA.finalUrl.startsWith("http")) aUrl = resolvedA.finalUrl
+            } catch (_: Exception) {}
+        } else {
+            aUrl = ""
+        }
+        val desc = item.optString("desc").trim().ifBlank { fallbackTitle }
+            .replace(Regex("[\\r\\n\\t]+"), " ").take(80)
+        return ParseResult(
+            success = true,
+            title = desc,
+            url = vUrl,
+            audioUrl = aUrl,
+            mediaType = if (aUrl.isNotBlank()) "dual_dash" else "video",
+            durationSec = durSec,
+            resolution = resLabel,
+            headers = mutableMapOf("User-Agent" to MOBILE_UA, "Referer" to "https://www.douyin.com/")
+        )
+    }
+
     private fun parseDouyin(url: String): ParseResult {
         return try {
             val mobHeaders = mutableMapOf("User-Agent" to MOBILE_UA)
@@ -597,7 +756,7 @@ object VideoParser {
                 ?: Regex("(?:item_ids|modal_id)=(\\d+)").find(finalUrl)
                 ?: Regex("\"aweme_?[iI]d\"\\s*:\\s*\"(\\d+)\"").find(pageRes.body)
 
-            // 引擎 0: 使用移动端 UA 访问 iesdouyin /share/video/{id}/ 解析内置 _ROUTER_DATA (绕过桌面端 JS WAF 验证)
+            // 引擎 0: 使用移动端 UA 访问 iesdouyin /share/video/{id}/ 解析内置 _ROUTER_DATA (绕过桌面端 JS WAF 验证，兼容音画分离)
             if (vidMatch != null) {
                 val vid = vidMatch.groupValues[1]
                 try {
@@ -605,29 +764,8 @@ object VideoParser {
                     val routerJson = extractJsonVar(shareRes.body, "_ROUTER_DATA")
                     val item = findDouyinPlayNode(routerJson)
                     if (item != null) {
-                        val desc = item.optString("desc").trim().ifBlank { "douyin_$vid" }
-                            .replace(Regex("[\\r\\n\\t]+"), " ").take(80)
-                        val urlList = item.optJSONObject("video")?.optJSONObject("play_addr")?.optJSONArray("url_list")
-                        if (urlList != null && urlList.length() > 0) {
-                            var rawPlay = urlList.optString(0, "").replace("playwm", "play")
-                            if (rawPlay.startsWith("http")) {
-                                try {
-                                    val resolved = httpGetWithCookies(rawPlay, mobHeaders)
-                                    if (resolved.finalUrl.startsWith("http")) rawPlay = resolved.finalUrl
-                                } catch (_: Exception) {}
-                                val rawDur = item.optInt("duration", 0)
-                                val durSec = if (rawDur > 1000) rawDur / 1000 else rawDur
-                                return ParseResult(
-                                    success = true,
-                                    title = desc,
-                                    url = rawPlay,
-                                    mediaType = "video",
-                                    durationSec = durSec,
-                                    resolution = "1080P",
-                                    headers = mutableMapOf("User-Agent" to MOBILE_UA, "Referer" to "https://www.douyin.com/")
-                                )
-                            }
-                        }
+                        val built = buildDouyinParseResult(item, "douyin_$vid", mobHeaders)
+                        if (built != null) return built
                     }
                 } catch (_: Exception) {}
             }
@@ -635,6 +773,12 @@ object VideoParser {
             val html = pageRes.body
             val title = Regex("<title>([^<]+)</title>").find(html)?.groupValues?.get(1)?.replace(" - 抖音", "")?.trim() ?: "抖音视频"
             val decoded = try { URLDecoder.decode(html, "UTF-8") } catch (_: Exception) { html }
+            val routerOrRender = extractJsonVar(decoded, "_ROUTER_DATA") ?: extractJsonVar(decoded, "RENDER_DATA")
+            val htmlItem = findDouyinPlayNode(routerOrRender)
+            if (htmlItem != null) {
+                val built = buildDouyinParseResult(htmlItem, title, mobHeaders)
+                if (built != null) return built
+            }
             val mPlay = Regex("\"play_addr\":\\{\"uri\":\"[^\"]*\",\"url_list\":\\[\"([^\"]+)\"").find(decoded)
                 ?: Regex("\"(https://[^\\s\"'<>]+\\.douyinvod\\.com/[^\\s\"'<>]+)\"").find(decoded)
             if (mPlay != null) {

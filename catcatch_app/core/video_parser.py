@@ -7,6 +7,7 @@ CatCatch Downloader - Universal Web Video Parser Engine (全网视频一键提�
 import os
 import re
 import json
+import base64
 import html as html_lib
 import time
 import threading
@@ -169,7 +170,8 @@ def _extract_json_object(text, marker):
 
 def _find_douyin_item(obj):
     if isinstance(obj, dict):
-        if "video" in obj and isinstance(obj["video"], dict) and "play_addr" in obj["video"]:
+        vid = obj.get("video")
+        if isinstance(vid, dict) and ("play_addr" in vid or "video_model" in vid or "bit_rate" in vid):
             return obj
         for v in obj.values():
             found = _find_douyin_item(v)
@@ -183,8 +185,157 @@ def _find_douyin_item(obj):
     return None
 
 
+def _decode_douyin_url(raw_val: str) -> str:
+    if not raw_val or not isinstance(raw_val, str):
+        return ""
+    s = raw_val.strip()
+    if s.startswith(("http://", "https://")):
+        return s.replace("playwm", "play")
+    if s.startswith("//"):
+        return "https:" + s.replace("playwm", "play")
+    try:
+        pad = "=" * (-len(s) % 4)
+        decoded = base64.b64decode(s + pad).decode("utf-8", errors="ignore").strip()
+        if decoded.startswith(("http://", "https://")):
+            return decoded.replace("playwm", "play")
+        if decoded.startswith("//"):
+            return "https:" + decoded.replace("playwm", "play")
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_douyin_streams(item: dict):
+    """提取抖音 item 中最高画质视频流与分离音轨（兼容 video_model / bit_rate_audio / play_addr）"""
+    if not isinstance(item, dict):
+        return "", "", "1080P", 0
+    video = item.get("video") if isinstance(item.get("video"), dict) else {}
+    raw_dur = item.get("duration") or video.get("duration") or 0
+    try:
+        dur_num = float(raw_dur)
+        dur_sec = int(dur_num / 1000) if dur_num > 1000 else int(dur_num)
+    except Exception:
+        dur_sec = 0
+
+    best_v_url = ""
+    best_v_score = -1
+    best_height = int(video.get("height") or 0)
+    best_a_url = ""
+    best_a_br = -1
+
+    # 1. video_model (DASH 动态音画分离模型，URL 可能为 Base64)
+    vm_raw = video.get("video_model")
+    vm = None
+    if isinstance(vm_raw, dict):
+        vm = vm_raw
+    elif isinstance(vm_raw, str) and vm_raw.strip().startswith("{"):
+        try:
+            vm = json.loads(vm_raw)
+        except Exception:
+            vm = None
+    if isinstance(vm, dict):
+        dyn = vm.get("dynamic_video") if isinstance(vm.get("dynamic_video"), dict) else vm
+        for v_node in (dyn.get("dynamic_video_list") or []):
+            if not isinstance(v_node, dict):
+                continue
+            cand = _decode_douyin_url(v_node.get("main_url") or v_node.get("backup_url") or "")
+            if not cand:
+                continue
+            vw = int(v_node.get("vwidth") or v_node.get("width") or 0)
+            vh = int(v_node.get("vheight") or v_node.get("height") or 0)
+            br = int(v_node.get("bitrate") or 0)
+            codec = str(v_node.get("codec_type") or "")
+            score = min(vw, vh) * 10000000 + br + (5000 if "h264" in codec else 0)
+            if score > best_v_score:
+                best_v_score = score
+                best_v_url = cand
+                if vh or vw:
+                    best_height = min(vw, vh) if (vw and vh) else max(vw, vh)
+
+        for a_node in (dyn.get("dynamic_audio_list") or []):
+            if not isinstance(a_node, dict):
+                continue
+            cand_a = _decode_douyin_url(a_node.get("main_url") or a_node.get("backup_url") or "")
+            if not cand_a:
+                continue
+            br = int(a_node.get("bitrate") or 0)
+            if br >= best_a_br:
+                best_a_br = br
+                best_a_url = cand_a
+
+    # 2. bit_rate & bit_rate_audio
+    for b_node in (video.get("bit_rate") or []):
+        if not isinstance(b_node, dict):
+            continue
+        pa = b_node.get("play_addr") if isinstance(b_node.get("play_addr"), dict) else {}
+        urls = pa.get("url_list") or []
+        cand = _decode_douyin_url(urls[0]) if urls else ""
+        if not cand:
+            continue
+        vw = int(pa.get("width") or b_node.get("width") or 0)
+        vh = int(pa.get("height") or b_node.get("height") or 0)
+        br = int(b_node.get("bit_rate") or 0)
+        score = min(vw, vh) * 10000000 + br
+        if score > best_v_score:
+            best_v_score = score
+            best_v_url = cand
+            if vh or vw:
+                best_height = min(vw, vh) if (vw and vh) else max(vw, vh)
+
+    for a_node in (video.get("bit_rate_audio") or []):
+        if not isinstance(a_node, dict):
+            continue
+        meta = a_node.get("audio_meta") if isinstance(a_node.get("audio_meta"), dict) else a_node
+        ul = meta.get("url_list")
+        cand_a = ""
+        if isinstance(ul, dict):
+            cand_a = _decode_douyin_url(ul.get("main_url") or ul.get("backup_url") or "")
+        elif isinstance(ul, list) and ul:
+            cand_a = _decode_douyin_url(ul[0])
+        elif isinstance(meta.get("play_addr"), dict) and meta["play_addr"].get("url_list"):
+            cand_a = _decode_douyin_url(meta["play_addr"]["url_list"][0])
+        if cand_a:
+            br = int(a_node.get("bit_rate") or meta.get("bitrate") or 0)
+            if br >= best_a_br:
+                best_a_br = br
+                best_a_url = cand_a
+
+    # 3. 兜底 play_addr
+    if not best_v_url:
+        pa_urls = ((video.get("play_addr") or {}).get("url_list")) or []
+        if pa_urls:
+            best_v_url = _decode_douyin_url(str(pa_urls[0]))
+
+    res_label = f"{best_height}P" if best_height > 0 else "1080P"
+    return best_v_url, best_a_url, res_label, dur_sec
+
+
+def _extract_douyin_item_from_html(raw_html: str):
+    """兼容桌面 SSR (__pace_f / RENDER_DATA / unescaped JSON) 中的 aweme 对象提取"""
+    for candidate in (raw_html, urllib.parse.unquote(raw_html)):
+        for marker in ("_ROUTER_DATA", "RENDER_DATA"):
+            obj = _extract_json_object(candidate, marker)
+            found = _find_douyin_item(obj) if obj else None
+            if found:
+                return found
+        # 查找转义/非转义 JSON 片段中的 play_addr / video_model
+        normalized = candidate.replace('\\"', '"').replace('\\\\', '\\') if '\\"aweme_id\\"' in candidate else candidate
+        for kw in ('"aweme_id"', '"video_model"', '"bit_rate_audio"'):
+            pos = normalized.find(kw)
+            if pos == -1:
+                continue
+            for back in range(pos, max(-1, pos - 600), -1):
+                if normalized[back] == "{":
+                    obj = _extract_json_object(normalized[back:], "{")
+                    found = _find_douyin_item(obj) if obj else None
+                    if found:
+                        return found
+                    break
+    return None
+
+
 def _parse_douyin(url, session):
-    """解析抖音无水印视频直链 (手机分享页 _ROUTER_DATA -> 静态源码 -> 移动端接口 -> yt-dlp -> 浏览器嗅探)"""
+    """解析抖音无水印视频直链与分离音画双流 (手机分享页 _ROUTER_DATA -> __pace_f/RENDER_DATA -> 移动端接口 -> yt-dlp -> 浏览器嗅探)"""
     mob_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
     try:
         # 优先使用移动端 UA 跟进短链，避免桌面端触发 JS 人机挑战页
@@ -197,6 +348,38 @@ def _parse_douyin(url, session):
         title = m_title.group(1).replace(" - 抖音", "").strip() if m_title else "抖音视频"
         title = re.sub(r'[\r\n\t]+', ' ', title).strip()
 
+        def _build_dy_result(item_obj, fallback_title: str, req_ua: str):
+            v_url, a_url, res_lbl, dur_s = _extract_douyin_streams(item_obj)
+            if not v_url:
+                return None
+            desc = (item_obj.get("desc") or fallback_title or "douyin_video").strip()
+            try:
+                r_cdn = session.get(v_url, headers={"User-Agent": req_ua}, allow_redirects=True, stream=True, timeout=6)
+                if r_cdn.url and r_cdn.url.startswith("http"):
+                    v_url = r_cdn.url
+                r_cdn.close()
+            except Exception:
+                pass
+            if a_url:
+                try:
+                    r_acdn = session.get(a_url, headers={"User-Agent": req_ua}, allow_redirects=True, stream=True, timeout=6)
+                    if r_acdn.url and r_acdn.url.startswith("http"):
+                        a_url = r_acdn.url
+                    r_acdn.close()
+                except Exception:
+                    pass
+            return {
+                "success": True,
+                "title": re.sub(r'[\r\n\t]+', ' ', desc)[:80],
+                "url": v_url,
+                "audio_url": a_url,
+                "media_type": "dual_dash" if a_url else "video",
+                "duration": dur_s,
+                "resolution": res_lbl,
+                "headers": {"User-Agent": req_ua, "Referer": "https://www.douyin.com/"},
+                "error": ""
+            }
+
         # 引擎 0: 移动端 iesdouyin /share/video/{id}/ 内嵌 _ROUTER_DATA (绕过桌面 JS 校验)
         if m_vid:
             vid = m_vid.group(1)
@@ -204,31 +387,18 @@ def _parse_douyin(url, session):
                 share_resp = session.get(f"https://www.iesdouyin.com/share/video/{vid}/", headers={"User-Agent": mob_ua}, timeout=8)
                 router_data = _extract_json_object(share_resp.text, "_ROUTER_DATA")
                 item = _find_douyin_item(router_data) if router_data else None
-                if item:
-                    desc = (item.get("desc") or title or f"douyin_{vid}").strip()
-                    url_list = ((item.get("video") or {}).get("play_addr") or {}).get("url_list") or []
-                    if url_list:
-                        clean_url = str(url_list[0]).replace("playwm", "play")
-                        # 跟进 iesdouyin/aweme/v1/play 重定向取得最终直链
-                        try:
-                            r_cdn = session.get(clean_url, headers={"User-Agent": mob_ua}, allow_redirects=True, stream=True, timeout=6)
-                            if r_cdn.url and r_cdn.url.startswith("http"):
-                                clean_url = r_cdn.url
-                            r_cdn.close()
-                        except Exception:
-                            pass
-                        return {
-                            "success": True,
-                            "title": re.sub(r'[\r\n\t]+', ' ', desc)[:80],
-                            "url": clean_url,
-                            "media_type": "video",
-                            "duration": int((item.get("duration") or 0) / 1000) if (item.get("duration") or 0) > 1000 else int(item.get("duration") or 0),
-                            "resolution": "1080P",
-                            "headers": {"User-Agent": mob_ua, "Referer": "https://www.douyin.com/"},
-                            "error": ""
-                        }
+                res_dict = _build_dy_result(item, title or f"douyin_{vid}", mob_ua) if item else None
+                if res_dict:
+                    return res_dict
             except Exception:
                 pass
+
+        # 引擎 1: 从网页源码提取完整 aweme JSON（含 __pace_f / RENDER_DATA / 音画分离），再兜底正则提取直链
+        html_item = _extract_douyin_item_from_html(html)
+        if html_item:
+            res_dict = _build_dy_result(html_item, title, mob_ua)
+            if res_dict:
+                return res_dict
 
         # 引擎 1: 从网页源码直接正则匹配视频直链 (支持 URL-Decode 深入解析 RENDER_DATA / _ROUTER_DATA)
         m_play = re.search(r'"play_addr":\{"uri":"[^"]*","url_list":\["([^"]+)"', html)
@@ -271,20 +441,9 @@ def _parse_douyin(url, session):
                     item_list = data.get("item_list", [])
                     if item_list:
                         item = item_list[0]
-                        desc = item.get("desc") or title
-                        play_addr = item.get("video", {}).get("play_addr", {}).get("url_list", [])
-                        if play_addr:
-                            clean_url = play_addr[0].replace("playwm", "play")
-                            return {
-                                "success": True,
-                                "title": desc,
-                                "url": clean_url,
-                                "media_type": "video",
-                                "duration": int(item.get("duration", 0) / 1000),
-                                "resolution": "高清",
-                                "headers": {"User-Agent": headers_mob["User-Agent"]},
-                                "error": ""
-                            }
+                        res_dict = _build_dy_result(item, title, headers_mob["User-Agent"])
+                        if res_dict:
+                            return res_dict
             except Exception:
                 pass
 

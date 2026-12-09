@@ -803,6 +803,16 @@ class SettingsDialog(QDialog):
             "custom_background_image": self.bg_edit.text().strip(),
             "background_opacity": self.opacity_slider.value() / 100.0,
         })
+        try:
+            from catcatch_app.core.task_manager import task_manager
+            new_tc = int(self.max_threads_spin.value())
+            with task_manager._lock:
+                for _t in task_manager._tasks:
+                    if _t.get("status") in ("waiting", "paused"):
+                        _t["thread_count"] = new_tc
+            task_manager.save_tasks()
+        except Exception:
+            pass
         if self.parent() and hasattr(self.parent(), "apply_theme"):
             self.parent().apply_theme()
 

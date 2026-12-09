@@ -86,7 +86,32 @@
       </button>
     </div>
 
-
+    <!-- 当前网页播放控制条（倍速最高16x + 音量增强最高800倍） -->
+    <div id="pagePlayerControlBar" class="page-player-bar">
+      <div class="player-ctrl-row">
+        <span class="player-ctrl-label" title="调节当前网页正在播放视频的速度 (0.25x ~ 16x)">倍速</span>
+        <div class="speed-chips" id="pageSpeedChips">
+          <button type="button" class="speed-chip" data-rate="0.5">0.5x</button>
+          <button type="button" class="speed-chip active" data-rate="1">1x</button>
+          <button type="button" class="speed-chip" data-rate="1.5">1.5x</button>
+          <button type="button" class="speed-chip" data-rate="2">2x</button>
+          <button type="button" class="speed-chip" data-rate="4">4x</button>
+          <button type="button" class="speed-chip" data-rate="8">8x</button>
+          <button type="button" class="speed-chip" data-rate="16">16x</button>
+        </div>
+        <button type="button" id="btnSpeedMinus" class="speed-step-btn" title="减速">-</button>
+        <span id="pageSpeedVal" class="player-ctrl-val">1.0x</span>
+        <button type="button" id="btnSpeedPlus" class="speed-step-btn" title="加速 (最高16x)">+</button>
+      </div>
+      <div class="player-ctrl-row">
+        <span class="player-ctrl-label" title="支持 0%~800% 滑块调节与最高 800 倍音频增益">音量</span>
+        <button type="button" id="btnPageMute" class="player-mute-btn" title="静音切换">🔊</button>
+        <input id="pageVolumeSlider" type="range" min="0" max="800" step="10" value="100" class="player-vol-slider">
+        <input id="pageVolumeBoostInput" type="number" min="0" max="800" step="1" value="1" title="直接输入放大倍数 (最高 800 倍)" class="player-boost-input">
+        <span id="pageVolumeVal" class="player-ctrl-val">100%</span>
+        <button type="button" id="btnPageMaxBoost" class="speed-chip" title="一键恢复原声或切换 800 倍极限增益">800倍</button>
+      </div>
+    </div>
 
     <!-- 分类 Tabs -->
     <nav class="category-tabs">
@@ -150,6 +175,25 @@
         <div class="modal-body">
           <video id="previewVideo" controls autoplay></video>
           <audio id="previewAudio" controls autoplay class="hidden"></audio>
+          <div id="previewPlaybackBar" class="preview-player-bar">
+            <span class="player-ctrl-label">倍速</span>
+            <select id="previewSpeedSelect" class="preview-speed-select">
+              <option value="0.5">0.5x</option>
+              <option value="0.75">0.75x</option>
+              <option value="1" selected>1.0x</option>
+              <option value="1.25">1.25x</option>
+              <option value="1.5">1.5x</option>
+              <option value="2">2.0x</option>
+              <option value="4">4.0x</option>
+              <option value="8">8.0x</option>
+              <option value="12">12x</option>
+              <option value="16">16x</option>
+            </select>
+            <button type="button" id="previewMuteBtn" class="player-mute-btn" title="静音切换">🔊</button>
+            <input id="previewVolumeSlider" type="range" min="0" max="800" step="10" value="100" class="player-vol-slider">
+            <input id="previewVolumeBoostInput" type="number" min="0" max="800" step="1" value="1" title="声音放大倍数 (最高 800 倍)" class="player-boost-input">
+            <span id="previewVolumeVal" class="player-ctrl-val">100%</span>
+          </div>
           <div id="previewStatus" style="font-size:12px;line-height:1.5;color:#a1a1aa;margin-top:8px;word-break:break-all;">正在准备播放…</div>
           <div style="display:flex;gap:8px;margin-top:8px;">
             <button id="previewInlineBtn" class="btn-sm btn-secondary" style="flex:1;">在网页内播放</button>

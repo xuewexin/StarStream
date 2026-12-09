@@ -1379,16 +1379,27 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
 
         if _is_loopback or should_bypass_proxy(url) or custom_proxy.lower() in ["direct", "none"]:
             final_proxy = "direct"
-        elif custom_proxy.lower() in ["auto", "default", "__default__", ""]:
-            final_proxy = config.get_effective_proxy(validate=True) or ""
-            if not final_proxy and mode == "system":
-                sys_p = detect_system_proxy()
-                final_proxy = sys_p if (sys_p and is_proxy_alive(sys_p, timeout=0.5)[0]) else ""
-            # 保留 "auto" 语义，允许下载引擎直连优先并在超时时自动探测本机在线代理兜底
-            final_proxy = final_proxy or "auto"
-        elif custom_proxy.lower() in ["system", "__system__"]:
-            sys_p = detect_system_proxy()
-            final_proxy = sys_p if (sys_p and is_proxy_alive(sys_p, timeout=0.5)[0]) else "auto"
+        elif custom_proxy.lower() in ["auto", "default", "__default__", "", "system", "__system__"]:
+            if mode == "manual":
+                final_proxy = config.get_effective_proxy(validate=True) or "auto"
+            else:
+                # 直连极速优先：跟随系统/自动模式下先 1.2s 快测目标直连是否通畅，通畅直接走直连拉满宽带（避免慢速代理把 64 线程锁死在 2-3MB/s），仅直连受阻才走系统/本地代理
+                direct_ok = False
+                try:
+                    import requests as _rq
+                    _ds = _rq.Session()
+                    _ds.trust_env = False
+                    _pr = _ds.head(url, headers={k: v for k, v in headers.items() if v}, allow_redirects=True, timeout=1.2)
+                    if _pr.status_code < 500:
+                        direct_ok = True
+                except Exception:
+                    pass
+                if direct_ok:
+                    final_proxy = "direct"
+                else:
+                    sys_p = detect_system_proxy()
+                    eff_p = config.get_effective_proxy(validate=True) or (sys_p if (sys_p and is_proxy_alive(sys_p, timeout=0.5)[0]) else "")
+                    final_proxy = eff_p or "auto"
         else:
             candidate = normalize_proxy_url(custom_proxy)
             if candidate and is_proxy_alive(candidate, timeout=0.5)[0]:

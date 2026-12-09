@@ -37,13 +37,17 @@ def _normalize_requests_proxy(proxy):
     return p
 
 
-def get_requests_session(proxy=None):
+def get_requests_session(proxy=None, pool_size=128):
     s = requests.Session()
     p_norm = _normalize_requests_proxy(proxy)
     if p_norm:
         s.proxies = {"http": p_norm, "https": p_norm}
     else:
         s.trust_env = False
+    psz = max(64, int(pool_size or 128))
+    adapter = requests.adapters.HTTPAdapter(pool_connections=psz, pool_maxsize=psz)
+    s.mount("http://", adapter)
+    s.mount("https://", adapter)
     return s
 
 
@@ -224,8 +228,9 @@ class FileDownloadTask:
                             proxy = None
         else:
             proxy = None
+        req_threads = int(self.task_data.get("thread_count", config.get("max_threads_per_task", 16)) or 16)
         self.proxy = proxy
-        self.session = get_requests_session(proxy)
+        self.session = get_requests_session(proxy, pool_size=max(64, req_threads * 2))
 
         # 尝试跟随爬取浏览器同步最新凭证与 Cookie
         try:
@@ -383,6 +388,7 @@ class FileDownloadTask:
 
         last_time = time.time()
         last_downloaded = 0
+        cur_total_acc = sum(downloaded_bytes)
         peak_speed = 0.0
 
         def download_chunk(idx, start_byte, end_byte):
@@ -397,6 +403,7 @@ class FileDownloadTask:
                     cur_start = start_byte + existing_bytes
                     with lock:
                         downloaded_bytes[idx] = existing_bytes
+                        cur_total_acc += existing_bytes
 
             if cur_start > end_byte:
                 return
@@ -433,31 +440,32 @@ class FileDownloadTask:
                         if r.status_code not in (200, 206):
                             r.raise_for_status()
                         with open(part_path, mode) as f:
-                            for chunk in r.iter_content(chunk_size=64 * 1024):
+                            for chunk in r.iter_content(chunk_size=256 * 1024):
                                 if self._is_cancelled or self._is_paused:
                                     return
                                 if chunk:
                                     f.write(chunk)
-                                    cur_start += len(chunk)
+                                    clen = len(chunk)
+                                    cur_start += clen
                                     with lock:
-                                        downloaded_bytes[idx] += len(chunk)
-                                        cur_total = sum(downloaded_bytes)
+                                        downloaded_bytes[idx] += clen
+                                        cur_total_acc += clen
                                         now = time.time()
-                                        if now - last_time >= 0.2:
-                                            speed = (cur_total - last_downloaded) / (now - last_time)
+                                        if now - last_time >= 0.25:
+                                            speed = (cur_total_acc - last_downloaded) / (now - last_time)
                                             last_time = now
-                                            last_downloaded = cur_total
+                                            last_downloaded = cur_total_acc
 
                                             if speed > peak_speed:
                                                 peak_speed = speed
 
-                                            pct = (cur_total / total_size) * 100.0 if total_size > 0 else 0
+                                            pct = (cur_total_acc / total_size) * 100.0 if total_size > 0 else 0
                                             spd_str = f"{format_size(speed)}/s"
-                                            eta_sec = int((total_size - cur_total) / speed) if speed > 0 else 0
+                                            eta_sec = int((total_size - cur_total_acc) / speed) if speed > 0 else 0
                                             eta_str = f"{eta_sec // 60:02d}:{eta_sec % 60:02d}"
 
                                             if self.on_progress:
-                                                self.on_progress(pct, spd_str, eta_str, cur_total, total_size)
+                                                self.on_progress(pct, spd_str, eta_str, cur_total_acc, total_size)
 
                     if cur_start > end_byte:
                         return
@@ -569,7 +577,7 @@ class FileDownloadTask:
                             total_size = int(cl) + (cur_dl if mode == "ab" else 0)
 
                     with open(tmp_out, mode) as f:
-                        for chunk in r.iter_content(chunk_size=64 * 1024):
+                        for chunk in r.iter_content(chunk_size=256 * 1024):
                             if self._is_cancelled or self._is_paused:
                                 break
                             if chunk:
@@ -700,19 +708,51 @@ class FileDownloadTask:
         if self.on_progress:
             self.on_progress(90.0, "混流封装中", "00:02", 0, 0)
 
-        # 显式流映射（-map 0:v:0 -map 1:a:0 彻底避免静音轨或默认选轨错误丢弃真实音频）
-        cmd = [
-            ff_exe, "-y",
-            "-i", tmp_video,
-            "-i", tmp_audio,
-            "-map", "0:v:0",
-            "-map", "1:a:0",
-            "-c:v", "copy",
-            "-c:a", "copy",
-            "-movflags", "+faststart",
-            final_mp4
-        ]
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+        # 抖音/通用 dual_dash 智能校验：若独立音频轨异常（不含有效音频流），则保留视频轨原声以避免误抹音
+        has_valid_audio_track = True
+        try:
+            ffprobe_exe = os.path.join(os.path.dirname(ff_exe), "ffprobe.exe" if os.name == "nt" else "ffprobe")
+            if os.path.exists(ffprobe_exe):
+                pr_a = subprocess.run(
+                    [ffprobe_exe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", tmp_audio],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=15
+                )
+                if not pr_a.stdout.decode("utf-8", errors="ignore").strip():
+                    pr_v = subprocess.run(
+                        [ffprobe_exe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", tmp_video],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=15
+                    )
+                    if pr_v.stdout.decode("utf-8", errors="ignore").strip():
+                        has_valid_audio_track = False
+                        if self.on_log:
+                            self.on_log("[音画合一] 检测到视频轨已自带完整音轨，保留原音轨封装")
+        except Exception:
+            pass
+
+        # 显式流映射（-map 0:v:0 -map 1:a:0 彻底避免静音轨或默认选轨错误丢弃真实音频）
+        cmd = (
+            [
+                ff_exe, "-y",
+                "-i", tmp_video,
+                "-i", tmp_audio,
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "copy",
+                "-movflags", "+faststart",
+                final_mp4
+            ]
+            if has_valid_audio_track
+            else [
+                ff_exe, "-y",
+                "-i", tmp_video,
+                "-c", "copy",
+                "-movflags", "+faststart",
+                final_mp4
+            ]
+        )
         try:
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=120)
             # 若无损 copy 混流受阻（例如部分音轨编码非 AAC，无法以 copy 形式装入 MP4），自动降级为 AAC 极速转码混流
@@ -858,7 +898,7 @@ class FileDownloadTask:
                         if r.status_code not in (200, 206):
                             r.raise_for_status()
                         with open(part_path, mode) as f:
-                            for chunk in r.iter_content(chunk_size=64 * 1024):
+                            for chunk in r.iter_content(chunk_size=256 * 1024):
                                 if self._is_cancelled or self._is_paused:
                                     return
                                 if chunk:
@@ -962,7 +1002,7 @@ class FileDownloadTask:
                             total_size = int(cl) + (cur_dl if mode == "ab" else 0)
 
                     with open(tmp_out, mode) as f:
-                        for chunk in r.iter_content(chunk_size=64 * 1024):
+                        for chunk in r.iter_content(chunk_size=256 * 1024):
                             if self._is_cancelled or self._is_paused:
                                 break
                             if chunk:

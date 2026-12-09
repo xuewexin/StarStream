@@ -19,7 +19,131 @@
   // 改由 background 用 scripting API 注入 MAIN world（含深层 iframe），
   // inject.js 自带幂等标志，双通道不会重复 hook。
   try {
+    if (window === window.top) {
+      chrome.runtime.sendMessage({ action: 'PAGE_RELOADED', pageUrl: window.location.href }).catch(() => {});
+    }
     chrome.runtime.sendMessage({ action: 'ENSURE_MAIN_INJECT' }).catch(() => {});
+  } catch (e) {}
+
+  // 网页视频倍速与音量增强控制（支持 0.25x~16.0x 倍速与最高 800 倍音量增益）
+  const pageMediaControl = { rate: 1.0, volume: 1.0, muted: false };
+  const gainNodeMap = new WeakMap();
+  let sharedAudioCtx = null;
+
+  async function ensureGainNode(el) {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
+      if (sharedAudioCtx.state === 'suspended') {
+        await sharedAudioCtx.resume().catch(() => {});
+      }
+      if (sharedAudioCtx.state !== 'running') {
+        return null;
+      }
+      let entry = gainNodeMap.get(el);
+      if (!entry) {
+        const src = sharedAudioCtx.createMediaElementSource(el);
+        const gain = sharedAudioCtx.createGain();
+        src.connect(gain);
+        gain.connect(sharedAudioCtx.destination);
+        entry = { gain };
+        gainNodeMap.set(el, entry);
+      }
+      return entry.gain;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function applyMediaControlToEl(el) {
+    if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+    try {
+      const targetRate = Math.max(0.25, Math.min(16.0, Number(pageMediaControl.rate) || 1.0));
+      if (Math.abs((el.playbackRate || 1) - targetRate) > 0.01) {
+        el.playbackRate = targetRate;
+      }
+      const vol = Math.max(0, Math.min(800.0, Number(pageMediaControl.volume)));
+      const normalizedVol = Number.isFinite(vol) ? vol : 1.0;
+      if (pageMediaControl.viaTabCapture && normalizedVol > 1.0) {
+        el.muted = Boolean(pageMediaControl.muted);
+        el.volume = 1.0;
+        return;
+      }
+      el.muted = Boolean(pageMediaControl.muted) || normalizedVol === 0;
+      if (normalizedVol <= 1.0) {
+        el.volume = normalizedVol;
+        const existingGain = gainNodeMap.get(el);
+        if (existingGain && existingGain.gain) {
+          existingGain.gain.gain.value = 1.0;
+        }
+      } else {
+        el.volume = 1.0;
+        ensureGainNode(el).then((g) => {
+          if (g) g.gain.value = Math.max(0, Math.min(800.0, Number(pageMediaControl.volume) || 1.0));
+        });
+      }
+    } catch (e) {}
+  }
+
+  function applyPageMediaControl(nextState, persist = true) {
+    if (nextState) {
+      if (nextState.rate !== undefined) {
+        pageMediaControl.rate = Math.max(0.25, Math.min(16.0, Number(nextState.rate) || 1.0));
+      }
+      if (nextState.volume !== undefined) {
+        const v = Number(nextState.volume);
+        if (Number.isFinite(v)) pageMediaControl.volume = Math.max(0, Math.min(800.0, v));
+      }
+      if (nextState.muted !== undefined) {
+        pageMediaControl.muted = Boolean(nextState.muted);
+      }
+      if (nextState.viaTabCapture !== undefined) {
+        pageMediaControl.viaTabCapture = Boolean(nextState.viaTabCapture);
+      }
+    }
+    document.querySelectorAll('video, audio').forEach((el) => applyMediaControlToEl(el));
+    if (persist) {
+      try {
+        chrome.storage.local.set({ mediaPlayerControl: { ...pageMediaControl } }).catch(() => {});
+      } catch (e) {}
+    }
+    return { ...pageMediaControl };
+  }
+
+  function isCustomizedMediaControl() {
+    return (
+      Math.abs(pageMediaControl.rate - 1.0) > 0.01 ||
+      Math.abs(pageMediaControl.volume - 1.0) > 0.01 ||
+      pageMediaControl.muted
+    );
+  }
+
+  try {
+    chrome.storage.local.get(['mediaPlayerControl'], (res) => {
+      if (res && res.mediaPlayerControl) {
+        if (res.mediaPlayerControl.rate !== undefined) {
+          pageMediaControl.rate = Math.max(0.25, Math.min(16.0, Number(res.mediaPlayerControl.rate) || 1.0));
+        }
+        if (res.mediaPlayerControl.volume !== undefined) {
+          pageMediaControl.volume = Math.max(0, Math.min(800.0, Number(res.mediaPlayerControl.volume)));
+        }
+        if (res.mediaPlayerControl.muted !== undefined) pageMediaControl.muted = Boolean(res.mediaPlayerControl.muted);
+        if (isCustomizedMediaControl()) {
+          applyPageMediaControl(null, false);
+        }
+      }
+    });
+    document.addEventListener('play', (e) => {
+      if (e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO') && isCustomizedMediaControl()) {
+        applyMediaControlToEl(e.target);
+      }
+    }, true);
+    document.addEventListener('loadedmetadata', (e) => {
+      if (e.target && (e.target.tagName === 'VIDEO' || e.target.tagName === 'AUDIO') && isCustomizedMediaControl()) {
+        applyMediaControlToEl(e.target);
+      }
+    }, true);
   } catch (e) {}
 
   if (typeof ExtI18n !== 'undefined') {
@@ -49,15 +173,83 @@
     if (!url) return false;
     return /(bilivideo\.(com|cn)|hdslb\.com|\/upgcxcode\/|\bgen=playurlv3\b|\b\d{6,14}-\d+-\d+\.m4s\b)/i.test(url);
   }
+  function isDouyinSite() {
+    const host = (window.location.hostname || '').toLowerCase();
+    return host.includes('douyin.com') || host.includes('iesdouyin.com');
+  }
+  function isDouyinVodUrl(url) {
+    if (!url) return false;
+    return /(douyinvod\.com|bytevcloudvod\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play)/i.test(url);
+  }
   function isFragmentUrl(url) {
     if (!url) return true;
     const clean = String(url).split('#')[0];
     if (PLAYLIST_REGEX.test(clean)) return false;
     if (isBiliDashUrl(clean)) return false;
-    if (SEGMENT_REGEX.test(clean)) return true;
     if (/(^|\/)(init\.mp4|init\.m4s)$/i.test(clean.split('?')[0])) return true;
     if (/(^|\/)(segment|chunk|frag|seg|part)[-_.]?\d+\.(ts|m4s|mp4|m4v)/i.test(clean)) return true;
+    if (isDouyinVodUrl(clean)) return false;
+    if (SEGMENT_REGEX.test(clean)) return true;
     return false;
+  }
+  function getActiveDouyinVideoEl() {
+    const activeWrap = document.querySelector('[data-e2e="feed-active-video"]');
+    if (activeWrap) {
+      const v = activeWrap.querySelector('video');
+      if (v) return v;
+    }
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const videos = Array.from(document.querySelectorAll('video'));
+    let best = null;
+    let bestScore = -1;
+    for (const v of videos) {
+      const rect = v.getBoundingClientRect();
+      if (rect.width < 100 || rect.height < 100) continue;
+      const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+      const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+      const area = visW * visH;
+      if (area <= 0) continue;
+      let score = area;
+      if (!v.paused && !v.ended) score *= 4;
+      if (v.closest('[data-e2e="feed-active-video"], [class*="swiper-slide-active"]')) score *= 3;
+      if (score > bestScore) { bestScore = score; best = v; }
+    }
+    return best;
+  }
+  function queryActiveDouyinInfoFromPage(timeoutMs = 150) {
+    if (!isDouyinSite()) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const reqId = 'dy_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+      let done = false;
+      const timer = setTimeout(() => {
+        if (!done) {
+          done = true;
+          window.removeEventListener('message', onMsg);
+          resolve(null);
+        }
+      }, timeoutMs);
+      function onMsg(ev) {
+        if (ev.source !== window || !ev.data || ev.data.source !== 'CATCATCH_ACTIVE_DOUYIN_INFO' || ev.data.reqId !== reqId) return;
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          window.removeEventListener('message', onMsg);
+          resolve(ev.data.payload || null);
+        }
+      }
+      window.addEventListener('message', onMsg);
+      try {
+        window.postMessage({ action: 'CATCATCH_GET_ACTIVE_DOUYIN_INFO', reqId }, '*');
+      } catch (e) {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          window.removeEventListener('message', onMsg);
+          resolve(null);
+        }
+      }
+    });
   }
 
   // 标题清理与播放器名字剔除助手
@@ -92,9 +284,24 @@
     return title.trim() || fallbackTabTitle || defaultTitle;
   }
 
-  // 2. 接收来自 inject.js 的深层嗅探消息
+  // 2. 接收来自 inject.js 的深层嗅探消息与抖音目录/活跃视频状态
   window.addEventListener('message', (event) => {
-    if (event.source !== window || !event.data || event.data.source !== 'CATCATCH_INJECTOR') return;
+    if (event.source !== window || !event.data) return;
+    if (event.data.source === 'CATCATCH_DOUYIN_CATALOG' && event.data.payload) {
+      chrome.runtime.sendMessage({
+        action: 'DOUYIN_CATALOG',
+        data: event.data.payload
+      }).catch(() => {});
+      return;
+    }
+    if (event.data.source === 'CATCATCH_DOUYIN_ACTIVE' && event.data.payload) {
+      chrome.runtime.sendMessage({
+        action: 'DOUYIN_ACTIVE_VIDEO',
+        data: event.data.payload
+      }).catch(() => {});
+      return;
+    }
+    if (event.data.source !== 'CATCATCH_INJECTOR') return;
     const payload = event.data.payload;
     if (!payload || !payload.url || payload.url.startsWith('blob:') || isFragmentUrl(payload.url)) return;
 
@@ -669,12 +876,41 @@
       return true;
     }
 
+    if (message && message.action === 'GET_PAGE_MEDIA_STATE') {
+      const mediaNodes = document.querySelectorAll('video, audio');
+      const activeEl = (isDouyinSite() && getActiveDouyinVideoEl()) || mediaNodes[0] || null;
+      const curRate = activeEl ? Number(activeEl.playbackRate || pageMediaControl.rate || 1) : pageMediaControl.rate;
+      const existingGain = activeEl ? gainNodeMap.get(activeEl) : null;
+      const curVol = (pageMediaControl.viaTabCapture && pageMediaControl.volume > 1)
+        ? pageMediaControl.volume
+        : (existingGain && existingGain.gain && existingGain.gain.gain.value > 1
+          ? existingGain.gain.gain.value
+          : (activeEl ? Number(activeEl.volume) : pageMediaControl.volume));
+      const curMuted = activeEl ? Boolean(activeEl.muted) : pageMediaControl.muted;
+      sendResponse({
+        hasMedia: mediaNodes.length > 0,
+        rate: Number((curRate || 1).toFixed(2)),
+        volume: Number((Number.isFinite(curVol) ? curVol : 1).toFixed(2)),
+        muted: curMuted
+      });
+      return true;
+    }
+
+    if (message && message.action === 'SET_PAGE_MEDIA_STATE') {
+      const applied = applyPageMediaControl(message.data || {}, true);
+      sendResponse({ status: 'ok', ...applied });
+      return true;
+    }
+
     if (message && message.action === 'RESNIFF_ACTIVE_TAB') {
       try {
         window.postMessage({ action: 'CATCATCH_DO_RESNIFF' }, '*');
       } catch (e) {}
       try {
-        document.querySelectorAll('video, audio').forEach((el) => {
+        const targets = isDouyinSite()
+          ? (() => { const av = getActiveDouyinVideoEl(); return av ? [av] : []; })()
+          : Array.from(document.querySelectorAll('video, audio'));
+        targets.forEach((el) => {
           const src = el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-video');
           const ctx = collectTitleContext(el, '', src || '');
           const titleCandidates = ctx.candidates;
@@ -690,6 +926,7 @@
                 pageUrl: window.location.href,
                 referer: window.location.href,
                 mediaType: el.tagName.toLowerCase() === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
+                isActivePlay: isDouyinSite(),
                 sourceType: 'content_script_resniff'
               }
             }).catch(() => {});
@@ -708,6 +945,7 @@
                   pageUrl: window.location.href,
                   referer: window.location.href,
                   mediaType: PLAYLIST_REGEX.test(sSrc) ? 'm3u8' : 'video',
+                  isActivePlay: isDouyinSite(),
                   sourceType: 'content_script_resniff_source'
                 }
               }).catch(() => {});
@@ -958,6 +1196,8 @@
       directMedia = { url: rawSrc, mediaType: 'video', format: 'MP4' };
     }
 
+    const dyInfo = isDouyinSite() ? await queryActiveDouyinInfoFromPage(150) : null;
+
     // 若为 blob: 协议（MediaSource 流）或需要获取标签页元数据，向 background 查询
     return new Promise((resolve) => {
       chrome.runtime.sendMessage({
@@ -971,8 +1211,26 @@
           const durSec = Number.isFinite(rawDurSec) && rawDurSec > 0 ? Math.floor(rawDurSec) : 0;
           const nonAds = res.media.filter((i) => !i.isAd || durSec > 45);
           const pool = nonAds.length > 0 ? nonAds : res.media;
-          // 默认选择「时长最长 → 画质最高」的正片
+          const isExactMatch = (it) => {
+            if (!it) return false;
+            if (directMedia && it.url === directMedia.url) return true;
+            if (dyInfo && dyInfo.awemeId && it.awemeId && it.awemeId === dyInfo.awemeId && it.mediaType !== 'audio') return true;
+            if (dyInfo && dyInfo.videoUrl && it.url === dyInfo.videoUrl) return true;
+            return false;
+          };
+          // 优先精确匹配当前播放器 / 活跃视频，其次「正在播放 → 时长最长 → 画质最高」
           pool.sort((a, b) => {
+            const exA = isExactMatch(a) ? 1 : 0;
+            const exB = isExactMatch(b) ? 1 : 0;
+            if (exA !== exB) return exB - exA;
+
+            const actA = a.isActive ? 1 : 0;
+            const actB = b.isActive ? 1 : 0;
+            if (actA !== actB) return actB - actA;
+            if (actA && actB && (a.activeTimestamp || 0) !== (b.activeTimestamp || 0)) {
+              return (b.activeTimestamp || 0) - (a.activeTimestamp || 0);
+            }
+
             if (!a.isAd && b.isAd) return -1;
             if (a.isAd && !b.isAd) return 1;
 
@@ -996,26 +1254,70 @@
 
             return (b.timestamp || 0) - (a.timestamp || 0);
           });
-          const chosen = pool[0];
-          if (!chosen.audioUrl && (chosen.mediaType === 'bili_dash' || chosen.mediaType === 'video' || (chosen.url && chosen.url.includes('bilivideo')))) {
-            const aTrack = pool.find(it => it.mediaType === 'audio' || (it.url && it.url.includes('30280.m4s')));
+          let chosen = pool[0];
+          if (dyInfo && dyInfo.videoUrl && !isExactMatch(chosen)) {
+            chosen = {
+              url: dyInfo.videoUrl,
+              audioUrl: dyInfo.audioUrl || '',
+              mediaType: dyInfo.audioUrl ? 'dual_dash' : 'video',
+              resolution: dyInfo.resolution || '',
+              duration: dyInfo.duration || 0,
+              pageTitle: dyInfo.title || '',
+              awemeId: dyInfo.awemeId || '',
+              referer: window.location.href,
+              userAgent: navigator.userAgent,
+              cookie: document.cookie || ''
+            };
+          } else if (dyInfo && dyInfo.audioUrl && isExactMatch(chosen) && !chosen.audioUrl) {
+            chosen = { ...chosen, audioUrl: dyInfo.audioUrl, mediaType: 'dual_dash' };
+          }
+
+          if (!chosen.audioUrl && (chosen.mediaType === 'bili_dash' || chosen.mediaType === 'dual_dash' || chosen.mediaType === 'video' || (chosen.url && chosen.url.includes('bilivideo')))) {
+            const isDyChosen = isDouyinVodUrl(chosen.url) || isDouyinSite();
+            const aTrack = pool.find((it) => {
+              const isAud = it.mediaType === 'audio' || (it.url && it.url.includes('30280.m4s'));
+              if (!isAud) return false;
+              if (isDyChosen) {
+                if (chosen.awemeId && it.awemeId) return it.awemeId === chosen.awemeId;
+                if (chosen.vid && it.vid) return it.vid === chosen.vid;
+                return false;
+              }
+              return true;
+            });
             if (aTrack) {
               chosen.audioUrl = aTrack.url;
-              chosen.mediaType = 'bili_dash';
+              chosen.mediaType = isDyChosen ? 'dual_dash' : 'bili_dash';
             }
           }
-          const chosenTitle = !isGenericFeedTitle(tabTitle) ? tabTitle : (!isGenericFeedTitle(chosen.pageTitle) ? chosen.pageTitle : resolveBestPageTitle(mediaEl));
+          const isDual = Boolean(chosen.audioUrl) || chosen.mediaType === 'bili_dash' || chosen.mediaType === 'dual_dash';
+          const chosenTitle = (dyInfo && dyInfo.title && !isGenericFeedTitle(dyInfo.title))
+            ? dyInfo.title
+            : (!isGenericFeedTitle(chosen.pageTitle) ? chosen.pageTitle : (!isGenericFeedTitle(tabTitle) ? tabTitle : resolveBestPageTitle(mediaEl)));
           resolve({
             url: chosen.url,
             audioUrl: chosen.audioUrl || '',
-            mediaType: chosen.mediaType || 'm3u8',
-            format: (chosen.mediaType || 'm3u8').toUpperCase(),
-            resolution: bestResOf(chosen),
-            duration: chosen.duration || 0,
+            mediaType: isDual ? (isDouyinSite() || isDouyinVodUrl(chosen.url) ? 'dual_dash' : (chosen.mediaType || 'bili_dash')) : (chosen.mediaType || 'm3u8'),
+            format: isDual ? '音画合一' : (chosen.mediaType || 'm3u8').toUpperCase(),
+            resolution: bestResOf(chosen) || (dyInfo && dyInfo.resolution) || '',
+            duration: chosen.duration || (dyInfo && dyInfo.duration) || 0,
             tabTitle: chosenTitle,
-            referer: chosen.referer || '',
-            userAgent: chosen.userAgent || '',
+            referer: chosen.referer || window.location.href,
+            userAgent: chosen.userAgent || navigator.userAgent,
             cookie: chosen.cookie || ''
+          });
+        } else if (dyInfo && dyInfo.videoUrl) {
+          const isDual = Boolean(dyInfo.audioUrl);
+          resolve({
+            url: dyInfo.videoUrl,
+            audioUrl: dyInfo.audioUrl || '',
+            mediaType: isDual ? 'dual_dash' : 'video',
+            format: isDual ? '音画合一' : 'MP4',
+            resolution: dyInfo.resolution || '',
+            duration: dyInfo.duration || 0,
+            tabTitle: dyInfo.title || (!isGenericFeedTitle(tabTitle) ? tabTitle : resolveBestPageTitle(mediaEl)),
+            referer: window.location.href,
+            userAgent: navigator.userAgent,
+            cookie: document.cookie || ''
           });
         } else if (directMedia) {
           directMedia.tabTitle = !isGenericFeedTitle(tabTitle) ? tabTitle : resolveBestPageTitle(mediaEl);
@@ -1092,6 +1394,23 @@
         <select id="catcatchTitleSelect" style="display:${titleCandidates.length > 1 ? 'block' : 'none'};width:100%;box-sizing:border-box;background:#1f2026;color:#a1a1aa;border:1px solid #30333b;border-radius:4px;padding:3px 6px;font-size:11px;outline:none;"></select>
       </div>
       <div id="catcatchPanelContent" class="catcatch-panel-info">${t('cap_locating', '正在定位真实视频流...')}</div>
+      <div class="catcatch-config-row" style="display:flex;align-items:center;gap:5px;margin:6px 0;font-size:11px;color:#a1a1aa;flex-wrap:wrap;">
+        <span>倍速:</span>
+        <select id="catcatchSpeedSelect" style="background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:4px;padding:3px 5px;font-size:11px;outline:none;">
+          <option value="0.5">0.5x</option>
+          <option value="1">1.0x</option>
+          <option value="1.5">1.5x</option>
+          <option value="2">2.0x</option>
+          <option value="4">4.0x</option>
+          <option value="8">8.0x</option>
+          <option value="12">12x</option>
+          <option value="16">16x</option>
+        </select>
+        <button id="catcatchMuteBtn" type="button" style="background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:4px;padding:2px 6px;font-size:11px;cursor:pointer;">🔊</button>
+        <input id="catcatchVolSlider" type="range" min="0" max="800" step="10" value="100" style="flex:1;min-width:60px;accent-color:#3b82f6;cursor:pointer;" />
+        <input id="catcatchBoostInput" type="number" min="0" max="800" step="1" value="1" title="声音倍数 (最高 800 倍)" style="width:44px;background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:4px;padding:2px 4px;font-size:11px;text-align:center;" />
+        <span id="catcatchVolVal" style="min-width:34px;text-align:right;color:#e4e4e7;">100%</span>
+      </div>
       <div class="catcatch-config-row" style="display:flex;align-items:center;gap:6px;margin:6px 0;font-size:11px;color:#a1a1aa;">
         <span>${t('cap_proxy_label', '下载代理:')}</span>
         <select id="catcatchProxySelect" style="flex:1;background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:4px;padding:3px 6px;font-size:11px;outline:none;">
@@ -1117,6 +1436,56 @@
 
     const titleInpEl = panel.querySelector('#catcatchTitleInput');
     const titleSelEl = panel.querySelector('#catcatchTitleSelect');
+    const speedSelEl = panel.querySelector('#catcatchSpeedSelect');
+    const muteBtnEl = panel.querySelector('#catcatchMuteBtn');
+    const volSliderEl = panel.querySelector('#catcatchVolSlider');
+    const boostInpEl = panel.querySelector('#catcatchBoostInput');
+    const volValEl = panel.querySelector('#catcatchVolVal');
+
+    const syncPanelPlaybackUI = () => {
+      const rateVal = Number(pageMediaControl.rate || mediaEl.playbackRate || 1);
+      if (speedSelEl) speedSelEl.value = String(rateVal);
+      const gain = gainNodeMap.get(mediaEl);
+      const curVol = gain && gain.gain && gain.gain.gain.value > 1
+        ? gain.gain.gain.value
+        : (isCustomizedMediaControl() ? pageMediaControl.volume : mediaEl.volume);
+      const safeVol = Math.max(0, Math.min(800, Number(curVol) || 0));
+      const pct = Math.round(safeVol * 100);
+      const isMuted = Boolean(pageMediaControl.muted || mediaEl.muted || safeVol === 0);
+      if (volSliderEl) volSliderEl.value = String(Math.min(800, pct));
+      if (boostInpEl) boostInpEl.value = String(Number(safeVol.toFixed(2)));
+      if (volValEl) volValEl.textContent = safeVol > 8 ? `${safeVol.toFixed(safeVol >= 10 ? 0 : 1)}倍` : `${pct}%`;
+      if (muteBtnEl) muteBtnEl.textContent = isMuted ? '🔇' : '🔊';
+    };
+    syncPanelPlaybackUI();
+
+    if (speedSelEl) {
+      speedSelEl.addEventListener('change', () => {
+        applyPageMediaControl({ rate: parseFloat(speedSelEl.value) || 1.0 }, true);
+        syncPanelPlaybackUI();
+      });
+    }
+    if (volSliderEl) {
+      volSliderEl.addEventListener('input', () => {
+        const pct = parseInt(volSliderEl.value, 10) || 0;
+        applyPageMediaControl({ volume: pct / 100, muted: pct === 0 }, true);
+        syncPanelPlaybackUI();
+      });
+    }
+    if (boostInpEl) {
+      boostInpEl.addEventListener('change', () => {
+        const mult = Math.max(0, Math.min(800, parseFloat(boostInpEl.value) || 0));
+        applyPageMediaControl({ volume: mult, muted: mult === 0 }, true);
+        syncPanelPlaybackUI();
+      });
+    }
+    if (muteBtnEl) {
+      muteBtnEl.addEventListener('click', () => {
+        const nextMuted = !(pageMediaControl.muted || mediaEl.muted);
+        applyPageMediaControl({ muted: nextMuted }, true);
+        syncPanelPlaybackUI();
+      });
+    }
     refreshFloatingTitleUI(titleCandidates, currentTitle);
     if (titleInpEl) {
       titleInpEl.addEventListener('input', () => {
@@ -1168,16 +1537,21 @@
 
     // 直播流的 duration 可能为 Infinity，先过滤再格式化
     const rawDurSec = Number(mediaEl.duration);
-    const durSec = Number.isFinite(rawDurSec) && rawDurSec > 0 ? Math.floor(rawDurSec) : 0;
+    const durSec = (Number.isFinite(rawDurSec) && rawDurSec > 0 ? Math.floor(rawDurSec) : 0) || mediaInfo.duration || 0;
     const durStr = formatDurLabel(durSec);
     const resLabel = formatResLabel(mediaInfo.resolution || ((mediaEl.videoWidth && mediaEl.videoHeight) ? `${mediaEl.videoWidth}x${mediaEl.videoHeight}` : ''));
 
+    const hasDualAudio = Boolean(mediaInfo.audioUrl);
     contentDiv.innerHTML = `
       <span class="catcatch-badge accent">${mediaInfo.format}</span>
+      ${hasDualAudio ? `<span class="catcatch-badge" style="background:rgba(16,185,129,0.2);color:#34d399;border:1px solid rgba(16,185,129,0.4);">已配对音频</span>` : ''}
       <span class="catcatch-badge">${resLabel}</span>
       ${durStr ? `<span class="catcatch-badge">${durStr}</span>` : ''}
     `;
 
+    if (hasDualAudio) {
+      pushBtn.textContent = '一键合并下载';
+    }
     pushBtn.disabled = false;
     copyCmdBtn.disabled = false;
     copyBtn.disabled = false;
@@ -1187,12 +1561,20 @@
       const pChoice = proxySelect.value;
       const pickedTitle = (titleInpEl && titleInpEl.value.trim()) || currentTitle || 'video';
       const safeTitle = pickedTitle.replace(/[\\/*?:"<>|]/g, '_');
-      let cmd = `N_m3u8DL-RE "${mediaInfo.url}" --save-name "${safeTitle}" --auto-select -M format=mp4`;
-      if (pChoice && pChoice !== 'default' && pChoice !== 'direct' && pChoice !== 'auto') {
-        cmd += ` --custom-proxy "${pChoice}"`;
+      const refVal = mediaInfo.referer || window.location.href;
+      const uaVal = mediaInfo.userAgent || navigator.userAgent;
+      let cmd = '';
+      if (mediaInfo.audioUrl) {
+        const hdr = `Referer: ${refVal}\\r\\nUser-Agent: ${uaVal}${mediaInfo.cookie ? `\\r\\nCookie: ${mediaInfo.cookie}` : ''}\\r\\n`;
+        cmd = `ffmpeg -y -headers "${hdr}" -i "${mediaInfo.url}" -headers "${hdr}" -i "${mediaInfo.audioUrl}" -map 0:v:0 -map 1:a:0 -c copy "${safeTitle}.mp4"`;
+      } else {
+        cmd = `N_m3u8DL-RE "${mediaInfo.url}" --save-name "${safeTitle}" --auto-select -M format=mp4`;
+        if (pChoice && pChoice !== 'default' && pChoice !== 'direct' && pChoice !== 'auto') {
+          cmd += ` --custom-proxy "${pChoice}"`;
+        }
+        cmd += ` -H "Referer: ${refVal}" -H "User-Agent: ${uaVal}"`;
+        if (mediaInfo.cookie) cmd += ` -H "Cookie: ${mediaInfo.cookie}"`;
       }
-      cmd += ` -H "Referer: ${mediaInfo.referer || window.location.href}" -H "User-Agent: ${mediaInfo.userAgent || navigator.userAgent}"`;
-      if (mediaInfo.cookie) cmd += ` -H "Cookie: ${mediaInfo.cookie}"`;
 
       navigator.clipboard.writeText(cmd).then(() => {
         copyCmdBtn.textContent = t('cap_copied_cmd', '已复制命令');
@@ -1351,8 +1733,34 @@
     if (!isDouyin && !isBili && !isKwai && !isXhs) return;
 
     const seenUrls = new Set();
+    let lastDouyinActiveSrc = '';
 
     function scanShortVideoElements() {
+      if (isDouyin) {
+        const activeV = getActiveDouyinVideoEl();
+        if (!activeV) return;
+        const src = activeV.currentSrc || activeV.src || '';
+        if (!src || src.startsWith('blob:') || isFragmentUrl(src)) return;
+        if (src === lastDouyinActiveSrc) return;
+        lastDouyinActiveSrc = src;
+        const ctx = collectTitleContext(activeV, '', src);
+        const title = ctx.candidates[0] || resolveBestPageTitle(activeV, src);
+        chrome.runtime.sendMessage({
+          action: 'SNIFFED_MEDIA',
+          data: {
+            url: src,
+            title: title,
+            titleMatched: ctx.matchedSpecific,
+            titleCandidates: ctx.candidates,
+            pageUrl: window.location.href,
+            mediaType: 'video',
+            isActivePlay: true,
+            sourceType: 'short_video_auto'
+          }
+        }).catch(() => {});
+        return;
+      }
+
       const videos = document.querySelectorAll('video');
       videos.forEach((v) => {
         const src = v.currentSrc || v.src || '';
@@ -1362,10 +1770,7 @@
 
         // 提取精准标题
         let title = '';
-        if (isDouyin) {
-          const titleEl = document.querySelector('.title, .desc, [data-e2e="video-desc"], h1');
-          if (titleEl && titleEl.textContent) title = titleEl.textContent.trim();
-        } else if (isBili) {
+        if (isBili) {
           const titleEl = document.querySelector('.video-title, h1.tit, .bpx-player-top-left');
           if (titleEl && titleEl.textContent) title = titleEl.textContent.trim();
         } else if (isKwai) {

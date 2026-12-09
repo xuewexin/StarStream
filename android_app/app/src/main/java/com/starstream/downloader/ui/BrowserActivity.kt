@@ -284,6 +284,8 @@ class BrowserActivity : AppCompatActivity() {
             } else false
         }
         findViewById<Button>(R.id.btn_home_search).setOnClickListener { navigateTo(etHomeSearch.text.toString()) }
+        findViewById<View>(R.id.btn_pure_douyin)?.setOnClickListener { openPurePlatform("douyin") }
+        findViewById<View>(R.id.btn_pure_bili)?.setOnClickListener { openPurePlatform("bilibili") }
         etHomeSearch.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_GO) {
                 navigateTo(etHomeSearch.text.toString())
@@ -502,6 +504,116 @@ class BrowserActivity : AppCompatActivity() {
             }
 
             @JavascriptInterface
+            fun onDouyinCatalog(itemsJson: String) {
+                try {
+                    val arr = org.json.JSONArray(itemsJson)
+                    val map = dyCatalogByTab.getOrPut(tab) { java.util.concurrent.ConcurrentHashMap() }
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val aid = obj.optString("awemeId", "").trim()
+                        if (aid.isEmpty()) continue
+                        val vArr = obj.optJSONArray("allVideoUrls")
+                        if (vArr != null) {
+                            for (j in 0 until vArr.length()) {
+                                extractDouyinUrlKeys(vArr.optString(j)).forEach { k -> map[k] = "$aid|video" }
+                            }
+                        }
+                        val aArr = obj.optJSONArray("allAudioUrls")
+                        if (aArr != null) {
+                            for (j in 0 until aArr.length()) {
+                                extractDouyinUrlKeys(aArr.optString(j)).forEach { k -> map[k] = "$aid|audio" }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+
+            @JavascriptInterface
+            fun onDouyinActive(
+                videoUrl: String,
+                audioUrl: String,
+                awemeId: String,
+                vid: String,
+                title: String,
+                pageUrl: String,
+                durationSec: Int,
+                resolution: String,
+                candidatesJson: String
+            ) {
+                if (awemeId.isBlank() || videoUrl.isBlank()) return
+                dyActiveAwemeByTab[tab] = awemeId
+                val parsedCands = mutableListOf<String>()
+                try {
+                    val arr = org.json.JSONArray(candidatesJson)
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotEmpty() && !parsedCands.contains(s)) parsedCands.add(s)
+                    }
+                } catch (_: Throwable) {}
+
+                val headers = mutableMapOf<String, String>()
+                headers["Referer"] = if (pageUrl.startsWith("http")) pageUrl else "https://www.douyin.com/"
+                headers["User-Agent"] = cachedUserAgent
+                val cookie = try { CookieManager.getInstance().getCookie(pageUrl.ifEmpty { videoUrl }) ?: "" } catch (_: Throwable) { "" }
+                if (cookie.isNotBlank()) headers["Cookie"] = cookie
+
+                val cleanTitle = title.trim().ifBlank { "抖音视频" }
+                    .removePrefix("[音画合一] ").removePrefix("[抖音音画合一] ")
+                val displayTitle = if (audioUrl.isNotBlank()) "[抖音音画合一] $cleanTitle" else cleanTitle
+                val mType = if (audioUrl.isNotBlank()) "dual_dash" else "video"
+
+                synchronized(tab.seenKeys) {
+                    tab.sniffedList.forEach { it.isActive = false }
+                    val existingIdx = tab.sniffedList.indexOfFirst {
+                        (it.awemeId.isNotBlank() && it.awemeId == awemeId && it.mediaType != "audio") ||
+                            normalizeDedupKey(it.url) == normalizeDedupKey(videoUrl)
+                    }
+                    if (existingIdx >= 0) {
+                        val existing = tab.sniffedList.removeAt(existingIdx)
+                        existing.awemeId = awemeId
+                        if (vid.isNotBlank()) existing.vid = vid
+                        if (audioUrl.isNotBlank()) {
+                            existing.audioUrl = audioUrl
+                            existing.mediaType = "dual_dash"
+                        }
+                        if (durationSec > 0) existing.durationSec = durationSec
+                        if (resolution.isNotBlank()) existing.resolution = resolution
+                        existing.title = displayTitle
+                        existing.titleMatched = true
+                        existing.isActive = true
+                        existing.activeTimestamp = System.currentTimeMillis()
+                        tab.sniffedList.add(0, existing)
+                    } else {
+                        tab.seenKeys.add(normalizeDedupKey(videoUrl))
+                        tab.sniffedList.add(
+                            0,
+                            SniffedMedia(
+                                id = "dy_$awemeId",
+                                title = displayTitle,
+                                url = videoUrl,
+                                audioUrl = audioUrl,
+                                mediaType = mType,
+                                resolution = resolution,
+                                durationSec = durationSec,
+                                fileExt = "mp4",
+                                pageUrl = pageUrl,
+                                headers = headers,
+                                titleCandidates = parsedCands.take(12).toMutableList(),
+                                titleMatched = parsedCands.isNotEmpty(),
+                                awemeId = awemeId,
+                                vid = vid,
+                                isActive = true,
+                                activeTimestamp = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                    // 移除同 awemeId 的冗余纯音频轨卡片
+                    tab.sniffedList.removeAll { it.awemeId == awemeId && it.mediaType == "audio" }
+                }
+                if (currentTab() === tab) updateSniffBadge()
+            }
+
+            @JavascriptInterface
             fun onTitleCandidatesFound(candidatesJson: String, pageUrl: String) {
                 try {
                     val arr = org.json.JSONArray(candidatesJson)
@@ -599,8 +711,14 @@ class BrowserActivity : AppCompatActivity() {
                 }
                 tab.sniffedList.clear()
                 tab.titleCandidates.clear()
+                dyCatalogByTab.remove(tab)
+                dyActiveAwemeByTab.remove(tab)
                 synchronized(tab.seenKeys) { tab.seenKeys.clear() }
                 if (currentTab() === tab) updateSniffBadge()
+                val lowStart = safeUrl.lowercase()
+                if (lowStart.startsWith("http") && (lowStart.contains("douyin.com") || lowStart.contains("iesdouyin.com"))) {
+                    view?.evaluateJavascript(SnifferScripts.buildInjectSnifferJs(AppConfig.getSniffExtensions()), null)
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -643,8 +761,21 @@ class BrowserActivity : AppCompatActivity() {
                         }
                     } else {
                         view?.evaluateJavascript(SnifferScripts.buildInjectSnifferJs(AppConfig.getSniffExtensions()), null)
+                        if (pureMediaMode) {
+                            view?.evaluateJavascript(SnifferScripts.PURE_MEDIA_CSS_JS, null)
+                        }
                     }
                 }
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val u = request?.url?.toString() ?: return false
+                val scheme = request.url?.scheme?.lowercase() ?: ""
+                if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "javascript") {
+                    return false
+                }
+                // 合规拦截外部 App 唤醒协议（snssdk/bilibili/market/intent），停留在纯净网页登录与播放
+                return true
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
@@ -656,7 +787,34 @@ class BrowserActivity : AppCompatActivity() {
                 val u = uri.toString()
                 val lowU = u.lowercase()
                 if (!lowU.contains("challenges.cloudflare.com") && !lowU.contains("/cdn-cgi/challenge-platform") && isMediaCandidate(u)) {
-                    recordCandidate(tab, u, "", tab.currentTitle, tab.currentUrl, 0, "", 0L)
+                    var skipDyPreload = false
+                    if (isDouyinMediaUrl(u)) {
+                        val activeAid = dyActiveAwemeByTab[tab] ?: ""
+                        val catMap = dyCatalogByTab[tab]
+                        var matchedAid = ""
+                        var matchedRole = ""
+                        if (catMap != null) {
+                            for (k in extractDouyinUrlKeys(u)) {
+                                val hit = catMap[k]
+                                if (hit != null) {
+                                    matchedAid = hit.substringBefore("|")
+                                    matchedRole = hit.substringAfter("|", "")
+                                    break
+                                }
+                            }
+                        }
+                        if (activeAid.isNotBlank() && matchedAid.isNotBlank() && matchedAid != activeAid) {
+                            skipDyPreload = true
+                        } else if (matchedRole == "audio" && matchedAid.isNotBlank()) {
+                            val alreadyHasAudio = synchronized(tab.seenKeys) {
+                                tab.sniffedList.any { it.awemeId == matchedAid && it.audioUrl.isNotBlank() }
+                            }
+                            if (alreadyHasAudio) skipDyPreload = true
+                        }
+                    }
+                    if (!skipDyPreload) {
+                        recordCandidate(tab, u, "", tab.currentTitle, tab.currentUrl, 0, "", 0L)
+                    }
                 }
                 return super.shouldInterceptRequest(view, request)
             }
@@ -981,8 +1139,209 @@ class BrowserActivity : AppCompatActivity() {
         btnBookmark.setImageResource(if (saved) R.drawable.ic_star_filled else R.drawable.ic_star_outline)
     }
 
+    private var pureMediaMode = true
+    private val dyCatalogByTab = java.util.Collections.synchronizedMap(java.util.WeakHashMap<BrowserTab, MutableMap<String, String>>())
+    private val dyActiveAwemeByTab = java.util.Collections.synchronizedMap(java.util.WeakHashMap<BrowserTab, String>())
+
+    private fun openPurePlatform(platform: String) {
+        pureMediaMode = true
+        // 若用户未手动切换过或当前为移动端 UA，桌面模式更能完整呈现官方登录、个人主页与音画流
+        val tab = currentTab()
+        val targetUrl = if (platform == "bilibili") "https://www.bilibili.com/" else "https://www.douyin.com/?recommend=1"
+        val label = if (platform == "bilibili") "纯净 B 站" else "纯净抖音"
+        if (AppConfig.uaProfile == "native_android" || AppConfig.uaProfile == "chrome_mobile") {
+            AppConfig.uaProfile = "chrome_desktop"
+            cachedUserAgent = AppConfig.getUserAgentString()
+            tab.webView?.settings?.userAgentString = cachedUserAgent
+        }
+        Toast.makeText(this, "已打开$label（官方网页登录，可看个人主页，已屏蔽跳 App 弹窗）", Toast.LENGTH_SHORT).show()
+        navigateTo(targetUrl)
+    }
+
+    private fun isDouyinMediaUrl(url: String): Boolean {
+        val low = url.lowercase()
+        return low.contains("douyinvod.com") || low.contains("bytevcloudvod.com") || low.contains("iesdouyin.com")
+    }
+
+    private fun extractDouyinUrlKeys(url: String): List<String> {
+        val keys = mutableListOf<String>()
+        try {
+            val u = java.net.URI(url)
+            val p = u.path ?: ""
+            if (p.length > 8) keys.add("p:$p")
+            val q = u.rawQuery ?: ""
+            Regex("(?:video_id|media_id)=([^&]+)").find(q)?.let {
+                keys.add("v:${it.groupValues[1]}")
+            }
+        } catch (_: Throwable) {}
+        return keys
+    }
+
+    private fun showPagePlaybackControlDialog(wv: WebView?) {
+        if (wv == null) {
+            Toast.makeText(this, "请先打开一个包含视频的网页", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(getColor(R.color.bg_panel))
+            setPadding(44, 34, 44, 28)
+        }
+        var curRate = 1.0f
+        var curVol = 1.0f
+        var curMuted = false
+
+        fun pushPlayback() {
+            wv.evaluateJavascript("window.__starstream_set_playback && window.__starstream_set_playback($curRate, $curVol, $curMuted);", null)
+        }
+
+        box.addView(TextView(this).apply {
+            text = "网页视频倍速(最高16x)与音量增强(最高800倍)"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, 20)
+        })
+
+        val speedScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val speedRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val rates = listOf(0.5f, 1.0f, 1.5f, 2.0f, 4.0f, 8.0f, 12.0f, 16.0f)
+        val rateViews = mutableListOf<TextView>()
+        fun refreshRates() {
+            rateViews.forEachIndexed { idx, tv ->
+                val act = kotlin.math.abs(rates[idx] - curRate) < 0.02f
+                tv.setTextColor(getColor(if (act) R.color.accent_cyan else R.color.text_secondary))
+                tv.setBackgroundResource(R.drawable.bg_input)
+            }
+        }
+        rates.forEach { r ->
+            val tv = TextView(this).apply {
+                text = if (r == 1.0f) "1x" else "${r}x".replace(".0x", "x")
+                textSize = 12f
+                setPadding(16, 10, 16, 10)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = 10
+                }
+                setOnClickListener {
+                    curRate = r
+                    refreshRates()
+                    pushPlayback()
+                }
+            }
+            rateViews.add(tv)
+            speedRow.addView(tv)
+        }
+        refreshRates()
+        speedScroll.addView(speedRow)
+        box.addView(speedScroll)
+
+        val volRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 22, 0, 10)
+        }
+        val volText = TextView(this).apply {
+            text = "100%"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 12f
+            minWidth = 108
+        }
+        val muteBtn = TextView(this).apply {
+            text = "🔊 音量"
+            setTextColor(getColor(R.color.text_secondary))
+            textSize = 12f
+            setBackgroundResource(R.drawable.bg_input)
+            setPadding(16, 10, 16, 10)
+            setOnClickListener {
+                curMuted = !curMuted
+                text = if (curMuted) "🔇 静音" else "🔊 音量"
+                pushPlayback()
+            }
+        }
+        val volBar = android.widget.SeekBar(this).apply {
+            max = 800
+            progress = 100
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 14
+                marginEnd = 10
+            }
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    curVol = (p / 100f).coerceIn(0f, 800f)
+                    if (p > 0 && curMuted) {
+                        curMuted = false
+                        muteBtn.text = "🔊 音量"
+                    }
+                    volText.text = "$p%"
+                    pushPlayback()
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {}
+            })
+        }
+        volRow.addView(muteBtn)
+        volRow.addView(volBar)
+        volRow.addView(volText)
+        box.addView(volRow)
+
+        val boostScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 8, 0, 4)
+        }
+        val boostRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        boostRow.addView(TextView(this).apply {
+            text = "大倍率声音放大："
+            setTextColor(getColor(R.color.text_muted))
+            textSize = 11.5f
+            setPadding(0, 0, 12, 0)
+        })
+        listOf(1f, 3f, 8f, 20f, 100f, 400f, 800f).forEach { mult ->
+            boostRow.addView(TextView(this).apply {
+                text = "${mult.toInt()}倍"
+                textSize = 11.5f
+                setTextColor(getColor(R.color.accent_cyan))
+                setBackgroundResource(R.drawable.bg_input)
+                setPadding(16, 8, 16, 8)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = 8
+                }
+                setOnClickListener {
+                    curVol = mult
+                    curMuted = false
+                    muteBtn.text = "🔊 音量"
+                    volBar.progress = (mult * 100).toInt().coerceIn(0, 800)
+                    volText.text = if (mult > 8f) "${mult.toInt()}倍" else "${(mult * 100).toInt()}%"
+                    pushPlayback()
+                }
+            })
+        }
+        boostScroll.addView(boostRow)
+        box.addView(boostScroll)
+
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setView(box)
+            .setPositiveButton("完成", null)
+            .show()
+    }
+
     private fun showBrowserMenu() {
         val items = listOf(
+            IconMenuItem(R.drawable.ic_video, "纯净抖音（可登录/看主页）", "官方网页视图 · 拦截跳App弹窗 · 音画合并"),
+            IconMenuItem(R.drawable.ic_video, "纯净 B 站（可登录/看主页）", "官方网页视图 · 去下载引导 · 关注/收藏同步"),
+            IconMenuItem(
+                R.drawable.ic_shield,
+                if (pureMediaMode) "纯净视觉过滤：已开启" else "纯净视觉过滤：已关闭",
+                "仅在前端隐藏跳App引导与营销浮层"
+            ),
             IconMenuItem(R.drawable.ic_history, "浏览历史记录", "查看或重新打开访问过的网页"),
             IconMenuItem(R.drawable.ic_fingerprint, "身份刷新 (重置指纹与缓存)", "轮换内核版本号并清理当前会话 Cookie"),
             IconMenuItem(R.drawable.ic_browser, "切换内置浏览器内核", "当前: ${AppConfig.getUaLabel()}"),
@@ -994,28 +1353,37 @@ class BrowserActivity : AppCompatActivity() {
             ),
             IconMenuItem(R.drawable.ic_star_filled, "打开收藏夹抽屉", "快速访问或管理收藏网页"),
             IconMenuItem(R.drawable.ic_add, "新建浏览器标签页", "隔离浏览会话与媒体嗅探列表"),
-            IconMenuItem(R.drawable.ic_settings, "自定义嗅探类型 / 下载存储设置", "增删爬取文件扩展名、并发数、线程数、路径")
+            IconMenuItem(R.drawable.ic_settings, "自定义嗅探类型 / 下载存储设置", "增删爬取文件扩展名、并发数、线程数、路径"),
+            IconMenuItem(R.drawable.ic_video, "网页视频倍速与音量", "调节倍速 (最高16x) 与音量扩大 (最高800倍)")
         )
         showIconMenuDialog(this, "星流浏览器菜单", items) { which ->
             when (which) {
-                0 -> showHistoryDialog()
-                1 -> refreshIdentity()
-                2 -> showUaPickerDialog()
-                3 -> showEnginePickerDialog()
-                4 -> {
+                0 -> openPurePlatform("douyin")
+                1 -> openPurePlatform("bilibili")
+                2 -> {
+                    pureMediaMode = !pureMediaMode
+                    Toast.makeText(this, if (pureMediaMode) "已开启纯净视图模式（刷新后生效）" else "已关闭纯净视图模式", Toast.LENGTH_SHORT).show()
+                    currentTab().webView?.reload()
+                }
+                3 -> showHistoryDialog()
+                4 -> refreshIdentity()
+                5 -> showUaPickerDialog()
+                6 -> showEnginePickerDialog()
+                7 -> {
                     AppConfig.adBlockEnabled = !cachedAdBlock
                     cachedAdBlock = AppConfig.adBlockEnabled
                     Toast.makeText(this, if (cachedAdBlock) "已开启广告拦截" else "已关闭广告拦截", Toast.LENGTH_SHORT).show()
                 }
-                5 -> {
+                8 -> {
                     renderBookmarks()
                     drawerLayout.openDrawer(GravityCompat.END)
                 }
-                6 -> {
+                9 -> {
                     tabs.add(BrowserTab())
                     switchToTab(tabs.lastIndex)
                 }
-                7 -> startActivity(Intent(this, SettingsActivity::class.java))
+                10 -> startActivity(Intent(this, SettingsActivity::class.java))
+                11 -> showPagePlaybackControlDialog(currentTab().webView)
             }
         }
     }
@@ -1331,23 +1699,41 @@ class BrowserActivity : AppCompatActivity() {
         headers["User-Agent"] = cachedUserAgent
 
         // 全站通用音画自动配对：仿照 B站 DASH 模式推广至抖音、YouTube 及所有音视频分离网站
+        // 抖音严格按同 awemeId/活跃视频隔离，绝不跨视频错配
+        val isDyUrl = isDouyinMediaUrl(url) || pageUrl.lowercase().contains("douyin.com")
+        val resolvedAid = run {
+            val catMap = dyCatalogByTab[tab]
+            var aid = ""
+            if (catMap != null) {
+                for (k in extractDouyinUrlKeys(url)) {
+                    val h = catMap[k]
+                    if (h != null) { aid = h.substringBefore("|"); break }
+                }
+            }
+            aid
+        }
         if (isAudio) {
             val isCompatAac = Regex("302(80|32|16)\\.m4s|mp4a|\\.m4a|\\.aac", RegexOption.IGNORE_CASE).containsMatchIn(lower)
             var pairedCount = 0
             tab.sniffedList.forEach { v ->
                 val samePage = pageUrl.isBlank() || v.pageUrl.isBlank() || v.pageUrl == pageUrl
                 val isVideoTarget = v.mediaType == "bili_dash" || v.mediaType == "dual_dash" || v.mediaType == "video"
-                if (samePage && isVideoTarget && (v.audioUrl.isBlank() || isCompatAac)) {
+                val dyMatch = !isDyUrl || (
+                    (resolvedAid.isNotBlank() && v.awemeId == resolvedAid) ||
+                    (resolvedAid.isBlank() && v.isActive)
+                )
+                if (samePage && isVideoTarget && dyMatch && (v.audioUrl.isBlank() || (!isDyUrl && isCompatAac))) {
                     v.audioUrl = url
                     val vIsBili = v.url.lowercase().contains("bilivideo") || v.url.lowercase().contains("hdslb.com") || v.mediaType == "bili_dash"
                     v.mediaType = if (vIsBili) "bili_dash" else "dual_dash"
-                    if (!v.title.startsWith("[音画合一]")) {
-                        v.title = "[音画合一] ${v.title.removePrefix("[音画合一] ")}"
+                    val muxTag = if (isDyUrl) "[抖音音画合一] " else "[音画合一] "
+                    if (!v.title.contains("音画合一")) {
+                        v.title = "$muxTag${v.title.removePrefix("[音画合一] ").removePrefix("[抖音音画合一] ")}"
                     }
                     pairedCount++
                 }
             }
-            if (isBili && pairedCount > 0) {
+            if ((isBili || isDyUrl) && (pairedCount > 0 || (resolvedAid.isNotBlank() && tab.sniffedList.any { it.awemeId == resolvedAid && it.audioUrl.isNotBlank() }))) {
                 if (currentTab() === tab) updateSniffBadge()
                 return
             }
@@ -1358,11 +1744,12 @@ class BrowserActivity : AppCompatActivity() {
         if (!isAudio && (mType == "video" || mType == "bili_dash")) {
             val matchA = tab.sniffedList.find {
                 it.mediaType == "audio" &&
+                    (!isDyUrl || (resolvedAid.isNotBlank() && it.awemeId == resolvedAid)) &&
                     (pageUrl.isBlank() || it.pageUrl.isBlank() || it.pageUrl == pageUrl) &&
                     Regex("302(80|32|16)\\.m4s|mp4a|\\.m4a|\\.aac", RegexOption.IGNORE_CASE).containsMatchIn(it.url.lowercase())
-            } ?: tab.sniffedList.find {
+            } ?: if (!isDyUrl) tab.sniffedList.find {
                 it.mediaType == "audio" && (pageUrl.isBlank() || it.pageUrl.isBlank() || it.pageUrl == pageUrl)
-            }
+            } else null
             if (matchA != null) {
                 pairedAudio = matchA.url
                 finalType = if (isBili) "bili_dash" else "dual_dash"
@@ -1399,7 +1786,8 @@ class BrowserActivity : AppCompatActivity() {
             pageUrl = pageUrl,
             headers = headers,
             titleCandidates = itemCands.take(12).toMutableList(),
-            titleMatched = isTitleMatched
+            titleMatched = isTitleMatched,
+            awemeId = resolvedAid
         )
         if (isAudio) {
             tab.sniffedList.add(item)

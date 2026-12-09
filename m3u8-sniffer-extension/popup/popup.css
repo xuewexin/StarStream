@@ -511,6 +511,18 @@ body {
   border-color: rgba(56, 189, 248, 0.32);
 }
 
+.media-card.active-playing-card {
+  border-color: rgba(52, 211, 153, 0.65);
+  box-shadow: inset 0 1px 0 rgba(52, 211, 153, 0.14), 0 6px 18px rgba(16, 185, 129, 0.16);
+}
+
+.tag-active-playing {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(56, 189, 248, 0.24));
+  border: 1px solid rgba(52, 211, 153, 0.6);
+  color: #34d399;
+  font-weight: 700;
+}
+
 .card-top {
   display: flex;
   align-items: center;
@@ -1332,6 +1344,102 @@ body {
 .frag-merge-btn:hover {
   background: rgba(37, 99, 235, 0.45);
   color: #ffffff;
+}
+
+/* 网页内置倍速与音量控制条 */
+.page-player-bar {
+  margin: 0 12px 6px;
+  padding: 6px 8px;
+  background: rgba(24, 26, 34, 0.9);
+  border: 1px solid #2b2f3c;
+  border-radius: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.player-ctrl-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.player-ctrl-label {
+  font-size: 11px;
+  color: #94a3b8;
+  flex-shrink: 0;
+  min-width: 26px;
+}
+.speed-chips {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1;
+}
+.speed-chip, .speed-step-btn, .player-mute-btn {
+  background: #232632;
+  color: #cbd5e1;
+  border: 1px solid #353a4a;
+  border-radius: 4px;
+  font-size: 10px;
+  padding: 2px 5px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.speed-chip:hover, .speed-step-btn:hover, .player-mute-btn:hover {
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+.speed-chip.active {
+  background: rgba(59, 130, 246, 0.25);
+  border-color: #3b82f6;
+  color: #60a5fa;
+  font-weight: 600;
+}
+.speed-step-btn {
+  min-width: 18px;
+  text-align: center;
+}
+.player-vol-slider {
+  flex: 1;
+  accent-color: #3b82f6;
+  cursor: pointer;
+  height: 4px;
+}
+.player-boost-input {
+  width: 46px;
+  background: #232632;
+  color: #f4f4f5;
+  border: 1px solid #353a4a;
+  border-radius: 4px;
+  font-size: 10px;
+  padding: 2px 4px;
+  text-align: center;
+  outline: none;
+}
+.player-ctrl-val {
+  font-size: 11px;
+  color: #e2e8f0;
+  min-width: 34px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.preview-player-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: rgba(24, 26, 34, 0.9);
+  border: 1px solid #2b2f3c;
+  border-radius: 6px;
+}
+.preview-speed-select {
+  background: #232632;
+  color: #f4f4f5;
+  border: 1px solid #353a4a;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 11px;
+  outline: none;
 }
 
 .hidden {

@@ -55,6 +55,10 @@ data class SniffedMedia(
     val headers: MutableMap<String, String> = mutableMapOf(),
     val titleCandidates: MutableList<String> = mutableListOf(),
     var titleMatched: Boolean = false,
+    var awemeId: String = "",
+    var vid: String = "",
+    var isActive: Boolean = false,
+    var activeTimestamp: Long = 0L,
     val timestamp: Long = System.currentTimeMillis()
 )
 

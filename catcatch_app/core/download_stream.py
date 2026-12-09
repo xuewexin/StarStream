@@ -621,6 +621,17 @@ class StreamDownloadTask:
             if self.on_log:
                 self.on_log("[智能分流] 目标为国内高速 CDN 节点，已自动切换极速直连模式（规避海外代理拦截与 IP 绑定报错）")
             proxy = ""
+        elif proxy and config.get("proxy_mode", "none") != "manual" and task_p.upper() in ("SYSTEM", "__SYSTEM__", "AUTO", "DEFAULT", "GLOBAL", ""):
+            try:
+                _ds = requests.Session()
+                _ds.trust_env = False
+                _pr = _ds.head(url, headers={k: v for k, v in (self.task_data.get("headers") or {}).items() if v}, allow_redirects=True, timeout=1.2)
+                if _pr.status_code < 500:
+                    if self.on_log:
+                        self.on_log("[极速直连] 探测到当前视频直连畅通，跳过本地代理限速节点并启用全速下载")
+                    proxy = ""
+            except Exception:
+                pass
 
         # 严格过滤与探活：若指定的代理无法连通（如端口已关闭或配置过时），自动秒级探测本机在线代理兜底！
         if proxy and proxy.lower() not in ["none", "direct", "system"]:
@@ -698,11 +709,11 @@ class StreamDownloadTask:
                 tc_int = min(tc_int, 2)
                 if self.on_log:
                     self.on_log(f"[防限流调优] 已将并发线程降为 {tc_int} 并延长重试次数至 {retry_cnt} 次，避免触发 CDN 429 频率封锁")
-            # 若多次发生被 CDN 限流，自适应降低并发数 (如降至 8~10 线程)，避免触发 CDN 边缘节点的防刷限流机制
-            elif self._throttle_break_count >= 2 and tc_int > 10:
-                tc_int = 10
+            # 仅在确实出现 HTTP 429 频控时适度收敛并发，常规网络波动绝不砍掉用户设定的 64 线程
+            elif self._throttle_break_count >= 2 and getattr(self, "_last_had_429", False) and tc_int > 16:
+                tc_int = 16
                 if self.on_log:
-                    self.on_log(f"[并发调优] 检测到频繁流控限制，自适应调整并发线程为 {tc_int} 以规避 CDN 频次封锁")
+                    self.on_log(f"[并发调优] 检测到频繁 429 流控限制，自适应调整并发线程为 {tc_int} 以规避 CDN 频次封锁")
             cmd.extend(["--thread-count", str(tc_int)])
 
             # 请求头与防盗链智能修补
@@ -949,8 +960,9 @@ class StreamDownloadTask:
                     if not line:
                         continue
 
-                    if "429" in line and ("Too Many Requests" in line or "Response status code" in line or "HTTP" in line):
-                        rate_limit_hits += 1
+                        if "429" in line and ("Too Many Requests" in line or "Response status code" in line or "HTTP" in line):
+                            rate_limit_hits += 1
+                            self._last_had_429 = True
                     if "ERROR: Failed" in line or "分片数量校验不通过" in line or "TaskFailed" in line:
                         cli_explicit_fail = True
                     if any(k in line for k in ("Muxing", "Cleaning files", "二进制合并", "Done")):
@@ -1500,7 +1512,8 @@ class StreamDownloadTask:
         else:
             proxy = None
 
-        session = get_requests_session(proxy)
+        req_threads = int(self.task_data.get("thread_count") or config.get("max_threads_per_task", 16) or 16)
+        session = get_requests_session(proxy, pool_size=max(64, req_threads * 2))
         rate_limit_lock = threading.Lock()
         cooldown_until = 0.0
         rate_limit_strikes = 0
@@ -1666,7 +1679,8 @@ class StreamDownloadTask:
                     fb_cand = actives[0]["url"] if actives else ""
                 if fb_cand and is_proxy_alive(fb_cand, timeout=0.5)[0]:
                     proxy = fb_cand
-                    session = get_requests_session(proxy)
+                    req_threads = int(self.task_data.get("thread_count") or config.get("max_threads_per_task", 16) or 16)
+                    session = get_requests_session(proxy, pool_size=max(64, req_threads * 2))
                     if self.on_log:
                         self.on_log(f"[代理智能自愈] 直连清单超时，自动切换在线代理 {proxy} 重试拉取...")
                     m3u8_bytes = smart_fetch(url, timeout=12)
@@ -1966,7 +1980,7 @@ class StreamDownloadTask:
 
             from concurrent.futures import ThreadPoolExecutor
             threads = int(self.task_data.get("thread_count") or config.get("max_threads_per_task", 16))
-            threads = min(max(threads, 4), 32)
+            threads = min(max(threads, 4), 128)
             if rate_limited:
                 threads = min(threads, 3)
                 if self.on_log:

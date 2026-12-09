@@ -10,14 +10,19 @@
     if (!url) return false;
     return /(bilivideo\.(com|cn)|hdslb\.com|\/upgcxcode\/|\bgen=playurlv3\b|\b\d{6,14}-\d+-\d+\.m4s\b)/i.test(url);
   }
+  function isDouyinVodUrl(url) {
+    if (!url) return false;
+    return /(douyinvod\.com|bytevcloudvod\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play)/i.test(url);
+  }
   function isFragmentUrl(url) {
     if (!url) return true;
     const clean = String(url).split('#')[0];
     if (PLAYLIST_REGEX.test(clean)) return false;
     if (isBiliDashUrl(clean)) return false; // B站音视频完整轨放行！
-    if (SEGMENT_REGEX.test(clean)) return true;
     if (/(^|\/)(init\.mp4|init\.m4s)$/i.test(clean.split('?')[0])) return true;
     if (/(^|\/)(segment|chunk|frag|seg|part)[-_.]?\d+\.(ts|m4s|mp4|m4v)/i.test(clean)) return true;
+    if (isDouyinVodUrl(clean)) return false; // 抖音音视频独立轨放行！
+    if (SEGMENT_REGEX.test(clean)) return true;
     return false;
   }
 
@@ -262,6 +267,10 @@
       checkAbnormalAccessReports(); // 监测是否存在待人工认证的异常风控
       probeActiveTabSeriesQuietly(); // 静默探测当前页是否存在同系列合集
       probeActiveTabTitleCandidates(); // 抓取当前网页多来源候选标题
+      syncPagePlaybackStateFromTab();
+      if (currentActiveTabId >= 0 && /(?:douyin|iesdouyin)\.com/i.test(currentActiveTabUrl || '')) {
+        chrome.tabs.sendMessage(currentActiveTabId, { action: 'RESNIFF_ACTIVE_TAB' }, () => { void chrome.runtime.lastError; });
+      }
     } catch (e) {}
 
     chrome.storage.onChanged.addListener((changes, area) => {
@@ -588,6 +597,8 @@
         triggerResniff();
       });
     }
+
+    bindPlaybackControls();
 
     document.getElementById('btnSettings').addEventListener('click', () => {
       settingsPanel.classList.remove('hidden');
@@ -1372,9 +1383,9 @@
       }
       if (currentCategory !== 'all') {
         if (currentCategory === 'm3u8' && item.mediaType !== 'm3u8' && item.mediaType !== 'mpd') return false;
-        if (currentCategory === 'video' && item.mediaType !== 'video') return false;
+        if (currentCategory === 'video' && item.mediaType !== 'video' && item.mediaType !== 'bili_dash' && item.mediaType !== 'dual_dash') return false;
         if (currentCategory === 'audio' && item.mediaType !== 'audio') return false;
-        if (currentCategory === 'other' && (item.mediaType === 'm3u8' || item.mediaType === 'mpd' || item.mediaType === 'video' || item.mediaType === 'audio')) return false;
+        if (currentCategory === 'other' && (item.mediaType === 'm3u8' || item.mediaType === 'mpd' || item.mediaType === 'video' || item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || item.mediaType === 'audio')) return false;
       }
       if (searchKeyword) {
         const titleMatch = (item.pageTitle || '').toLowerCase().includes(searchKeyword);
@@ -1385,8 +1396,15 @@
       return true;
     });
 
-    // 排序规则（用户指定）：时长降序 → 画面分辨率降序 → 体积降序 → 最新嗅探时间
+    // 排序规则：当前正在播放视频优先置顶 → 时长降序 → 画面分辨率降序 → 体积降序 → 最新嗅探时间
     filtered.sort((a, b) => {
+      const aAct = a.isActive ? 1 : 0;
+      const bAct = b.isActive ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      if (aAct && bAct && (a.activeTimestamp || 0) !== (b.activeTimestamp || 0)) {
+        return (b.activeTimestamp || 0) - (a.activeTimestamp || 0);
+      }
+
       // 1. 时长降序（时长未知的排在已知时长之后）
       const aDur = Number(a.duration) || 0;
       const bDur = Number(b.duration) || 0;
@@ -1426,7 +1444,7 @@
     scopedList.forEach((it) => {
       counts.all++;
       if (it.mediaType === 'm3u8' || it.mediaType === 'mpd') counts.m3u8++;
-      else if (it.mediaType === 'video') counts.video++;
+      else if (it.mediaType === 'video' || it.mediaType === 'bili_dash' || it.mediaType === 'dual_dash') counts.video++;
       else if (it.mediaType === 'audio') counts.audio++;
       else counts.other++;
     });
@@ -1438,70 +1456,37 @@
     document.getElementById('countOther').textContent = counts.other;
   }
 
-  function renderList() {
-    const filtered = getFilteredMedia();
-
-    if (filtered.length === 0) {
-      emptyPlaceholder.classList.remove('hidden');
-      mediaListContainer.innerHTML = '';
+  function pairDualAudioIfNeeded(item) {
+    if (!item || item.audioUrl) return;
+    if (!(item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || item.mediaType === 'video' || (item.url && /bilivideo|douyinvod|googlevideo/i.test(item.url)))) {
       return;
     }
-    emptyPlaceholder.classList.add('hidden');
-
-    // 增量 DOM 对齐更新：保留已存在卡片的原生 DOM 状态，彻底杜绝折叠面板被刷新重置
-    const existingCards = new Map();
-    Array.from(mediaListContainer.children).forEach((el) => {
-      if (el.dataset && el.dataset.id) {
-        existingCards.set(el.dataset.id, el);
+    const isDy = isDouyinVodUrl(item.url) || /(?:douyin|iesdouyin)\.com/i.test(item.pageUrl || '') || Boolean(item.awemeId);
+    const pairedAudio = (mediaList || []).find((other) => {
+      if (other.mediaType !== 'audio') return false;
+      const sameTab = other.tabId === item.tabId || (other.pageUrl && other.pageUrl === item.pageUrl);
+      if (!sameTab) return false;
+      if (isDy) {
+        if (item.awemeId && other.awemeId) return item.awemeId === other.awemeId;
+        if (item.vid && other.vid) return item.vid === other.vid;
+        if (item.douyinKey && other.douyinKey) return item.douyinKey === other.douyinKey;
+        return false;
       }
+      return true;
     });
-
-    const newIds = new Set(filtered.map((it) => it.id));
-
-    // 移除已不在列表中的卡片
-    existingCards.forEach((el, id) => {
-      if (!newIds.has(id)) {
-        el.remove();
-      }
-    });
-
-    // 增量插入或按顺序排列卡片
-    filtered.forEach((item, index) => {
-      let card = existingCards.get(item.id);
-      if (!card) {
-        card = createMediaCard(item);
-        const refNode = mediaListContainer.children[index] || null;
-        mediaListContainer.insertBefore(card, refNode);
-      } else {
-        const curAtPos = mediaListContainer.children[index];
-        if (curAtPos !== card) {
-          mediaListContainer.insertBefore(card, curAtPos || null);
-        }
-      }
-    });
+    if (pairedAudio) {
+      item.audioUrl = pairedAudio.url;
+      item.mediaType = (item.url && /bilivideo|hdslb/i.test(item.url)) ? 'bili_dash' : 'dual_dash';
+    }
   }
 
-  function createMediaCard(item) {
-    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
-    const card = document.createElement('div');
-    card.className = `media-card ${item.isMaster ? 'master-card' : ''}`;
-    card.dataset.id = item.id;
-
-    const isChecked = selectedIds.has(item.id);
-    const domain = getDomain(item.url);
-    const title = item.pageTitle || t('video_stream');
-
-    // 智能配对：全网音视频分离站点的跨轨就地配对
-    if (!item.audioUrl && (item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || item.mediaType === 'video' || (item.url && /bilivideo|douyinvod|googlevideo/i.test(item.url)))) {
-      const pairedAudio = (mediaList || []).find((other) => other.mediaType === 'audio' && (other.tabId === item.tabId || (other.pageUrl && other.pageUrl === item.pageUrl)));
-      if (pairedAudio) {
-        item.audioUrl = pairedAudio.url;
-        item.mediaType = (item.url && /bilivideo|hdslb/i.test(item.url)) ? 'bili_dash' : 'dual_dash';
-      }
-    }
-
+  function buildMediaCardTagsHtml(item, domain, t) {
     const isDualMux = (item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || !!item.audioUrl);
-    let tagsHtml = `<span class="tag-badge tag-type" style="${isDualMux ? 'background: linear-gradient(135deg, rgba(236,72,153,0.22), rgba(139,92,246,0.24)); border: 1px solid rgba(236,72,153,0.45); color: #f472b6; font-weight: 600;' : ''}">${isDualMux ? t('tag_dual_mux') : (item.mediaType || 'media').toUpperCase()}</span>`;
+    let tagsHtml = '';
+    if (item.isActive) {
+      tagsHtml += `<span class="tag-badge tag-active-playing">${t('tag_active_playing', '正在播放')}</span>`;
+    }
+    tagsHtml += `<span class="tag-badge tag-type" style="${isDualMux ? 'background: linear-gradient(135deg, rgba(236,72,153,0.22), rgba(139,92,246,0.24)); border: 1px solid rgba(236,72,153,0.45); color: #f472b6; font-weight: 600;' : ''}">${isDualMux ? t('tag_dual_mux') : (item.mediaType || 'media').toUpperCase()}</span>`;
     if (isDualMux) {
       if (item.audioUrl) {
         tagsHtml += `<span class="tag-badge" style="background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.38);color:#34d399;">${t('tag_audio_paired')}</span>`;
@@ -1549,6 +1534,85 @@
       tagsHtml += `<span class="tag-badge tag-key">${t('tag_encrypted')}</span>`;
     }
     tagsHtml += `<span class="tag-badge tag-domain">${domain}</span>`;
+    return tagsHtml;
+  }
+
+  function renderList() {
+    const filtered = getFilteredMedia();
+
+    if (filtered.length === 0) {
+      emptyPlaceholder.classList.remove('hidden');
+      mediaListContainer.innerHTML = '';
+      return;
+    }
+    emptyPlaceholder.classList.add('hidden');
+
+    // 增量 DOM 对齐更新：保留已存在卡片的原生 DOM 状态，同时同步活跃状态与音画配对标签
+    const existingCards = new Map();
+    Array.from(mediaListContainer.children).forEach((el) => {
+      if (el.dataset && el.dataset.id) {
+        existingCards.set(el.dataset.id, el);
+      }
+    });
+
+    const newIds = new Set(filtered.map((it) => it.id));
+
+    // 移除已不在列表中的卡片
+    existingCards.forEach((el, id) => {
+      if (!newIds.has(id)) {
+        el.remove();
+      }
+    });
+
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
+
+    // 增量插入或按顺序排列卡片
+    filtered.forEach((item, index) => {
+      let card = existingCards.get(item.id);
+      if (!card) {
+        card = createMediaCard(item);
+        const refNode = mediaListContainer.children[index] || null;
+        mediaListContainer.insertBefore(card, refNode);
+      } else {
+        pairDualAudioIfNeeded(item);
+        card.classList.toggle('master-card', Boolean(item.isMaster));
+        card.classList.toggle('active-playing-card', Boolean(item.isActive));
+        const tagsEl = card.querySelector('.card-tags');
+        if (tagsEl) {
+          tagsEl.innerHTML = buildMediaCardTagsHtml(item, getDomain(item.url), t);
+        }
+        const pushEl = card.querySelector('.action-push');
+        if (pushEl && !pushEl.disabled) {
+          const isDualMux = (item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || !!item.audioUrl);
+          pushEl.textContent = isDualMux ? '一键合并下载' : t('btn_push');
+        }
+        const urlBoxEl = card.querySelector('.card-url-box');
+        if (urlBoxEl && urlBoxEl.textContent !== item.url && !urlBoxEl.textContent.includes('已复制')) {
+          urlBoxEl.textContent = item.url;
+        }
+        const curAtPos = mediaListContainer.children[index];
+        if (curAtPos !== card) {
+          mediaListContainer.insertBefore(card, curAtPos || null);
+        }
+      }
+    });
+  }
+
+  function createMediaCard(item) {
+    const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
+    const card = document.createElement('div');
+    card.className = `media-card ${item.isMaster ? 'master-card' : ''} ${item.isActive ? 'active-playing-card' : ''}`.trim();
+    card.dataset.id = item.id;
+
+    const isChecked = selectedIds.has(item.id);
+    const domain = getDomain(item.url);
+    const title = item.pageTitle || t('video_stream');
+
+    // 智能配对：全网音视频分离站点的跨轨就地配对（抖音严格按 awemeId/vid 隔离）
+    pairDualAudioIfNeeded(item);
+
+    const isDualMux = (item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || !!item.audioUrl);
+    const tagsHtml = buildMediaCardTagsHtml(item, domain, t);
 
     const proxyTipText = detectedProxy.proxyUrl
       ? `${t('proxy_browser_lbl')} ${detectedProxy.proxyUrl}`
@@ -1747,28 +1811,37 @@
         proxyForCmd = detectedProxy.proxyUrl;
       }
 
-      let cmd = `N_m3u8DL-RE "${item.url}"`;
-      if (cfg.saveDir) {
-        cmd += ` --save-dir "${cfg.saveDir}"`;
-      }
       const safeTitle = (titleInput.value.trim() || item.pageTitle || 'video').replace(/[\\/*?:"<>|]/g, '_');
-      cmd += ` --save-name "${safeTitle}"`;
-      cmd += ` --tmp-dir "${clientTempDir || 'Temp_Segments'}"`;
-      if (cfg.threadCount) {
-        cmd += ` --thread-count ${cfg.threadCount}`;
-      }
-      cmd += ` --auto-select --live-perform-as-vod --append-url-params -M format=mp4`;
-      if (proxyForCmd) {
-        cmd += ` --custom-proxy "${proxyForCmd}"`;
-      }
-      if (item.referer) {
-        cmd += ` -H "Referer: ${item.referer}"`;
-      }
-      if (item.userAgent) {
-        cmd += ` -H "User-Agent: ${item.userAgent}"`;
-      }
-      if (item.cookie) {
-        cmd += ` -H "Cookie: ${item.cookie}"`;
+      let cmd = '';
+      if (item.audioUrl) {
+        const refVal = item.referer || item.pageUrl || '';
+        const uaVal = item.userAgent || navigator.userAgent;
+        const hdr = `${refVal ? `Referer: ${refVal}\\r\\n` : ''}User-Agent: ${uaVal}${item.cookie ? `\\r\\nCookie: ${item.cookie}` : ''}\\r\\n`;
+        const outPath = cfg.saveDir ? `${cfg.saveDir.replace(/[\\/]+$/, '')}/${safeTitle}.mp4` : `${safeTitle}.mp4`;
+        cmd = `ffmpeg -y -headers "${hdr}" -i "${item.url}" -headers "${hdr}" -i "${item.audioUrl}" -map 0:v:0 -map 1:a:0 -c copy "${outPath}"`;
+      } else {
+        cmd = `N_m3u8DL-RE "${item.url}"`;
+        if (cfg.saveDir) {
+          cmd += ` --save-dir "${cfg.saveDir}"`;
+        }
+        cmd += ` --save-name "${safeTitle}"`;
+        cmd += ` --tmp-dir "${clientTempDir || 'Temp_Segments'}"`;
+        if (cfg.threadCount) {
+          cmd += ` --thread-count ${cfg.threadCount}`;
+        }
+        cmd += ` --auto-select --live-perform-as-vod --append-url-params -M format=mp4`;
+        if (proxyForCmd) {
+          cmd += ` --custom-proxy "${proxyForCmd}"`;
+        }
+        if (item.referer) {
+          cmd += ` -H "Referer: ${item.referer}"`;
+        }
+        if (item.userAgent) {
+          cmd += ` -H "User-Agent: ${item.userAgent}"`;
+        }
+        if (item.cookie) {
+          cmd += ` -H "Cookie: ${item.cookie}"`;
+        }
       }
 
       navigator.clipboard.writeText(cmd).then(() => {
@@ -2008,6 +2081,7 @@
         previewVideo.classList.add('hidden');
         previewAudio.classList.remove('hidden');
         previewAudio.src = item.url;
+        applyPreviewPlaybackUI();
         previewAudio.play().catch(() => {});
         if (statusEl) statusEl.textContent = `▶ ${t('preview_audio_playing')}`;
       } else {
@@ -2026,6 +2100,7 @@
           let totalFragments = 0;
           activeHls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
             if (statusEl) statusEl.textContent = `▶ ${t('preview_hls_probing')}`;
+            applyPreviewPlaybackUI();
             previewVideo.play().catch(() => {});
           });
 
@@ -2079,16 +2154,299 @@
           if (item.audioUrl) {
             previewAudio.src = item.audioUrl;
             previewAudio.currentTime = 0;
+            previewAudio.playbackRate = previewVideo.playbackRate || 1;
+            previewAudio.volume = previewVideo.volume;
+            previewAudio.muted = previewVideo.muted;
             previewAudio.play().catch(() => {});
             previewVideo.onplay = () => previewAudio.play().catch(() => {});
             previewVideo.onpause = () => previewAudio.pause();
             previewVideo.onseeking = () => { previewAudio.currentTime = previewVideo.currentTime; };
+            previewVideo.onratechange = () => { previewAudio.playbackRate = previewVideo.playbackRate; };
+            previewVideo.onvolumechange = () => {
+              previewAudio.volume = previewVideo.volume;
+              previewAudio.muted = previewVideo.muted;
+            };
           }
+          applyPreviewPlaybackUI();
           previewVideo.play().catch(() => {});
           if (statusEl) statusEl.textContent = item.audioUrl ? `▶ ${t('preview_dual_playing')}` : `▶ ${t('preview_playing')}`;
         }
       }
     });
+  }
+
+  let currentPagePlayback = { rate: 1.0, volume: 1.0, muted: false };
+  let tabCaptureBoostedTabs = new Set();
+  let tabGainPending = Promise.resolve();
+  let previewAudioCtx = null;
+  const previewGainMap = new WeakMap();
+
+  async function ensurePreviewGainNode(el) {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!previewAudioCtx) previewAudioCtx = new AudioCtx();
+      if (previewAudioCtx.state === 'suspended') {
+        await previewAudioCtx.resume().catch(() => {});
+      }
+      if (previewAudioCtx.state !== 'running') return null;
+      let entry = previewGainMap.get(el);
+      if (!entry) {
+        const src = previewAudioCtx.createMediaElementSource(el);
+        const gain = previewAudioCtx.createGain();
+        src.connect(gain);
+        gain.connect(previewAudioCtx.destination);
+        entry = { gain };
+        previewGainMap.set(el, entry);
+      }
+      return entry.gain;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function renderPagePlaybackUI(state) {
+    if (state) {
+      currentPagePlayback = {
+        rate: Math.max(0.25, Math.min(16.0, Number(state.rate) || 1.0)),
+        volume: state.volume !== undefined ? Math.max(0, Math.min(800.0, Number(state.volume))) : 1.0,
+        muted: Boolean(state.muted)
+      };
+    }
+    const speedValEl = document.getElementById('pageSpeedVal');
+    const volSlider = document.getElementById('pageVolumeSlider');
+    const boostInput = document.getElementById('pageVolumeBoostInput');
+    const volValEl = document.getElementById('pageVolumeVal');
+    const muteBtn = document.getElementById('btnPageMute');
+    const maxBtn = document.getElementById('btnPageMaxBoost');
+    if (speedValEl) speedValEl.textContent = `${Number(currentPagePlayback.rate.toFixed(2))}x`;
+    document.querySelectorAll('#pageSpeedChips .speed-chip[data-rate]').forEach((btn) => {
+      const r = parseFloat(btn.dataset.rate);
+      btn.classList.toggle('active', Math.abs(r - currentPagePlayback.rate) < 0.02);
+    });
+    const safeVol = Math.max(0, Math.min(800, Number(currentPagePlayback.volume) || 0));
+    const pct = Math.round(safeVol * 100);
+    if (volSlider) volSlider.value = String(Math.min(800, pct));
+    if (boostInput) boostInput.value = String(Number(safeVol.toFixed(2)));
+    if (volValEl) volValEl.textContent = safeVol > 8 ? `${safeVol.toFixed(safeVol >= 10 ? 0 : 1)}倍` : `${pct}%`;
+    if (muteBtn) muteBtn.textContent = (currentPagePlayback.muted || safeVol === 0) ? '🔇' : '🔊';
+    if (maxBtn) maxBtn.classList.toggle('active', safeVol >= 799);
+  }
+
+  async function applyTabAudioBoost(tabId, volume, muted) {
+    if (!(tabId >= 0)) return false;
+    const needCapture = volume > 1.0 && !muted;
+    const alreadyActive = tabCaptureBoostedTabs.has(tabId);
+    if (!needCapture && !alreadyActive) return false;
+
+    let streamId = '';
+    if (needCapture && !alreadyActive && chrome.tabCapture && typeof chrome.tabCapture.getMediaStreamId === 'function') {
+      streamId = await new Promise((resolve) => {
+        try {
+          chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
+            if (chrome.runtime.lastError || !id) resolve('');
+            else resolve(id);
+          });
+        } catch (e) {
+          resolve('');
+        }
+      });
+    }
+    const resp = await new Promise((resolve) => {
+      chrome.runtime.sendMessage(
+        { action: 'SET_TAB_AUDIO_GAIN', tabId, streamId, volume, muted },
+        (r) => {
+          void chrome.runtime.lastError;
+          resolve(r || { ok: false });
+        }
+      );
+    });
+    if (resp && resp.ok) {
+      if (resp.active) tabCaptureBoostedTabs.add(tabId);
+      else tabCaptureBoostedTabs.delete(tabId);
+      return Boolean(resp.active);
+    }
+    return false;
+  }
+
+  function pushPagePlaybackToTab(patch) {
+    const nextState = { ...currentPagePlayback, ...patch };
+    renderPagePlaybackUI(nextState);
+    if (currentActiveTabId < 0) return;
+
+    const volChanged = patch.volume !== undefined || patch.muted !== undefined;
+    if (volChanged) {
+      const targetTabId = currentActiveTabId;
+      const targetVol = nextState.volume;
+      const targetMuted = nextState.muted;
+      tabGainPending = tabGainPending.then(async () => {
+        const usedTabCap = await applyTabAudioBoost(targetTabId, targetVol, targetMuted);
+        chrome.tabs.sendMessage(
+          targetTabId,
+          { action: 'SET_PAGE_MEDIA_STATE', data: { ...patch, viaTabCapture: usedTabCap } },
+          (res) => {
+            void chrome.runtime.lastError;
+            if (res && res.status === 'ok') renderPagePlaybackUI(res);
+          }
+        );
+      }).catch(() => {});
+      return;
+    }
+
+    chrome.tabs.sendMessage(currentActiveTabId, { action: 'SET_PAGE_MEDIA_STATE', data: patch }, (res) => {
+      void chrome.runtime.lastError;
+      if (res && res.status === 'ok') {
+        renderPagePlaybackUI(res);
+      }
+    });
+  }
+
+  function syncPagePlaybackStateFromTab() {
+    chrome.storage.local.get(['mediaPlayerControl'], (st) => {
+      if (st && st.mediaPlayerControl) renderPagePlaybackUI(st.mediaPlayerControl);
+    });
+    if (currentActiveTabId < 0) return;
+    const tid = currentActiveTabId;
+    chrome.runtime.sendMessage({ action: 'GET_TAB_AUDIO_GAIN', tabId: tid }, (tcRes) => {
+      void chrome.runtime.lastError;
+      if (tcRes && tcRes.active) {
+        tabCaptureBoostedTabs.add(tid);
+        renderPagePlaybackUI({ volume: tcRes.volume, muted: tcRes.muted });
+      }
+      chrome.tabs.sendMessage(tid, { action: 'GET_PAGE_MEDIA_STATE' }, (res) => {
+        void chrome.runtime.lastError;
+        if (res) {
+          if (tcRes && tcRes.active) {
+            renderPagePlaybackUI({ ...res, volume: tcRes.volume, muted: tcRes.muted });
+          } else {
+            renderPagePlaybackUI(res);
+          }
+        }
+      });
+    });
+  }
+
+  function applyPreviewPlaybackUI(explicitMult) {
+    const speedSel = document.getElementById('previewSpeedSelect');
+    const volSlider = document.getElementById('previewVolumeSlider');
+    const boostInp = document.getElementById('previewVolumeBoostInput');
+    const volVal = document.getElementById('previewVolumeVal');
+    const muteBtn = document.getElementById('previewMuteBtn');
+    const rate = Math.max(0.25, Math.min(16.0, speedSel ? (parseFloat(speedSel.value) || 1.0) : 1.0));
+    let mult = 1.0;
+    if (explicitMult !== undefined) {
+      mult = Math.max(0, Math.min(800.0, Number(explicitMult) || 0));
+    } else if (boostInp) {
+      mult = Math.max(0, Math.min(800.0, parseFloat(boostInp.value) || 0));
+    } else if (volSlider) {
+      mult = Math.max(0, Math.min(8.0, (parseInt(volSlider.value, 10) || 0) / 100));
+    }
+    const isMuted = (muteBtn && muteBtn.dataset.muted === '1') || mult === 0;
+    previewVideo.playbackRate = rate;
+    previewAudio.playbackRate = rate;
+    previewVideo.muted = isMuted;
+    previewAudio.muted = isMuted;
+    if (mult <= 1.0) {
+      previewVideo.volume = mult;
+      previewAudio.volume = mult;
+      const gV = previewGainMap.get(previewVideo);
+      const gA = previewGainMap.get(previewAudio);
+      if (gV && gV.gain) gV.gain.gain.value = 1.0;
+      if (gA && gA.gain) gA.gain.gain.value = 1.0;
+    } else {
+      previewVideo.volume = 1.0;
+      previewAudio.volume = 1.0;
+      [previewVideo, previewAudio].forEach((el) => {
+        if (!el.classList.contains('hidden') || el.src) {
+          ensurePreviewGainNode(el).then((g) => {
+            if (g) g.gain.value = mult;
+          });
+        }
+      });
+    }
+    const pct = Math.round(mult * 100);
+    if (volSlider) volSlider.value = String(Math.min(800, pct));
+    if (boostInp) boostInp.value = String(Number(mult.toFixed(2)));
+    if (volVal) volVal.textContent = mult > 8 ? `${mult.toFixed(mult >= 10 ? 0 : 1)}倍` : `${pct}%`;
+    if (muteBtn) muteBtn.textContent = isMuted ? '🔇' : '🔊';
+  }
+
+  function bindPlaybackControls() {
+    document.querySelectorAll('#pageSpeedChips .speed-chip[data-rate]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rate = parseFloat(btn.dataset.rate) || 1.0;
+        pushPagePlaybackToTab({ rate });
+      });
+    });
+    const minusBtn = document.getElementById('btnSpeedMinus');
+    const plusBtn = document.getElementById('btnSpeedPlus');
+    if (minusBtn) {
+      minusBtn.addEventListener('click', () => {
+        const step = currentPagePlayback.rate > 4 ? 1.0 : (currentPagePlayback.rate > 2 ? 0.5 : 0.25);
+        const next = Math.max(0.25, Number((currentPagePlayback.rate - step).toFixed(2)));
+        pushPagePlaybackToTab({ rate: next });
+      });
+    }
+    if (plusBtn) {
+      plusBtn.addEventListener('click', () => {
+        const step = currentPagePlayback.rate >= 4 ? 1.0 : (currentPagePlayback.rate >= 2 ? 0.5 : 0.25);
+        const next = Math.min(16.0, Number((currentPagePlayback.rate + step).toFixed(2)));
+        pushPagePlaybackToTab({ rate: next });
+      });
+    }
+    const pageMute = document.getElementById('btnPageMute');
+    const pageVol = document.getElementById('pageVolumeSlider');
+    const pageBoostInp = document.getElementById('pageVolumeBoostInput');
+    const pageMaxBtn = document.getElementById('btnPageMaxBoost');
+    if (pageMute) {
+      pageMute.addEventListener('click', () => {
+        pushPagePlaybackToTab({ muted: !currentPagePlayback.muted });
+      });
+    }
+    if (pageVol) {
+      pageVol.addEventListener('input', () => {
+        const pct = parseInt(pageVol.value, 10) || 0;
+        pushPagePlaybackToTab({ volume: pct / 100, muted: pct === 0 });
+      });
+    }
+    if (pageBoostInp) {
+      pageBoostInp.addEventListener('change', () => {
+        const mult = Math.max(0, Math.min(800.0, parseFloat(pageBoostInp.value) || 0));
+        pushPagePlaybackToTab({ volume: mult, muted: mult === 0 });
+      });
+    }
+    if (pageMaxBtn) {
+      pageMaxBtn.addEventListener('click', () => {
+        const next = currentPagePlayback.volume >= 799 ? 1.0 : 800.0;
+        pushPagePlaybackToTab({ volume: next, muted: false });
+      });
+    }
+
+    const previewSpeed = document.getElementById('previewSpeedSelect');
+    const previewMute = document.getElementById('previewMuteBtn');
+    const previewVol = document.getElementById('previewVolumeSlider');
+    const previewBoostInp = document.getElementById('previewVolumeBoostInput');
+    if (previewSpeed) previewSpeed.addEventListener('change', () => applyPreviewPlaybackUI());
+    if (previewMute) {
+      previewMute.addEventListener('click', () => {
+        previewMute.dataset.muted = previewMute.dataset.muted === '1' ? '0' : '1';
+        applyPreviewPlaybackUI();
+      });
+    }
+    if (previewVol) {
+      previewVol.addEventListener('input', () => {
+        const pct = parseInt(previewVol.value, 10) || 0;
+        if (previewMute && pct > 0) previewMute.dataset.muted = '0';
+        applyPreviewPlaybackUI(pct / 100);
+      });
+    }
+    if (previewBoostInp) {
+      previewBoostInp.addEventListener('change', () => {
+        const mult = Math.max(0, Math.min(800.0, parseFloat(previewBoostInp.value) || 0));
+        if (previewMute && mult > 0) previewMute.dataset.muted = '0';
+        applyPreviewPlaybackUI(mult);
+      });
+    }
   }
 
   function closePreviewModal() {

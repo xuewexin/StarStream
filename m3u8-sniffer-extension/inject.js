@@ -6,22 +6,40 @@
 
   // 1. 媒体核心正则定义（严格对齐真实流媒体特征，避免误抓 HTML/JSON/图片/清单图标）
   const PLAYLIST_REGEX = /\.(m3u8|mpd)(\?|#|$)/i;
-  const AUDIO_REGEX = /\.(mp3|m4a|aac|wav|ogg|flac|opus)(\?|#|$)|302\d{2}\.m4s|mime(?:_type)?=audio|\/ies-music\/|douyinstatic\.com.*\.(mp3|m4a)/i;
+  const AUDIO_REGEX = /\.(mp3|m4a|aac|wav|ogg|flac|opus)(\?|#|$)|302\d{2}\.m4s|mime(?:_type)?=audio|media[_-]type=audio|\/audio\/tos\/|\/media-audio-|vtype=audio|\/ies-music\/|douyinstatic\.com.*\.(mp3|m4a)/i;
   const MEDIA_REGEX = /\.(m3u8|mpd|mp4|webm|flv|f4v|mkv|avi|mov|wmv|mp3|m4a|aac|wav|ogg|flac|opus)(\?|#|$)/i;
-  const SHORT_VIDEO_CDN_REGEX = /(douyinvod\.com\/.*?(?:video|media|play|v\d)|bytevcloudvod\.com|bilivideo\.(com|cn)\/.*?\.(m4s|mp4|flv)|googlevideo\.com\/videoplayback)/i;
+  const SHORT_VIDEO_CDN_REGEX = /(douyinvod\.com|bytevcloudvod\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play|bilivideo\.(com|cn)\/.*?\.(m4s|mp4|flv)|googlevideo\.com\/videoplayback)/i;
   const STREAM_KEYWORD_REGEX = /((\.m3u8|\.mpd|\.flv|\.mp4|\.m4s|\/playlist\.m3u8|\/master\.m3u8)([\?&#\/]|$))/i;
   const NOISE_MEDIA_URL_REGEX = /(\.(jpg|jpeg|png|webp|avif|gif|svg|ico|css|js|jsx|ts|tsx|json|xml|html|htm|php|asp|woff2?|ttf|eot|wasm|vtt|srt|ass)(\?|#|$))|(\/(manifest\.json|avatar|favicon|sprite|bvc_preview|storyboard|thumb(?:nail)?)\b)/i;
+
+  function isDouyinSite() {
+    try {
+      return /(?:^|\.)(douyin|iesdouyin)\.com$/i.test(window.location.hostname || '');
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function isDouyinVodUrl(url) {
+    if (!url) return false;
+    return /(douyinvod\.com|bytevcloudvod\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play)/i.test(url);
+  }
+
+  function isDouyinAudioUrl(url) {
+    if (!url) return false;
+    return /(mime(?:_type)?=audio|media[_-]type=audio|\/audio\/tos\/|\/media-audio-|vtype=audio|\/ies-music\/)/i.test(url);
+  }
 
   function isLikelyNoiseUrl(u) {
     if (!u) return true;
     const clean = String(u).split('#')[0];
-    if (PLAYLIST_REGEX.test(clean) || isBiliDashUrl(clean)) return false;
+    if (PLAYLIST_REGEX.test(clean) || isBiliDashUrl(clean) || isDouyinVodUrl(clean)) return false;
     return NOISE_MEDIA_URL_REGEX.test(clean);
   }
 
   function guessMediaType(url) {
     if (PLAYLIST_REGEX.test(url)) return 'm3u8';
-    if (AUDIO_REGEX.test(url)) return 'audio';
+    if (AUDIO_REGEX.test(url) || isDouyinAudioUrl(url)) return 'audio';
     return 'video';
   }
 
@@ -38,6 +56,7 @@
     if (/(^|\/)(init\.mp4|init\.m4s)$/i.test(clean.split('?')[0])) return true;
     if (/(^|\/)(segment|chunk|frag|seg|part)[-_.]?\d+\.(ts|m4s|mp4|m4v)/i.test(clean)) return true;
     if (/\/stream\/segment\//i.test(clean)) return true;
+    if (isDouyinVodUrl(clean)) return false; // 抖音音视频独立轨/直链放行
     return false;
   }
 
@@ -274,9 +293,9 @@
       }
     }
 
-    const cacheKey = `${url}|${data.audioUrl || ''}`;
+    const cacheKey = `${url}|${data.audioUrl || ''}|${data.awemeId || ''}`;
     const prevTitle = notifiedTitles.get(cacheKey);
-    if (prevTitle !== undefined && (prevTitle === resolvedTitle || isGenericFeedTitle(resolvedTitle))) {
+    if (!data.isActivePlay && prevTitle !== undefined && (prevTitle === resolvedTitle || isGenericFeedTitle(resolvedTitle))) {
       return;
     }
     notifiedTitles.set(cacheKey, resolvedTitle);
@@ -297,28 +316,949 @@
           referer: window.location.href,
           userAgent: navigator.userAgent,
           cookie: document.cookie || '',
-          mediaType: data.mediaType || (PLAYLIST_REGEX.test(url) ? 'm3u8' : (data.audioUrl ? 'bili_dash' : 'video')),
+          mediaType: data.mediaType || (PLAYLIST_REGEX.test(url) ? 'm3u8' : (data.audioUrl ? (isDouyinVodUrl(url) || isDouyinSite() ? 'dual_dash' : 'bili_dash') : (isDouyinAudioUrl(url) ? 'audio' : 'video'))),
           mimeType: data.mimeType || '',
           sourceType: data.sourceType || 'hook',
+          awemeId: data.awemeId || '',
+          vid: data.vid || '',
+          douyinKey: data.douyinKey || '',
+          duration: data.duration || 0,
+          resolution: data.resolution || '',
+          isActivePlay: Boolean(data.isActivePlay),
           timestamp: Date.now()
         }
       }, '*');
     } catch (e) {}
   }
 
+  // ==================== 抖音网页深度解析与活跃视频精准锁定引擎 ====================
+  const douyinAwemeStore = new Map(); // awemeId -> { awemeId, vid, title, duration, resolution, videoUrl, audioUrl, allVideoUrls, allAudioUrls }
+  const douyinPathMap = new Map();    // normalizedUrlKey -> { awemeId, role: 'video'|'audio', url }
+  let douyinCurrentActiveState = { awemeId: '', vid: '', videoUrl: '', audioUrl: '', title: '', duration: 0, resolution: '' };
+  let douyinLastEmitSig = '';
+
+  function decodeDouyinMediaUrl(u) {
+    if (!u || typeof u !== 'string') return '';
+    let s = u.trim().replace(/\\\//g, '/').replace(/\\u002[fF]/g, '/').replace(/\\u0026/g, '&');
+    if (!/^https?:\/\//i.test(s) && !s.startsWith('//')) {
+      try {
+        const dec = atob(s);
+        if (/^https?:\/\//i.test(dec) || dec.startsWith('//')) s = dec;
+      } catch (e) {}
+    }
+    if (s.startsWith('//')) s = window.location.protocol + s;
+    if (!/^https?:\/\//i.test(s)) return '';
+    return s.replace(/playwm/g, 'play');
+  }
+
+  function extractDouyinUrlKeys(u) {
+    const keys = [];
+    if (!u || typeof u !== 'string') return keys;
+    try {
+      const parsed = new URL(u, window.location.href);
+      const cleanPath = parsed.pathname.replace(/\/+$/, '');
+      if (cleanPath && cleanPath.length > 6 && !/^\/aweme\/v\d+\/play$/i.test(cleanPath)) {
+        keys.push('p:' + cleanPath);
+      }
+      const vid = parsed.searchParams.get('video_id') || parsed.searchParams.get('vid') || parsed.searchParams.get('file_id');
+      if (vid && vid.length >= 6) keys.push('v:' + vid);
+      const itemId = parsed.searchParams.get('item_id') || parsed.searchParams.get('aweme_id');
+      if (itemId && itemId.length >= 10) keys.push('a:' + itemId);
+    } catch (e) {}
+    return keys;
+  }
+
+  function pickPreferredDouyinUrl(urlList) {
+    if (!Array.isArray(urlList) || !urlList.length) return '';
+    const cleaned = urlList.map(decodeDouyinMediaUrl).filter(Boolean);
+    if (!cleaned.length) return '';
+    const vod = cleaned.find((u) => /(douyinvod\.com|bytevcloudvod\.com)/i.test(u));
+    return vod || cleaned[0];
+  }
+
+  function extractUrlsFromDouyinObj(obj) {
+    const out = [];
+    if (!obj) return out;
+    if (typeof obj === 'string') {
+      const d = decodeDouyinMediaUrl(obj);
+      if (d) out.push(d);
+      return out;
+    }
+    if (Array.isArray(obj)) {
+      obj.forEach((x) => {
+        const d = decodeDouyinMediaUrl(typeof x === 'string' ? x : (x && (x.url || x.main_url || x.mainUrl || x.src)));
+        if (d) out.push(d);
+      });
+      return out;
+    }
+    if (typeof obj === 'object') {
+      const ul = obj.url_list || obj.urlList;
+      if (Array.isArray(ul)) out.push(...extractUrlsFromDouyinObj(ul));
+      else if (ul && typeof ul === 'object') {
+        out.push(...extractUrlsFromDouyinObj(ul));
+      }
+      ['main_url', 'mainUrl', 'backup_url', 'backupUrl', 'backup_url_1', 'backup_url_2', 'url', 'src'].forEach((k) => {
+        if (obj[k]) {
+          const d = decodeDouyinMediaUrl(obj[k]);
+          if (d) out.push(d);
+        }
+      });
+      const bul = obj.backup_url_list || obj.backupUrlList;
+      if (Array.isArray(bul)) out.push(...extractUrlsFromDouyinObj(bul));
+    }
+    return Array.from(new Set(out));
+  }
+
+  function parseDouyinAwemeObject(aweme) {
+    if (!aweme || typeof aweme !== 'object') return null;
+    const video = aweme.video;
+    if (!video || typeof video !== 'object') return null;
+
+    const awemeId = String(aweme.aweme_id || aweme.awemeId || aweme.id || '');
+    const paAny = video.play_addr || video.playAddr;
+    const vid = String(video.vid || (paAny && paAny.uri) || '');
+    if (!awemeId && !vid) return null;
+
+    const rawDesc = cleanFeedTitle(aweme.desc || aweme.title || '');
+    const rawAuthor = cleanFeedTitle((aweme.author && (aweme.author.nickname || aweme.author.unique_id)) || '');
+    let title = '';
+    if (rawDesc && !isGenericFeedTitle(rawDesc)) {
+      title = (rawAuthor && !rawDesc.includes(rawAuthor) && !isGenericFeedTitle(rawAuthor))
+        ? `${rawDesc} - ${rawAuthor}`
+        : rawDesc;
+    } else if (rawAuthor && !isGenericFeedTitle(rawAuthor)) {
+      title = rawAuthor;
+    }
+
+    const rawDur = Number(video.duration || aweme.duration || 0);
+    const duration = rawDur > 1000 ? Math.round(rawDur / 1000) : Math.round(rawDur);
+
+    const videoCands = [];
+    const audioCands = [];
+
+    // 1. 解析 video_model（含 DASH dynamic_video_list / dynamic_audio_list / video_list / audio_list）
+    const rawVm = video.video_model || video.videoModel;
+    if (rawVm) {
+      try {
+        const vm = typeof rawVm === 'string' ? JSON.parse(rawVm) : rawVm;
+        if (vm && typeof vm === 'object') {
+          const dyn = vm.dynamic_video;
+          if (dyn && typeof dyn === 'object') {
+            const dynVids = Array.isArray(dyn.dynamic_video_list) ? dyn.dynamic_video_list : Object.values(dyn.dynamic_video_list || {});
+            dynVids.forEach((v) => {
+              if (!v || typeof v !== 'object') return;
+              const urls = extractUrlsFromDouyinObj(v);
+              if (urls.length) {
+                const w = Number(v.vwidth || v.width || 0);
+                const h = Number(v.vheight || v.height || 0);
+                videoCands.push({
+                  urls,
+                  url: pickPreferredDouyinUrl(urls),
+                  w,
+                  h,
+                  fps: Number(v.fps || 0),
+                  bitrate: Number(v.bitrate || v.real_bitrate || 0),
+                  isH265: /h265|hevc|bytevc1/i.test(String(v.codec_type || v.codec || '')),
+                  isDash: true
+                });
+              }
+            });
+            const dynAuds = Array.isArray(dyn.dynamic_audio_list) ? dyn.dynamic_audio_list : Object.values(dyn.dynamic_audio_list || {});
+            dynAuds.forEach((a) => {
+              if (!a || typeof a !== 'object') return;
+              const urls = extractUrlsFromDouyinObj(a);
+              if (urls.length) {
+                audioCands.push({
+                  urls,
+                  url: pickPreferredDouyinUrl(urls),
+                  bitrate: Number(a.bitrate || a.real_bitrate || 0)
+                });
+              }
+            });
+          }
+          const vList = Array.isArray(vm.video_list) ? vm.video_list : Object.values(vm.video_list || {});
+          vList.forEach((v) => {
+            if (!v || typeof v !== 'object') return;
+            const urls = extractUrlsFromDouyinObj(v);
+            if (urls.length) {
+              const w = Number(v.vwidth || v.width || 0);
+              const h = Number(v.vheight || v.height || 0);
+              videoCands.push({
+                urls,
+                url: pickPreferredDouyinUrl(urls),
+                w,
+                h,
+                fps: Number(v.fps || 0),
+                bitrate: Number(v.bitrate || v.real_bitrate || 0),
+                isH265: /h265|hevc|bytevc1/i.test(String(v.codec_type || v.codec || '')),
+                isDash: /dash/i.test(String(vm.vtype || v.vtype || ''))
+              });
+            }
+          });
+          const aList = Array.isArray(vm.audio_list || vm.dynamic_audio_list)
+            ? (vm.audio_list || vm.dynamic_audio_list)
+            : Object.values(vm.audio_list || vm.dynamic_audio_list || {});
+          aList.forEach((a) => {
+            if (!a || typeof a !== 'object') return;
+            const urls = extractUrlsFromDouyinObj(a);
+            if (urls.length) {
+              audioCands.push({
+                urls,
+                url: pickPreferredDouyinUrl(urls),
+                bitrate: Number(a.bitrate || a.real_bitrate || 0)
+              });
+            }
+          });
+        }
+      } catch (e) {}
+    }
+
+    // 2. 解析 video.bit_rate_audio / bitRateAudio（抖音新版音视频分离独立音轨数组）
+    const brAudioArr = Array.isArray(video.bit_rate_audio) ? video.bit_rate_audio : (Array.isArray(video.bitRateAudio) ? video.bitRateAudio : []);
+    if (brAudioArr.length) {
+      brAudioArr.forEach((a) => {
+        if (!a || typeof a !== 'object') return;
+        const urls = [];
+        const am = a.audio_meta || a.audioMeta;
+        if (am) urls.push(...extractUrlsFromDouyinObj(am.url_list || am.urlList || am));
+        const pa = a.play_addr || a.playAddr;
+        if (pa) urls.push(...extractUrlsFromDouyinObj(pa));
+        urls.push(...extractUrlsFromDouyinObj(a));
+        const aex = a.audio_extra || a.audioExtra;
+        if (aex && typeof aex === 'string') {
+          try {
+            const ex = JSON.parse(aex);
+            if (ex && typeof ex === 'object') {
+              const exAm = ex.audio_meta || ex.audioMeta;
+              if (exAm) urls.push(...extractUrlsFromDouyinObj(exAm.url_list || exAm.urlList || exAm));
+              if (ex.url_info || ex.urlInfo) urls.push(...extractUrlsFromDouyinObj(ex.url_info || ex.urlInfo));
+              urls.push(...extractUrlsFromDouyinObj(ex));
+            }
+          } catch (e) {}
+        }
+        const uniq = Array.from(new Set(urls));
+        if (uniq.length) {
+          audioCands.push({
+            urls: uniq,
+            url: pickPreferredDouyinUrl(uniq),
+            bitrate: Number(a.bit_rate || a.bitRate || a.bitrate || (am && am.bitrate) || 0)
+          });
+        }
+      });
+    }
+
+    // 3. 解析 video.dash / play_addr_dash
+    const dashObj = video.dash || video.play_addr_dash;
+    if (dashObj && typeof dashObj === 'object') {
+      if (Array.isArray(dashObj.video)) {
+        dashObj.video.forEach((v) => {
+          const urls = extractUrlsFromDouyinObj(v.play_addr || v);
+          if (urls.length) {
+            videoCands.push({
+              urls,
+              url: pickPreferredDouyinUrl(urls),
+              w: Number(v.width || 0),
+              h: Number(v.height || 0),
+              fps: Number(v.fps || v.FPS || 0),
+              bitrate: Number(v.bit_rate || v.bitrate || 0),
+              isH265: Boolean(v.is_h265 || v.is_bytevc1),
+              isDash: true
+            });
+          }
+        });
+      }
+      if (Array.isArray(dashObj.audio)) {
+        dashObj.audio.forEach((a) => {
+          const urls = extractUrlsFromDouyinObj(a.play_addr || a);
+          if (urls.length) {
+            audioCands.push({
+              urls,
+              url: pickPreferredDouyinUrl(urls),
+              bitrate: Number(a.bit_rate || a.bitrate || 0)
+            });
+          }
+        });
+      }
+    }
+
+    // 4. 解析 video.bit_rate / bitRate（多清晰度轨道）
+    const brVideoArr = Array.isArray(video.bit_rate) ? video.bit_rate : (Array.isArray(video.bitRate) ? video.bitRate : []);
+    if (brVideoArr.length) {
+      brVideoArr.forEach((br) => {
+        if (!br || typeof br !== 'object') return;
+        const pa = br.play_addr || br.playAddr || {};
+        const urls = extractUrlsFromDouyinObj(pa);
+        if (!urls.length) return;
+        const isAudOnly = urls.every((u) => isDouyinAudioUrl(u));
+        if (isAudOnly) {
+          audioCands.push({
+            urls,
+            url: pickPreferredDouyinUrl(urls),
+            bitrate: Number(br.bit_rate || 0)
+          });
+        } else {
+          let isDashBr = false;
+          if (br.video_extra && typeof br.video_extra === 'string') {
+            isDashBr = /"format"\s*:\s*"dash"|dash/i.test(br.video_extra);
+          }
+          videoCands.push({
+            urls,
+            url: pickPreferredDouyinUrl(urls),
+            w: Number(pa.width || video.width || 0),
+            h: Number(pa.height || video.height || 0),
+            fps: Number(br.FPS || br.fps || 0),
+            bitrate: Number(br.bit_rate || 0),
+            isH265: Boolean(br.is_h265 || br.is_bytevc1),
+            isDash: isDashBr
+          });
+        }
+      });
+    }
+
+    // 5. 兜底 play_addr / playAddr / play_addr_h264 / play_addr_265
+    [video.play_addr, video.playAddr, video.play_addr_h264, video.play_addr_265].forEach((pa, idx) => {
+      if (!pa || typeof pa !== 'object') return;
+      const urls = extractUrlsFromDouyinObj(pa);
+      if (urls.length) {
+        videoCands.push({
+          urls,
+          url: pickPreferredDouyinUrl(urls),
+          w: Number(pa.width || video.width || 0),
+          h: Number(pa.height || video.height || 0),
+          fps: 30,
+          bitrate: 0,
+          isH265: idx === 2
+        });
+      }
+    });
+
+    if (!videoCands.length) return null;
+
+    // 排序：如果存在独立音轨，优先同属 DASH 轨道的高画质流；画质优先 (短边分辨率 -> H.264 兼容性优先 -> 帧率 -> 码率)
+    const hasAudio = audioCands.length > 0;
+    videoCands.sort((a, b) => {
+      if (hasAudio && Boolean(a.isDash) !== Boolean(b.isDash)) return a.isDash ? -1 : 1;
+      const resA = (a.w && a.h) ? Math.min(a.w, a.h) : (a.h || a.w || 0);
+      const resB = (b.w && b.h) ? Math.min(b.w, b.h) : (b.h || b.w || 0);
+      if (resA !== resB) return resB - resA;
+      if (a.isH265 !== b.isH265) return a.isH265 ? 1 : -1;
+      if (a.fps !== b.fps) return b.fps - a.fps;
+      return b.bitrate - a.bitrate;
+    });
+
+    audioCands.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+    const bestV = videoCands[0];
+    const bestA = audioCands[0] || null;
+    const minDim = (bestV.w && bestV.h) ? Math.min(bestV.w, bestV.h) : 0;
+    const resolution = minDim > 0 ? `${minDim}P` : ((bestV.w && bestV.h) ? `${bestV.w}x${bestV.h}` : '');
+
+    const allVideoUrls = [];
+    videoCands.forEach((c) => c.urls.forEach((u) => { if (!allVideoUrls.includes(u)) allVideoUrls.push(u); }));
+    const allAudioUrls = [];
+    audioCands.forEach((c) => c.urls.forEach((u) => { if (!allAudioUrls.includes(u)) allAudioUrls.push(u); }));
+
+    const keyId = awemeId || vid;
+    const item = {
+      awemeId: keyId,
+      vid: vid || '',
+      title: title,
+      duration: duration,
+      resolution: resolution,
+      videoUrl: bestV.url,
+      audioUrl: bestA ? bestA.url : '',
+      allVideoUrls,
+      allAudioUrls,
+      isDualDash: Boolean(bestA && bestA.url)
+    };
+
+    douyinAwemeStore.set(keyId, item);
+    if (douyinAwemeStore.size > 160) {
+      const oldestKey = douyinAwemeStore.keys().next().value;
+      douyinAwemeStore.delete(oldestKey);
+    }
+
+    allVideoUrls.forEach((u) => {
+      extractDouyinUrlKeys(u).forEach((k) => douyinPathMap.set(k, { awemeId: keyId, role: 'video', url: u }));
+    });
+    allAudioUrls.forEach((u) => {
+      extractDouyinUrlKeys(u).forEach((k) => douyinPathMap.set(k, { awemeId: keyId, role: 'audio', url: u }));
+    });
+    if (vid) douyinPathMap.set('v:' + vid, { awemeId: keyId, role: 'video', url: bestV.url });
+    if (douyinPathMap.size > 1800) {
+      for (let i = 0; i < 400; i++) {
+        const fk = douyinPathMap.keys().next().value;
+        if (!fk) break;
+        douyinPathMap.delete(fk);
+      }
+    }
+
+    return item;
+  }
+
+  function walkDouyinJsonForAweme(root) {
+    const found = [];
+    if (!root || typeof root !== 'object') return found;
+    const visited = new Set();
+    const stack = [{ node: root, depth: 0 }];
+    while (stack.length) {
+      const { node, depth } = stack.pop();
+      if (!node || typeof node !== 'object' || visited.has(node) || depth > 14) continue;
+      visited.add(node);
+      if (!Array.isArray(node) && node.video && typeof node.video === 'object' && (node.aweme_id || node.awemeId || node.video.play_addr || node.video.playAddr || node.video.bit_rate || node.video.bitRate || node.video.video_model || node.video.videoModel)) {
+        const parsed = parseDouyinAwemeObject(node);
+        if (parsed) found.push(parsed);
+        continue;
+      }
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length && i < 120; i++) {
+          if (node[i] && typeof node[i] === 'object') stack.push({ node: node[i], depth: depth + 1 });
+        }
+      } else {
+        const keys = Object.keys(node);
+        for (let i = 0; i < keys.length && i < 120; i++) {
+          const v = node[keys[i]];
+          if (v && typeof v === 'object') stack.push({ node: v, depth: depth + 1 });
+        }
+      }
+    }
+    return found;
+  }
+
+  function publishDouyinCatalog(items) {
+    if (!Array.isArray(items) || !items.length) return;
+    try {
+      window.postMessage({
+        source: 'CATCATCH_DOUYIN_CATALOG',
+        payload: {
+          pageUrl: window.location.href,
+          items: items.map((it) => ({
+            awemeId: it.awemeId,
+            vid: it.vid,
+            title: it.title,
+            duration: it.duration,
+            resolution: it.resolution,
+            videoUrl: it.videoUrl,
+            audioUrl: it.audioUrl,
+            allVideoUrls: it.allVideoUrls.slice(0, 24),
+            allAudioUrls: it.allAudioUrls.slice(0, 12)
+          }))
+        }
+      }, '*');
+    } catch (e) {}
+  }
+
+  function extractDouyinAwemeFromText(rawText) {
+    const collected = [];
+    if (!rawText || typeof rawText !== 'string' || rawText.length > 4500000) return collected;
+    if (!/(aweme_id|awemeId|play_addr|playAddr|video_model|videoModel|bit_rate_audio|bitRateAudio)/i.test(rawText)) return collected;
+
+    const tryParseAndWalk = (txt) => {
+      if (!txt || typeof txt !== 'string') return false;
+      const trimmed = txt.trim();
+      if (!trimmed) return false;
+      try {
+        const obj = JSON.parse(trimmed);
+        const items = walkDouyinJsonForAweme(obj);
+        if (items.length) collected.push(...items);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    };
+
+    if (tryParseAndWalk(rawText)) return collected;
+
+    // 1. 剥离 React Flight / Next RSC 行前缀（如 "1a:[...]" / "1c:T1a2b,{...}"）逐行直解析
+    const lines = rawText.split(/\r?\n/);
+    if (lines.length >= 1) {
+      for (const ln of lines) {
+        const cleanedLine = ln.replace(/^[0-9a-fA-F]+:(?:T[0-9a-fA-F]+,)?/, '');
+        if (cleanedLine.length > 60 && /(aweme_id|awemeId|play_addr|playAddr|video_model|videoModel)/i.test(cleanedLine)) {
+          tryParseAndWalk(cleanedLine);
+        }
+      }
+      if (collected.length) return collected;
+    }
+
+    // 2. 处理 URL 编码的 RENDER_DATA 或转义字符串化 JSON
+    let candidate = rawText;
+    if (candidate.startsWith('%7B') || candidate.startsWith('%5B')) {
+      try { candidate = decodeURIComponent(candidate); } catch (e) {}
+      if (tryParseAndWalk(candidate)) return collected;
+    }
+
+    const candidatesToScan = [candidate];
+    if (candidate.includes('\\"aweme_id\\"') || candidate.includes('\\"awemeId\\"') || candidate.includes('\\"play_addr\\"') || candidate.includes('\\"video_model\\"')) {
+      candidatesToScan.push(candidate.replace(/\\"/g, '"').replace(/\\\\/g, '\\'));
+    }
+
+    for (const src of candidatesToScan) {
+      let searchFrom = 0;
+      let loops = 0;
+      while (loops < 60) {
+        loops++;
+        const mIdx = src.slice(searchFrom).search(/"(?:aweme_id|awemeId)"\s*:\s*"?\d{10,24}"?/);
+        if (mIdx === -1) break;
+        const absHit = searchFrom + mIdx;
+
+        // 从命中字段向上逐层寻找紧邻的 "{...}"（必须同时包含 aweme_id/awemeId 且含 video 对象，绝不外跳到大容器）
+        let matchedObjEnd = -1;
+        let curPos = absHit;
+        for (let level = 0; level < 4; level++) {
+          let startBrace = -1;
+          let backDepth = 0;
+          for (let i = curPos; i >= Math.max(0, absHit - 24000); i--) {
+            const ch = src[i];
+            if (ch === '}') backDepth++;
+            else if (ch === '{') {
+              if (backDepth === 0) { startBrace = i; break; }
+              backDepth--;
+            }
+          }
+          if (startBrace === -1) break;
+
+          let depth = 0;
+          let inStr = false;
+          let esc = false;
+          let endBrace = -1;
+          const scanLim = Math.min(src.length, startBrace + 180000);
+          for (let k = startBrace; k < scanLim; k++) {
+            const c = src[k];
+            if (esc) { esc = false; continue; }
+            if (c === '\\' && inStr) { esc = true; continue; }
+            if (c === '"') { inStr = !inStr; continue; }
+            if (!inStr) {
+              if (c === '{') depth++;
+              else if (c === '}') {
+                depth--;
+                if (depth === 0) { endBrace = k; break; }
+              }
+            }
+          }
+          if (endBrace !== -1) {
+            const block = src.slice(startBrace, endBrace + 1);
+            if (/"(?:video)"\s*:/.test(block) && /"(?:aweme_id|awemeId)"\s*:/.test(block)) {
+              tryParseAndWalk(block);
+              matchedObjEnd = endBrace;
+              break;
+            }
+          }
+          curPos = startBrace - 1;
+        }
+        searchFrom = matchedObjEnd > absHit ? matchedObjEnd + 1 : absHit + 24;
+      }
+    }
+    return collected;
+  }
+
+  function processDouyinPaceEntry(entry) {
+    if (!entry) return [];
+    if (typeof entry === 'string') return extractDouyinAwemeFromText(entry);
+    if (Array.isArray(entry)) {
+      const out = [];
+      entry.forEach((el) => {
+        if (typeof el === 'string') out.push(...extractDouyinAwemeFromText(el));
+        else if (Array.isArray(el)) out.push(...processDouyinPaceEntry(el));
+        else if (el && typeof el === 'object') out.push(...walkDouyinJsonForAweme(el));
+      });
+      return out;
+    }
+    if (typeof entry === 'object') return walkDouyinJsonForAweme(entry);
+    return [];
+  }
+
+  function hookDouyinPaceF() {
+    if (!isDouyinSite()) return;
+    try {
+      const wrapPaceArray = (arr) => {
+        if (!Array.isArray(arr) || arr.__cc_pace_hooked) return;
+        arr.__cc_pace_hooked = true;
+        const initial = processDouyinPaceEntry(arr);
+        if (initial.length) publishDouyinCatalog(initial);
+        const origPush = arr.push;
+        arr.push = function () {
+          const ret = origPush.apply(this, arguments);
+          try {
+            const found = [];
+            for (let i = 0; i < arguments.length; i++) {
+              found.push(...processDouyinPaceEntry(arguments[i]));
+            }
+            if (found.length) {
+              publishDouyinCatalog(found);
+              setTimeout(() => syncActiveDouyinVideo(false), 40);
+            }
+          } catch (e) {}
+          return ret;
+        };
+      };
+      if (Array.isArray(window.__pace_f)) {
+        wrapPaceArray(window.__pace_f);
+      } else {
+        let paceVal = window.__pace_f;
+        Object.defineProperty(window, '__pace_f', {
+          configurable: true,
+          enumerable: true,
+          get: function () { return paceVal; },
+          set: function (v) {
+            paceVal = v;
+            if (Array.isArray(v)) wrapPaceArray(v);
+          }
+        });
+      }
+    } catch (e) {}
+  }
+
+  function scanDouyinSsrScripts() {
+    if (!isDouyinSite()) return;
+    hookDouyinPaceF();
+    const batch = [];
+    try {
+      const renderScript = document.getElementById('RENDER_DATA');
+      if (renderScript && renderScript.textContent) {
+        batch.push(...extractDouyinAwemeFromText(renderScript.textContent));
+      }
+    } catch (e) {}
+    try {
+      if (Array.isArray(window.__pace_f)) {
+        batch.push(...processDouyinPaceEntry(window.__pace_f));
+      }
+    } catch (e) {}
+    try {
+      ['__INITIAL_STATE__', '__ROUTER_DATA__', '_ROUTER_DATA', '__NEXT_DATA__', '__INIT_PROPS__'].forEach((gk) => {
+        if (window[gk] && typeof window[gk] === 'object') {
+          batch.push(...walkDouyinJsonForAweme(window[gk]));
+        }
+      });
+    } catch (e) {}
+    try {
+      const scripts = document.querySelectorAll('script:not([src])');
+      for (const sc of scripts) {
+        if (sc.id === 'RENDER_DATA') continue;
+        const txt = sc.textContent || '';
+        if (txt.length > 60 && txt.length < 4000000 && /(aweme_id|awemeId|play_addr|playAddr|video_model|videoModel)/i.test(txt)) {
+          batch.push(...extractDouyinAwemeFromText(txt));
+        }
+      }
+    } catch (e) {}
+    if (batch.length) publishDouyinCatalog(batch);
+  }
+
+  function lookupDouyinPathInfo(url) {
+    const keys = extractDouyinUrlKeys(url);
+    for (const k of keys) {
+      const hit = douyinPathMap.get(k);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function getActiveDouyinVideoElement() {
+    const activeWrap = document.querySelector('[data-e2e="feed-active-video"]');
+    if (activeWrap) {
+      const v = activeWrap.querySelector('video');
+      if (v) return v;
+    }
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const videos = Array.from(document.querySelectorAll('video'));
+    let bestEl = null;
+    let bestScore = -1;
+    for (const v of videos) {
+      const rect = v.getBoundingClientRect();
+      if (rect.width < 100 || rect.height < 100) continue;
+      const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+      const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+      const area = visW * visH;
+      if (area <= 0) continue;
+      let score = area;
+      if (!v.paused && !v.ended) score *= 4;
+      if (v.closest('[data-e2e="feed-active-video"], [class*="swiper-slide-active"]')) score *= 3;
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = v;
+      }
+    }
+    return bestEl;
+  }
+
+  function isDouyinActiveMediaEl(el) {
+    if (!isDouyinSite()) return true;
+    if (!el || el.nodeType !== 1) return false;
+    const activeWrap = document.querySelector('[data-e2e="feed-active-video"]');
+    if (activeWrap) {
+      if (activeWrap.contains(el)) return true;
+      const feedItem = el.closest('[data-e2e="feed-item"], [data-e2e*="feed-video"]');
+      if (feedItem && feedItem !== activeWrap) return false;
+    }
+    const activeEl = getActiveDouyinVideoElement();
+    if (activeEl) return activeEl === el;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+    const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+    return visW * visH > 10000;
+  }
+
+  function inspectReactFiberForDouyin(startEl) {
+    const result = { awemeId: '', awemeObj: null, playerUrl: '', playerAudioUrl: '' };
+    if (!startEl) return result;
+    const visitedObjs = new Set();
+
+    function scanPropsObj(obj, depth) {
+      if (!obj || typeof obj !== 'object' || visitedObjs.has(obj) || depth > 4) return;
+      visitedObjs.add(obj);
+      if (obj.video && typeof obj.video === 'object' && (obj.aweme_id || obj.awemeId || obj.video.play_addr || obj.video.bit_rate || obj.video.video_model)) {
+        if (!result.awemeObj) result.awemeObj = obj;
+        if ((obj.aweme_id || obj.awemeId) && !result.awemeId) result.awemeId = String(obj.aweme_id || obj.awemeId);
+      } else if (obj.aweme_id || obj.awemeId) {
+        if (!result.awemeId) result.awemeId = String(obj.aweme_id || obj.awemeId);
+      }
+      ['aweme', 'awemeInfo', 'aweme_info', 'videoInfo', 'item', 'data', 'currentVideo', 'videoData', 'detail'].forEach((k) => {
+        const sub = obj[k];
+        if (sub && typeof sub === 'object') {
+          if ((sub.aweme_id || sub.awemeId) && !result.awemeId) {
+            result.awemeId = String(sub.aweme_id || sub.awemeId);
+          }
+          if (sub.video && typeof sub.video === 'object' && !result.awemeObj) {
+            result.awemeObj = sub;
+          }
+          if (depth < 3) scanPropsObj(sub, depth + 1);
+        }
+      });
+      if (obj.player && typeof obj.player === 'object') {
+        const cfg = obj.player.config || obj.player;
+        if (cfg && typeof cfg.url === 'string' && /^https?:|^\/\//i.test(cfg.url)) {
+          result.playerUrl = decodeDouyinMediaUrl(cfg.url);
+        }
+      }
+      if (typeof obj.url === 'string' && isDouyinVodUrl(obj.url) && !result.playerUrl) {
+        result.playerUrl = decodeDouyinMediaUrl(obj.url);
+      }
+    }
+
+    let domCur = startEl;
+    for (let domHop = 0; domHop < 24 && domCur && domCur !== document.body; domHop++) {
+      const isActiveNode = domCur.getAttribute && domCur.getAttribute('data-e2e') === 'feed-active-video';
+      if (domHop > 1 && !isActiveNode && domCur.querySelectorAll && domCur.querySelectorAll('video').length > 1) break;
+      try {
+        // 检查 DOM 节点上直接挂载的 xgplayer / player 实例
+        ['player', '__xgplayer__', 'xgplayer', '_player'].forEach((pk) => {
+          const p = domCur[pk];
+          if (p && typeof p === 'object') scanPropsObj({ player: p }, 0);
+        });
+        const keys = Object.keys(domCur);
+        for (const k of keys) {
+          if (k.startsWith('__reactProps$')) {
+            scanPropsObj(domCur[k], 0);
+          } else if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+            let fiber = domCur[k];
+            for (let fh = 0; fh < 40 && fiber; fh++) {
+              if (fiber.memoizedProps) scanPropsObj(fiber.memoizedProps, 0);
+              if (fiber.pendingProps && fiber.pendingProps !== fiber.memoizedProps) scanPropsObj(fiber.pendingProps, 0);
+              if (fiber.memoizedState && typeof fiber.memoizedState === 'object') {
+                let st = fiber.memoizedState;
+                for (let sh = 0; sh < 8 && st; sh++) {
+                  if (st.memoizedState && typeof st.memoizedState === 'object') scanPropsObj(st.memoizedState, 1);
+                  st = st.next;
+                }
+              }
+              if (result.awemeObj && result.awemeId) return result;
+              fiber = fiber.return;
+            }
+          }
+        }
+      } catch (e) {}
+      if (result.awemeObj && result.awemeId) break;
+      domCur = domCur.parentElement;
+    }
+    return result;
+  }
+
+  function resolveActiveDouyinContext(targetVideoEl) {
+    const el = (targetVideoEl && targetVideoEl.nodeType === 1) ? targetVideoEl : getActiveDouyinVideoElement();
+    let awemeId = '';
+    let matchedItem = null;
+    let directSrc = el ? (el.currentSrc || el.src || '') : '';
+    if (directSrc && directSrc.startsWith('blob:')) directSrc = '';
+
+    // 1. 若有 <video>，优先通过 React Fiber / 容器属性 / src 映射精准匹配（避免被页外 URL 参数误导）
+    if (el) {
+      const fiberInfo = inspectReactFiberForDouyin(el);
+      if (fiberInfo.awemeObj) {
+        const parsed = parseDouyinAwemeObject(fiberInfo.awemeObj);
+        if (parsed) {
+          publishDouyinCatalog([parsed]);
+          matchedItem = parsed;
+          awemeId = parsed.awemeId;
+        }
+      }
+      if (!awemeId && fiberInfo.awemeId) {
+        awemeId = fiberInfo.awemeId;
+      }
+
+      if (!awemeId) {
+        let cur = el;
+        for (let i = 0; i < 10 && cur && cur !== document.body; i++) {
+          if (i > 0 && cur.querySelectorAll && cur.querySelectorAll('video').length > 1) break;
+          const attrId = cur.getAttribute && (cur.getAttribute('data-e2e-vid') || cur.getAttribute('data-aweme-id') || cur.getAttribute('data-vid'));
+          if (attrId && /^\d{10,24}$/.test(attrId)) {
+            awemeId = attrId;
+            break;
+          }
+          const link = cur.querySelector && cur.querySelector('a[href*="/video/"]');
+          if (link) {
+            const lm = String(link.getAttribute('href') || '').match(/\/video\/(\d{10,24})/);
+            if (lm) {
+              awemeId = lm[1];
+              break;
+            }
+          }
+          cur = cur.parentElement;
+        }
+      }
+
+      if (!awemeId && (directSrc || fiberInfo.playerUrl)) {
+        const hit = lookupDouyinPathInfo(directSrc || fiberInfo.playerUrl);
+        if (hit && hit.awemeId) awemeId = hit.awemeId;
+      }
+    }
+
+    // 2. 页面 URL 匹配 (/video/12345 或 ?modal_id=12345)
+    if (!awemeId) {
+      const href = window.location.href || '';
+      const um = href.match(/\/(?:video|note)\/(\d{10,24})/) || href.match(/[?&]modal_id=(\d{10,24})/);
+      if (um) awemeId = um[1];
+    }
+
+    // 3. 容器文案匹配 douyinAwemeStore
+    if (!awemeId && el && douyinAwemeStore.size > 0) {
+      const ctxTitle = extractActiveVideoTitle(el, directSrc);
+      const rawDesc = ctxTitle && ctxTitle.title ? ctxTitle.title.split(' - ')[0].trim() : '';
+      if (rawDesc && rawDesc.length >= 4) {
+        for (const item of douyinAwemeStore.values()) {
+          if (item.title && (item.title.includes(rawDesc) || rawDesc.includes(item.title.split(' - ')[0]))) {
+            awemeId = item.awemeId;
+            matchedItem = item;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!matchedItem && awemeId && douyinAwemeStore.has(awemeId)) {
+      matchedItem = douyinAwemeStore.get(awemeId);
+    }
+
+    const elDur = (el && Number.isFinite(Number(el.duration)) && Number(el.duration) > 0) ? Math.floor(Number(el.duration)) : 0;
+    const elRes = (el && el.videoWidth && el.videoHeight) ? `${el.videoWidth}x${el.videoHeight}` : '';
+
+    if (matchedItem) {
+      const ctxTitle = (!matchedItem.title || isGenericFeedTitle(matchedItem.title)) ? extractActiveVideoTitle(el, matchedItem.videoUrl) : null;
+      const finalTitle = matchedItem.title || (ctxTitle && ctxTitle.title) || '';
+      return {
+        awemeId: matchedItem.awemeId,
+        vid: matchedItem.vid,
+        videoUrl: matchedItem.videoUrl,
+        audioUrl: matchedItem.audioUrl || '',
+        title: finalTitle,
+        duration: matchedItem.duration || elDur,
+        resolution: matchedItem.resolution || elRes,
+        mediaEl: el
+      };
+    }
+
+    if (directSrc && !isFragment(directSrc) && !isLikelyNoiseUrl(directSrc)) {
+      const ctxTitle = extractActiveVideoTitle(el, directSrc);
+      return {
+        awemeId: awemeId || '',
+        vid: '',
+        videoUrl: directSrc,
+        audioUrl: '',
+        title: (ctxTitle && ctxTitle.title) || '',
+        duration: elDur,
+        resolution: elRes,
+        mediaEl: el
+      };
+    }
+
+    return { awemeId: awemeId || '', vid: '', videoUrl: '', audioUrl: '', title: '', duration: elDur, resolution: elRes, mediaEl: el };
+  }
+
+  function syncActiveDouyinVideo(forceEmit = false, targetEl = null) {
+    if (!isDouyinSite()) return null;
+    const ctx = resolveActiveDouyinContext(targetEl);
+    douyinCurrentActiveState = {
+      awemeId: ctx.awemeId,
+      vid: ctx.vid,
+      videoUrl: ctx.videoUrl,
+      audioUrl: ctx.audioUrl,
+      title: ctx.title,
+      duration: ctx.duration,
+      resolution: ctx.resolution
+    };
+
+    const sig = `${ctx.awemeId}|${ctx.videoUrl}|${ctx.audioUrl}|${ctx.duration}`;
+    if (ctx.videoUrl) {
+      if (forceEmit || sig !== douyinLastEmitSig) {
+        douyinLastEmitSig = sig;
+        notifyMedia({
+          url: ctx.videoUrl,
+          audioUrl: ctx.audioUrl || '',
+          title: ctx.title || '',
+          titleMatched: Boolean(ctx.title && !isGenericFeedTitle(ctx.title)),
+          mediaType: ctx.audioUrl ? 'dual_dash' : 'video',
+          sourceType: 'douyin_active',
+          awemeId: ctx.awemeId,
+          vid: ctx.vid,
+          duration: ctx.duration,
+          resolution: ctx.resolution,
+          isActivePlay: true,
+          _mediaEl: ctx.mediaEl || null
+        });
+      }
+    } else if (ctx.awemeId && (forceEmit || sig !== douyinLastEmitSig)) {
+      douyinLastEmitSig = sig;
+      try {
+        window.postMessage({
+          source: 'CATCATCH_DOUYIN_ACTIVE',
+          payload: {
+            awemeId: ctx.awemeId,
+            vid: ctx.vid,
+            title: ctx.title,
+            duration: ctx.duration,
+            resolution: ctx.resolution,
+            pageUrl: window.location.href
+          }
+        }, '*');
+      } catch (e) {}
+    }
+    return douyinCurrentActiveState;
+  }
+
   // 2. Hook HTMLMediaElement (Video / Audio 播放与属性赋值)
   const origPlay = HTMLMediaElement.prototype.play;
   HTMLMediaElement.prototype.play = function () {
     try {
+      const selfEl = this;
+      if (isDouyinSite()) {
+        setTimeout(() => {
+          if (isDouyinActiveMediaEl(selfEl)) syncActiveDouyinVideo(true, selfEl);
+        }, 30);
+      }
       const src = this.currentSrc || this.src;
       if (src && !src.startsWith('blob:') && !src.startsWith('data:') && !isFragment(src)) {
-        const isAudio = this instanceof HTMLAudioElement || this.tagName.toLowerCase() === 'audio';
-        notifyMedia({
-          url: src,
-          mediaType: isAudio ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
-          sourceType: 'media_play',
-          _mediaEl: this
-        });
+        if (!isDouyinSite() || isDouyinActiveMediaEl(this)) {
+          const isAudio = this instanceof HTMLAudioElement || this.tagName.toLowerCase() === 'audio';
+          notifyMedia({
+            url: src,
+            mediaType: isAudio ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
+            sourceType: 'media_play',
+            isActivePlay: !isDouyinSite() || isDouyinActiveMediaEl(this),
+            _mediaEl: this
+          });
+        }
       }
     } catch (e) {}
     return origPlay.apply(this, arguments);
@@ -329,13 +1269,15 @@
     try {
       const src = this.currentSrc || this.src;
       if (src && !src.startsWith('blob:') && !src.startsWith('data:') && !isFragment(src)) {
-        const isAudio = this instanceof HTMLAudioElement || this.tagName.toLowerCase() === 'audio';
-        notifyMedia({
-          url: src,
-          mediaType: isAudio ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
-          sourceType: 'media_load',
-          _mediaEl: this
-        });
+        if (!isDouyinSite() || isDouyinActiveMediaEl(this)) {
+          const isAudio = this instanceof HTMLAudioElement || this.tagName.toLowerCase() === 'audio';
+          notifyMedia({
+            url: src,
+            mediaType: isAudio ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
+            sourceType: 'media_load',
+            _mediaEl: this
+          });
+        }
       }
     } catch (e) {}
     return origLoad.apply(this, arguments);
@@ -347,13 +1289,15 @@
       set: function (val) {
         if (val && typeof val === 'string' && !val.startsWith('blob:') && !val.startsWith('data:') && !isFragment(val)) {
           if (MEDIA_REGEX.test(val) || SHORT_VIDEO_CDN_REGEX.test(val) || STREAM_KEYWORD_REGEX.test(val)) {
-            const isAudio = this instanceof HTMLAudioElement || this.tagName.toLowerCase() === 'audio';
-            notifyMedia({
-              url: val,
-              mediaType: isAudio ? 'audio' : (PLAYLIST_REGEX.test(val) ? 'm3u8' : 'video'),
-              sourceType: 'src_setter',
-              _mediaEl: this
-            });
+            if (!isDouyinSite() || isDouyinActiveMediaEl(this)) {
+              const isAudio = this instanceof HTMLAudioElement || this.tagName.toLowerCase() === 'audio';
+              notifyMedia({
+                url: val,
+                mediaType: isAudio ? 'audio' : (PLAYLIST_REGEX.test(val) ? 'm3u8' : 'video'),
+                sourceType: 'src_setter',
+                _mediaEl: this
+              });
+            }
           }
         }
         return origSrcDesc.set.call(this, val);
@@ -369,11 +1313,14 @@
     Object.defineProperty(HTMLSourceElement.prototype, 'src', {
       set: function (val) {
         if (val && typeof val === 'string' && !val.startsWith('blob:') && !val.startsWith('data:') && !isFragment(val)) {
-          notifyMedia({
-            url: val,
-            mediaType: PLAYLIST_REGEX.test(val) ? 'm3u8' : 'video',
-            sourceType: 'source_src_setter'
-          });
+          const owner = this.closest ? (this.closest('video, audio') || this) : this;
+          if (!isDouyinSite() || isDouyinActiveMediaEl(owner)) {
+            notifyMedia({
+              url: val,
+              mediaType: PLAYLIST_REGEX.test(val) ? 'm3u8' : 'video',
+              sourceType: 'source_src_setter'
+            });
+          }
         }
         return origSourceSrc.set.call(this, val);
       },
@@ -382,7 +1329,7 @@
     });
   }
 
-  // 4. Hook Fetch (全量网络嗅探，支持 URL匹配 + Content-Type检测 + Magic Header识别)
+  // 4. Hook Fetch (全量网络嗅探，支持 URL匹配 + Content-Type检测 + Magic Header识别 + 抖音 Feed API 结构化提取)
   const origFetch = window.fetch;
   window.fetch = function (input, init) {
     let reqUrl = '';
@@ -392,7 +1339,7 @@
       reqUrl = input.url;
     }
 
-    if (reqUrl && MEDIA_REGEX.test(reqUrl) && !isLikelyNoiseUrl(reqUrl) && !isFragment(reqUrl) && !reqUrl.startsWith('blob:')) {
+    if (reqUrl && !isDouyinSite() && MEDIA_REGEX.test(reqUrl) && !isLikelyNoiseUrl(reqUrl) && !isFragment(reqUrl) && !reqUrl.startsWith('blob:')) {
       notifyMedia({
         url: reqUrl,
         mediaType: guessMediaType(reqUrl),
@@ -409,13 +1356,40 @@
         if (!finalUrl || finalUrl.startsWith('blob:') || isFragment(finalUrl) || isLikelyNoiseUrl(finalUrl)) return;
 
         if (ctype.includes('mpegurl') || ctype.includes('dash+xml') || ctype.startsWith('video/') || ctype.startsWith('audio/')) {
-          notifyMedia({
-            url: finalUrl,
-            mediaType: (ctype.includes('mpegurl') || PLAYLIST_REGEX.test(finalUrl)) ? 'm3u8' : (ctype.startsWith('audio/') ? 'audio' : 'video'),
-            mimeType: ctype,
-            sourceType: 'fetch_content_type'
-          });
-        } else if (ctype.includes('json')) {
+          if (isDouyinSite() || isDouyinVodUrl(finalUrl)) {
+            const dyHit = lookupDouyinPathInfo(finalUrl);
+            if (dyHit && douyinCurrentActiveState.awemeId && dyHit.awemeId !== douyinCurrentActiveState.awemeId) {
+              return; // 非当前正在播放的视频预加载流，不污染抓包列表
+            }
+            const isAud = ctype.startsWith('audio/') || isDouyinAudioUrl(finalUrl) || (dyHit && dyHit.role === 'audio');
+            notifyMedia({
+              url: finalUrl,
+              mediaType: (ctype.includes('mpegurl') || PLAYLIST_REGEX.test(finalUrl)) ? 'm3u8' : (isAud ? 'audio' : 'video'),
+              mimeType: ctype,
+              awemeId: dyHit ? dyHit.awemeId : '',
+              sourceType: 'fetch_content_type'
+            });
+          } else {
+            notifyMedia({
+              url: finalUrl,
+              mediaType: (ctype.includes('mpegurl') || PLAYLIST_REGEX.test(finalUrl)) ? 'm3u8' : (ctype.startsWith('audio/') ? 'audio' : 'video'),
+              mimeType: ctype,
+              sourceType: 'fetch_content_type'
+            });
+          }
+        } else if (ctype.includes('json') || (isDouyinSite() && (ctype.includes('text/x-component') || ctype.includes('text/plain')))) {
+          if (isDouyinSite()) {
+            res.clone().text().then((text) => {
+              if (!text || text.length > 4500000) return;
+              if (!/(aweme_id|awemeId|play_addr|playAddr|video_model|videoModel|bit_rate_audio|bitRateAudio)/i.test(text)) return;
+              const items = extractDouyinAwemeFromText(text);
+              if (items.length) {
+                publishDouyinCatalog(items);
+                setTimeout(() => syncActiveDouyinVideo(false), 60);
+              }
+            }).catch(() => {});
+            return;
+          }
           // 仅从明确的播放信息接口中提取媒体流，避免推荐列表 API 污染抓包列表
           if (!/(playurl|play_url|video_info|player|detail|stream|vod)/i.test(finalUrl)) return;
           res.clone().text().then((text) => {
@@ -442,6 +1416,21 @@
             }
           }).catch(() => {});
         } else if (ctype.includes('octet-stream') || ctype.includes('text/plain') || !ctype) {
+          if ((isDouyinSite() || isDouyinVodUrl(finalUrl)) && isDouyinVodUrl(finalUrl)) {
+            const dyHit = lookupDouyinPathInfo(finalUrl);
+            if (dyHit && douyinCurrentActiveState.awemeId && dyHit.awemeId !== douyinCurrentActiveState.awemeId) {
+              return;
+            }
+            const isAud = isDouyinAudioUrl(finalUrl) || (dyHit && dyHit.role === 'audio');
+            notifyMedia({
+              url: finalUrl,
+              mediaType: isAud ? 'audio' : 'video',
+              mimeType: ctype || 'application/octet-stream',
+              awemeId: dyHit ? dyHit.awemeId : '',
+              sourceType: 'fetch_douyin_octet'
+            });
+            return;
+          }
           // 猫抓核心逻辑：克隆并嗅探响应前缀，若为 #EXTM3U 清单则放行
           res.clone().text().then((text) => {
             if (text && text.trim().startsWith('#EXTM3U')) {
@@ -469,7 +1458,7 @@
   XMLHttpRequest.prototype.open = function (method, url) {
     this.__catcatch_url = url;
     try {
-      if (url && typeof url === 'string' && MEDIA_REGEX.test(url) && !isLikelyNoiseUrl(url) && !isFragment(url) && !url.startsWith('blob:')) {
+      if (url && typeof url === 'string' && !isDouyinSite() && MEDIA_REGEX.test(url) && !isLikelyNoiseUrl(url) && !isFragment(url) && !url.startsWith('blob:')) {
         notifyMedia({
           url: url,
           mediaType: guessMediaType(url),
@@ -487,13 +1476,40 @@
         const u = this.__catcatch_url || this.responseURL;
         if (!u || u.startsWith('blob:') || isFragment(u)) return;
         const ctype = (this.getResponseHeader('Content-Type') || '').toLowerCase();
+        if ((ctype.includes('json') || ctype.includes('text/x-component') || ctype.includes('text/plain')) && isDouyinSite()) {
+          try {
+            if (typeof this.responseText === 'string' && this.responseText.length <= 4500000 && /(aweme_id|awemeId|play_addr|playAddr|video_model|videoModel|bit_rate_audio|bitRateAudio)/i.test(this.responseText)) {
+              const items = extractDouyinAwemeFromText(this.responseText);
+              if (items.length) {
+                publishDouyinCatalog(items);
+                setTimeout(() => syncActiveDouyinVideo(false), 60);
+              }
+            }
+          } catch (e) {}
+          return;
+        }
         if (ctype.includes('mpegurl') || ctype.includes('dash+xml') || ctype.startsWith('video/') || ctype.startsWith('audio/')) {
-          notifyMedia({
-            url: u,
-            mediaType: (ctype.includes('mpegurl') || PLAYLIST_REGEX.test(u)) ? 'm3u8' : (ctype.startsWith('audio/') ? 'audio' : 'video'),
-            mimeType: ctype,
-            sourceType: 'xhr_content_type'
-          });
+          if (isDouyinSite() || isDouyinVodUrl(u)) {
+            const dyHit = lookupDouyinPathInfo(u);
+            if (dyHit && douyinCurrentActiveState.awemeId && dyHit.awemeId !== douyinCurrentActiveState.awemeId) {
+              return;
+            }
+            const isAud = ctype.startsWith('audio/') || isDouyinAudioUrl(u) || (dyHit && dyHit.role === 'audio');
+            notifyMedia({
+              url: u,
+              mediaType: (ctype.includes('mpegurl') || PLAYLIST_REGEX.test(u)) ? 'm3u8' : (isAud ? 'audio' : 'video'),
+              mimeType: ctype,
+              awemeId: dyHit ? dyHit.awemeId : '',
+              sourceType: 'xhr_content_type'
+            });
+          } else {
+            notifyMedia({
+              url: u,
+              mediaType: (ctype.includes('mpegurl') || PLAYLIST_REGEX.test(u)) ? 'm3u8' : (ctype.startsWith('audio/') ? 'audio' : 'video'),
+              mimeType: ctype,
+              sourceType: 'xhr_content_type'
+            });
+          }
         } else {
           const prefix = typeof this.responseText === 'string' ? this.responseText.substring(0, 240).trim() : '';
           if (prefix.startsWith('#EXTM3U')) {
@@ -613,10 +1629,14 @@
   // 8. 深度扫描页面上所有媒体元素、分发源以及已加载的网络资源缓存
   function checkExistingMedia() {
     checkBilibiliPlayInfo();
+    if (isDouyinSite()) {
+      scanDouyinSsrScripts();
+      syncActiveDouyinVideo(false);
+    }
 
-    // 扫描 performance 资源加载记录 (仅真实音视频后缀/流，避免图片/脚本/接口噪声)
+    // 扫描 performance 资源加载记录 (仅真实音视频后缀/流，避免图片/脚本/接口噪声；抖音跳过历史预加载全量扫描)
     try {
-      if (window.performance && typeof window.performance.getEntriesByType === 'function') {
+      if (!isDouyinSite() && window.performance && typeof window.performance.getEntriesByType === 'function') {
         const resources = window.performance.getEntriesByType('resource');
         for (let i = 0; i < resources.length; i++) {
           const entry = resources[i];
@@ -640,6 +1660,7 @@
       walkDomDeep(document, (el) => {
         const tag = (el.tagName || '').toLowerCase();
         const ownerMedia = tag === 'source' ? (el.closest('video, audio') || el) : el;
+        if (isDouyinSite() && !isDouyinActiveMediaEl(ownerMedia)) return;
         const candidates = [
           el.currentSrc,
           el.src,
@@ -658,6 +1679,7 @@
               url: src,
               mediaType: tag === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
               sourceType: 'dom_element',
+              isActivePlay: isDouyinSite() && isDouyinActiveMediaEl(ownerMedia),
               _mediaEl: ownerMedia
             });
           }
@@ -748,24 +1770,42 @@
     } catch (e) {}
   }
 
-  // 9. DOM 动态元素监听 (针对现代 SPA / 动态渲染网页)
+  // 9. DOM 动态元素监听 (针对现代 SPA / 动态渲染网页 + 抖音活跃视频切换跟踪)
+  let douyinMutateTimer = null;
   try {
     const observer = new MutationObserver((mutations) => {
+      let douyinChanged = false;
       for (const m of mutations) {
+        if (m.type === 'attributes') {
+          if (isDouyinSite() && (m.attributeName === 'data-e2e' || m.attributeName === 'class')) {
+            const t = m.target;
+            if (t && t.getAttribute && (t.getAttribute('data-e2e') === 'feed-active-video' || String(t.className || '').includes('active'))) {
+              douyinChanged = true;
+            }
+          }
+          continue;
+        }
         for (const node of m.addedNodes) {
           if (node.nodeType !== 1) continue;
+          if (isDouyinSite() && (node.tagName === 'VIDEO' || (node.querySelector && node.querySelector('video')))) {
+            douyinChanged = true;
+          }
           if (node.tagName === 'VIDEO' || node.tagName === 'AUDIO') {
+            if (isDouyinSite() && !isDouyinActiveMediaEl(node)) continue;
             const src = node.currentSrc || node.src;
             if (src && !src.startsWith('blob:') && !isFragment(src)) {
               notifyMedia({
                 url: src,
                 mediaType: node.tagName === 'AUDIO' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
                 sourceType: 'mutation_media',
+                isActivePlay: isDouyinSite() && isDouyinActiveMediaEl(node),
                 _mediaEl: node
               });
             }
           } else if (node.querySelectorAll) {
             node.querySelectorAll('video, audio, source').forEach((el) => {
+              const owner = el.tagName === 'SOURCE' ? (el.closest('video, audio') || el) : el;
+              if (isDouyinSite() && !isDouyinActiveMediaEl(owner)) return;
               const src = el.currentSrc || el.src;
               if (src && !src.startsWith('blob:') && !isFragment(src)) {
                 if (MEDIA_REGEX.test(src) || PLAYLIST_REGEX.test(src) || SHORT_VIDEO_CDN_REGEX.test(src)) {
@@ -773,7 +1813,8 @@
                     url: src,
                     mediaType: el.tagName === 'AUDIO' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
                     sourceType: 'mutation_child',
-                    _mediaEl: el
+                    isActivePlay: isDouyinSite() && isDouyinActiveMediaEl(owner),
+                    _mediaEl: owner
                   });
                 }
               }
@@ -781,34 +1822,93 @@
           }
         }
       }
+      if (douyinChanged && isDouyinSite()) {
+        clearTimeout(douyinMutateTimer);
+        douyinMutateTimer = setTimeout(() => syncActiveDouyinVideo(false), 90);
+      }
     });
-    observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
+    const obsOpts = isDouyinSite()
+      ? { childList: true, subtree: true, attributes: true, attributeFilter: ['data-e2e', 'class'] }
+      : { childList: true, subtree: true };
+    observer.observe(document.documentElement || document.body, obsOpts);
   } catch (e) {}
 
-  // 监听来自扩展弹窗的手动深度重新嗅探指令
+  // 监听来自扩展弹窗/content_script 的指令
   window.addEventListener('message', (event) => {
-    if (event.data && event.data.action === 'CATCATCH_DO_RESNIFF') {
+    if (!event.data) return;
+    if (event.data.action === 'CATCATCH_DO_RESNIFF') {
+      if (isDouyinSite()) {
+        scanDouyinSsrScripts();
+        syncActiveDouyinVideo(true);
+      }
       checkExistingMedia();
+    } else if (event.data.action === 'CATCATCH_GET_ACTIVE_DOUYIN_INFO') {
+      const info = isDouyinSite() ? syncActiveDouyinVideo(false) : null;
+      try {
+        window.postMessage({
+          source: 'CATCATCH_ACTIVE_DOUYIN_INFO',
+          reqId: event.data.reqId || '',
+          payload: info || douyinCurrentActiveState
+        }, '*');
+      } catch (e) {}
     }
   });
 
   // 监听页面播放事件
-  document.addEventListener('play', (e) => {
+  const handleActivePlayEvent = (e) => {
     try {
       const el = e.target;
       if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
+        if (isDouyinSite()) {
+          if (isDouyinActiveMediaEl(el)) {
+            syncActiveDouyinVideo(true, el);
+          }
+          return;
+        }
         const src = el.currentSrc || el.src;
         if (src && !src.startsWith('blob:') && !src.startsWith('data:') && !isFragment(src)) {
           notifyMedia({
             url: src,
             mediaType: el.tagName.toLowerCase() === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
             sourceType: 'event_play',
+            isActivePlay: true,
             _mediaEl: el
           });
         }
       }
     } catch (e) {}
-  }, true);
+  };
+  document.addEventListener('play', handleActivePlayEvent, true);
+  document.addEventListener('playing', handleActivePlayEvent, true);
+
+  if (isDouyinSite()) {
+    hookDouyinPaceF();
+    try {
+      const wrapHistory = (fnName) => {
+        const orig = history[fnName];
+        if (typeof orig === 'function') {
+          history[fnName] = function () {
+            const ret = orig.apply(this, arguments);
+            setTimeout(() => syncActiveDouyinVideo(true), 120);
+            return ret;
+          };
+        }
+      };
+      wrapHistory('pushState');
+      wrapHistory('replaceState');
+      window.addEventListener('popstate', () => setTimeout(() => syncActiveDouyinVideo(true), 120));
+      window.addEventListener('load', () => {
+        scanDouyinSsrScripts();
+        setTimeout(() => syncActiveDouyinVideo(false), 100);
+      });
+      setInterval(() => {
+        if (document.visibilityState !== 'hidden') {
+          if (douyinAwemeStore.size < 4) scanDouyinSsrScripts();
+          syncActiveDouyinVideo(false);
+        }
+      }, 900);
+    } catch (e) {}
+  }
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', checkExistingMedia);
