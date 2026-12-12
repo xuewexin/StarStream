@@ -690,14 +690,14 @@ QTreeWidget {{
     border-top: none;
     border-bottom: none;
     border-left: none;
-    padding: 10px 8px;
+    padding: 8px 6px;
     outline: none;
 }}
 
 QTreeWidget::item {{
-    padding: 8px 10px;
+    padding: 7px 10px;
     border-radius: 7px;
-    margin: 2px 3px;
+    margin: 2px 2px;
     color: {t["text_secondary"]};
     font-weight: 500;
 }}
@@ -707,7 +707,9 @@ QTreeWidget::item:hover {{
     color: {t["text"]};
 }}
 
-QTreeWidget::item:selected {{
+QTreeWidget::item:selected,
+QTreeWidget::item:selected:active,
+QTreeWidget::item:selected:!active {{
     background-color: {bg_item_selected};
     color: {t["selected_text"]};
     font-weight: 600;

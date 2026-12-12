@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
     QDialogButtonBox
 )
 from PyQt5.QtCore import Qt, QTimer, QSize, QUrl
-from PyQt5.QtGui import QIcon, QColor, QFont, QPainter, QPixmap
+from PyQt5.QtGui import QIcon, QColor, QFont, QPainter, QPixmap, QPen, QPainterPath
 try:
     from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent
     from PyQt5.QtMultimediaWidgets import QVideoWidget
@@ -289,6 +289,38 @@ def parse_speed_to_bytes(spd_str):
     return 0.0
 
 
+class SidebarTreeWidget(QTreeWidget):
+    """自定义左侧分类导航树：清除 Qt 选中高亮在分支缩进区的矩形溢出，并绘制矢量折叠箭头"""
+
+    def drawBranches(self, painter: QPainter, rect, index):
+        t = get_current_theme()
+        bg_col = QColor(t["bg_tree"])
+        bg_p = config.get("custom_background_image", "")
+        if bg_p and os.path.exists(bg_p):
+            bg_col.setAlpha(219)
+        painter.save()
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        painter.fillRect(rect, bg_col)
+        painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        item = self.itemFromIndex(index)
+        if item and item.childCount() > 0:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setPen(QPen(QColor(t["text_muted"]), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            cx = rect.center().x()
+            cy = rect.center().y()
+            path = QPainterPath()
+            if self.isExpanded(index):
+                path.moveTo(cx - 4, cy - 2)
+                path.lineTo(cx, cy + 2.5)
+                path.lineTo(cx + 4, cy - 2)
+            else:
+                path.moveTo(cx - 2, cy - 4)
+                path.lineTo(cx + 2.5, cy)
+                path.lineTo(cx - 2, cy + 4)
+            painter.drawPath(path)
+        painter.restore()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -378,10 +410,12 @@ class MainWindow(QMainWindow):
         splitter.setChildrenCollapsible(False)
 
         # 左侧导航分类树
-        self.tree = QTreeWidget()
+        self.tree = SidebarTreeWidget()
         self.tree.setHeaderHidden(True)
-        self.tree.setMinimumWidth(210)
-        self.tree.setMaximumWidth(260)
+        self.tree.setIndentation(16)
+        self.tree.setFocusPolicy(Qt.NoFocus)
+        self.tree.setMinimumWidth(248)
+        self.tree.setMaximumWidth(300)
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._build_tree_nodes()
         self.tree.itemClicked.connect(self._on_tree_item_clicked)
@@ -439,7 +473,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right_container)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([230, 970])
+        splitter.setSizes([256, 944])
 
         main_layout.addWidget(splitter)
         self.setCentralWidget(central_widget)
