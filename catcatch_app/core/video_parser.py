@@ -17,6 +17,132 @@ import requests
 from .config import config, should_bypass_proxy
 
 
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic", ".heif", ".svg", ".ico", ".tif", ".tiff")
+VIDEO_EXTS = (".mp4", ".flv", ".webm", ".mkv", ".ts", ".avi", ".mov", ".m4v", ".3gp")
+AUDIO_EXTS = (".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus", ".wma")
+FILE_EXTS = (
+    ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz",
+    ".apk", ".exe", ".msi", ".dmg", ".doc", ".docx", ".xls", ".xlsx",
+    ".ppt", ".pptx", ".txt", ".csv", ".json", ".xml", ".epub",
+    ".srt", ".ass", ".vtt", ".ttf", ".otf", ".woff", ".woff2"
+)
+
+CONTENT_TYPE_EXT_MAP = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "image/avif": ".avif",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/svg+xml": ".svg",
+    "image/x-icon": ".ico",
+    "image/vnd.microsoft.icon": ".ico",
+    "image/tiff": ".tiff",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/x-flv": ".flv",
+    "video/quicktime": ".mov",
+    "video/mp2t": ".ts",
+    "video/x-matroska": ".mkv",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/aac": ".aac",
+    "audio/flac": ".flac",
+    "audio/wav": ".wav",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+    "application/x-rar-compressed": ".rar",
+    "application/vnd.rar": ".rar",
+    "application/x-7z-compressed": ".7z",
+    "application/vnd.android.package-archive": ".apk",
+    "application/json": ".json",
+    "text/csv": ".csv",
+    "text/plain": ".txt",
+}
+
+
+def _infer_url_extension(url: str, content_type: str = "", default_ext: str = "") -> str:
+    """根据 URL 路径、常见图片/格式查询参数与 HTTP Content-Type 推断准确扩展名"""
+    clean_ct = (content_type or "").split(";")[0].strip().lower()
+    if clean_ct in CONTENT_TYPE_EXT_MAP:
+        return CONTENT_TYPE_EXT_MAP[clean_ct]
+    try:
+        parsed = urllib.parse.urlparse(url or "")
+        path_ext = os.path.splitext(parsed.path.lower())[1]
+        if path_ext in IMAGE_EXTS + VIDEO_EXTS + AUDIO_EXTS + FILE_EXTS:
+            return path_ext
+        qs = urllib.parse.parse_qs(parsed.query)
+        for qk in ("format", "fm", "fmt", "ext", "wx_fmt", "tp"):
+            qv = (qs.get(qk) or [""])[0].strip().lower().lstrip(".")
+            if qv and f".{qv}" in IMAGE_EXTS + VIDEO_EXTS + AUDIO_EXTS + FILE_EXTS:
+                return f".{qv}"
+        low_path = parsed.path.lower()
+        if any(tag in (url or "").lower() for tag in (".image", "douyinpic.com", "byteimg.com", "xhscdn.com/spectrum", "sns-webpic")):
+            if clean_ct.startswith("image/"):
+                return "." + clean_ct.split("/", 1)[1].split("+")[0]
+            return ".jpg" if low_path.endswith(".image") else (default_ext or ".jpg")
+    except Exception:
+        pass
+    if clean_ct.startswith("image/"):
+        return "." + clean_ct.split("/", 1)[1].split("+")[0]
+    if clean_ct.startswith("audio/"):
+        return ".m4a"
+    if clean_ct.startswith("video/"):
+        return ".mp4"
+    return default_ext
+
+
+def _classify_direct_resource(url: str, content_type: str = "", content_disposition: str = ""):
+    """识别直接可下载的流媒体/视频/音频/图片/文档/压缩包等链接；若疑似 HTML 网页则返回 None"""
+    lower_url = (url or "").strip().lower()
+    lower_path = lower_url.split("?")[0].split("#")[0]
+    clean_ct = (content_type or "").split(";")[0].strip().lower()
+
+    fname = ""
+    if content_disposition:
+        m_cd = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';\r\n]+)', content_disposition, re.I)
+        if m_cd:
+            fname = urllib.parse.unquote(m_cd.group(1)).strip()
+
+    ext = _infer_url_extension(url, clean_ct)
+    if fname and "." in fname:
+        cd_ext = os.path.splitext(fname)[1].lower()
+        if cd_ext in IMAGE_EXTS + VIDEO_EXTS + AUDIO_EXTS + FILE_EXTS:
+            ext = cd_ext
+
+    base_name = os.path.splitext(fname or os.path.basename(lower_path))[0]
+    base_name = urllib.parse.unquote(base_name).strip()
+
+    if ".m3u8" in lower_path or ".mpd" in lower_path or clean_ct in ("application/vnd.apple.mpegurl", "application/x-mpegurl", "application/dash+xml"):
+        return "m3u8", ".mp4", "自适应", base_name or "m3u8_stream"
+    if ext in VIDEO_EXTS or clean_ct.startswith("video/"):
+        return "video", ext or ".mp4", "原画", base_name or "video_file"
+    if ext in AUDIO_EXTS or clean_ct.startswith("audio/"):
+        return "audio", ext or ".m4a", "无损/高音质", base_name or "audio_file"
+    if ext in IMAGE_EXTS or clean_ct.startswith("image/") or (
+        not clean_ct and any(k in lower_url for k in ("douyinpic.com", "sns-webpic", "xhscdn.com/spectrum", "~tplv-"))
+        and lower_path.endswith(".image")
+    ):
+        img_ext = ext if ext in IMAGE_EXTS else ".jpg"
+        return "image", img_ext, f"原图 ({img_ext.lstrip('.').upper()})", base_name or "image_file"
+    if ext in FILE_EXTS:
+        return "file", ext, f"文件 ({ext.lstrip('.').upper()})", base_name or "resource_file"
+
+    if clean_ct and "html" not in clean_ct and "xhtml" not in clean_ct and "javascript" not in clean_ct and "css" not in clean_ct:
+        if any(clean_ct.startswith(p) for p in ("application/", "font/", "text/plain", "text/csv", "text/markdown", "model/")):
+            f_ext = ext or ".bin"
+            return "file", f_ext, f"文件 ({f_ext.lstrip('.').upper()})", base_name or "resource_file"
+
+    return None
+
+
 def _build_session(target_url: str = "", proxy: str = "", extra_headers: dict = None) -> requests.Session:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -71,43 +197,24 @@ def parse_video_url(url: str, proxy: str = "", extra_headers: dict = None) -> di
     domain = urllib.parse.urlparse(target_url).netloc.lower()
     lower_path = target_url.lower().split("?")[0]
 
-    # 0. 若输入本身即为 m3u8 / mpd / mp4 / mp3 直链，直接规范化返回
-    if ".m3u8" in lower_path or ".mpd" in lower_path:
-        base_name = os.path.splitext(os.path.basename(lower_path))[0] or "m3u8_stream"
-        return {
+    # 0. 若输入本身即为 m3u8 / 视频 / 音频 / 图片 / 文档压缩包等直接资源链接，直接规范化返回
+    direct_hit = _classify_direct_resource(target_url)
+    if direct_hit:
+        m_type, ext, res_lbl, base_name = direct_hit
+        out_res = {
             "success": True,
             "title": base_name,
             "url": target_url,
-            "media_type": "m3u8",
+            "media_type": m_type,
+            "format": ext.lstrip(".") if ext else ("m4a" if m_type == "audio" else "mp4"),
             "duration": 0,
-            "resolution": "自适应",
-            "headers": {},
-            "error": ""
+            "resolution": res_lbl,
+            "headers": {"Referer": target_url} if m_type in ("image", "file") else {},
+            "error": "",
         }
-    elif any(lower_path.endswith(ext) for ext in [".mp4", ".flv", ".webm", ".mkv", ".ts", ".avi", ".mov"]):
-        base_name = os.path.splitext(os.path.basename(lower_path))[0] or "video_file"
-        return {
-            "success": True,
-            "title": base_name,
-            "url": target_url,
-            "media_type": "video",
-            "duration": 0,
-            "resolution": "原画",
-            "headers": {},
-            "error": ""
-        }
-    elif any(lower_path.endswith(ext) for ext in [".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus"]):
-        base_name = os.path.splitext(os.path.basename(lower_path))[0] or "audio_file"
-        return {
-            "success": True,
-            "title": base_name,
-            "url": target_url,
-            "media_type": "audio",
-            "duration": 0,
-            "resolution": "无损/高音质",
-            "headers": {},
-            "error": ""
-        }
+        if m_type == "image":
+            out_res["cover"] = target_url
+        return out_res
 
     # 1. 抖音 / TikTok 无水印解析
     if "douyin.com" in domain or "iesdouyin.com" in domain:
@@ -171,7 +278,10 @@ def _extract_json_object(text, marker):
 def _find_douyin_item(obj):
     if isinstance(obj, dict):
         vid = obj.get("video")
-        if isinstance(vid, dict) and ("play_addr" in vid or "video_model" in vid or "bit_rate" in vid):
+        if isinstance(vid, dict) and ("play_addr" in vid or "video_model" in vid or "bit_rate" in vid or "playAddr" in vid):
+            return obj
+        imgs = obj.get("images") if isinstance(obj.get("images"), list) else obj.get("imageList")
+        if isinstance(imgs, list) and len(imgs) > 0:
             return obj
         for v in obj.values():
             found = _find_douyin_item(v)
@@ -183,6 +293,137 @@ def _find_douyin_item(obj):
             if found:
                 return found
     return None
+
+
+def _pick_best_douyin_image_url(img_node: dict) -> str:
+    if not isinstance(img_node, dict):
+        return ""
+    candidates = []
+    for k in ("download_url_list", "downloadUrlList", "url_list", "urlList"):
+        lst = img_node.get(k)
+        if isinstance(lst, list):
+            for u in lst:
+                su = _decode_douyin_url(str(u))
+                if su and su.startswith("http"):
+                    candidates.append(su)
+    if not candidates:
+        for k in ("url", "uri", "src"):
+            v = img_node.get(k)
+            if isinstance(v, str) and v.startswith("http"):
+                candidates.append(v)
+    if not candidates:
+        return ""
+    # 优先挑选非 HEIC 的标准图片直链（兼容 Windows/Android 通用预览与保存）
+    for u in candidates:
+        low = u.lower().split("?")[0]
+        if any(ext in low for ext in (".jpg", ".jpeg", ".png", ".webp")):
+            return u
+    for u in candidates:
+        if ".heic" not in u.lower():
+            return u
+    return candidates[-1]
+
+
+def _extract_douyin_gallery(item: dict, fallback_title: str, req_ua: str):
+    """提取抖音图文作品的全部图片、实况视频与背景音乐"""
+    if not isinstance(item, dict):
+        return None
+    raw_imgs = item.get("images") if isinstance(item.get("images"), list) else item.get("imageList")
+    if not isinstance(raw_imgs, list) or not raw_imgs:
+        return None
+
+    desc = (item.get("desc") or item.get("title") or fallback_title or "抖音图文").strip()
+    clean_desc = re.sub(r'[\r\n\t]+', ' ', desc)[:80]
+    headers = {"User-Agent": req_ua, "Referer": "https://www.douyin.com/"}
+
+    episodes = []
+    first_img = ""
+    img_count = 0
+    for idx, im in enumerate(raw_imgs):
+        im_url = im if (isinstance(im, str) and im.startswith("http")) else _pick_best_douyin_image_url(im)
+        if not im_url:
+            continue
+        img_count += 1
+        if not first_img:
+            first_img = im_url
+        ext = _infer_url_extension(im_url, default_ext=".jpg")
+        episodes.append({
+            "index": len(episodes) + 1,
+            "title": f"{clean_desc}_图{img_count:02d}" if clean_desc else f"图片_{img_count:02d}",
+            "url": im_url,
+            "page_url": im_url,
+            "duration": 0,
+            "cover": im_url,
+            "media_type": "image",
+            "format": ext.lstrip("."),
+            "resolution": "原图",
+        })
+        if isinstance(im, dict) and isinstance(im.get("video"), dict):
+            live_v, live_a, live_res, live_dur = _extract_douyin_streams({"video": im["video"]})
+            if live_v:
+                episodes.append({
+                    "index": len(episodes) + 1,
+                    "title": f"{clean_desc}_图{img_count:02d}_实况视频" if clean_desc else f"图{img_count:02d}_实况视频",
+                    "url": live_v,
+                    "audio_url": live_a or "",
+                    "page_url": live_v,
+                    "duration": live_dur,
+                    "cover": im_url,
+                    "media_type": "dual_dash" if live_a else "video",
+                    "format": "mp4",
+                    "resolution": live_res,
+                })
+
+    if not episodes or not first_img:
+        return None
+
+    music = item.get("music") if isinstance(item.get("music"), dict) else {}
+    m_urls = ((music.get("play_url") or music.get("playUrl") or {}).get("url_list")) or []
+    if not m_urls and isinstance(music.get("play_url") or music.get("playUrl"), dict):
+        m_urls = (music.get("play_url") or music.get("playUrl")).get("urlList") or []
+    if m_urls:
+        bgm_url = _decode_douyin_url(str(m_urls[0]))
+        if bgm_url:
+            bgm_title = (music.get("title") or "背景音乐").strip()
+            bgm_ext = _infer_url_extension(bgm_url, default_ext=".mp3")
+            episodes.append({
+                "index": len(episodes) + 1,
+                "title": f"BGM - {bgm_title}",
+                "url": bgm_url,
+                "page_url": bgm_url,
+                "duration": int(music.get("duration") or 0),
+                "cover": first_img,
+                "media_type": "audio",
+                "format": bgm_ext.lstrip("."),
+                "resolution": "原声音乐",
+            })
+
+    first_ext = _infer_url_extension(first_img, default_ext=".jpg")
+    series_obj = None
+    if len(episodes) > 1:
+        series_obj = {
+            "has_series": True,
+            "series_title": clean_desc or "抖音图文资源合集",
+            "series_type": "gallery",
+            "total": len(episodes),
+            "current_index": 0,
+            "episodes": episodes,
+        }
+
+    return {
+        "success": True,
+        "title": clean_desc or "抖音图文",
+        "url": first_img,
+        "audio_url": "",
+        "media_type": "image",
+        "format": first_ext.lstrip("."),
+        "duration": 0,
+        "resolution": f"图文共 {img_count} 张" if img_count > 1 else "高清原图",
+        "cover": first_img,
+        "headers": headers,
+        "series": series_obj,
+        "error": "",
+    }
 
 
 def _decode_douyin_url(raw_val: str) -> str:
@@ -349,6 +590,9 @@ def _parse_douyin(url, session):
         title = re.sub(r'[\r\n\t]+', ' ', title).strip()
 
         def _build_dy_result(item_obj, fallback_title: str, req_ua: str):
+            gallery_res = _extract_douyin_gallery(item_obj, fallback_title, req_ua)
+            if gallery_res:
+                return gallery_res
             v_url, a_url, res_lbl, dur_s = _extract_douyin_streams(item_obj)
             if not v_url:
                 return None
@@ -380,18 +624,24 @@ def _parse_douyin(url, session):
                 "error": ""
             }
 
-        # 引擎 0: 移动端 iesdouyin /share/video/{id}/ 内嵌 _ROUTER_DATA (绕过桌面 JS 校验)
+        # 引擎 0: 移动端 iesdouyin /share/video/{id}/ 或 /share/note/{id}/ 内嵌 _ROUTER_DATA (绕过桌面 JS 校验，兼顾视频与图文)
         if m_vid:
             vid = m_vid.group(1)
-            try:
-                share_resp = session.get(f"https://www.iesdouyin.com/share/video/{vid}/", headers={"User-Agent": mob_ua}, timeout=8)
-                router_data = _extract_json_object(share_resp.text, "_ROUTER_DATA")
-                item = _find_douyin_item(router_data) if router_data else None
-                res_dict = _build_dy_result(item, title or f"douyin_{vid}", mob_ua) if item else None
-                if res_dict:
-                    return res_dict
-            except Exception:
-                pass
+            share_paths = (
+                [f"https://www.iesdouyin.com/share/note/{vid}/", f"https://www.iesdouyin.com/share/video/{vid}/"]
+                if "/note/" in final_url
+                else [f"https://www.iesdouyin.com/share/video/{vid}/", f"https://www.iesdouyin.com/share/note/{vid}/"]
+            )
+            for s_url in share_paths:
+                try:
+                    share_resp = session.get(s_url, headers={"User-Agent": mob_ua}, timeout=8)
+                    router_data = _extract_json_object(share_resp.text, "_ROUTER_DATA")
+                    item = _find_douyin_item(router_data) if router_data else None
+                    res_dict = _build_dy_result(item, title or f"douyin_{vid}", mob_ua) if item else None
+                    if res_dict:
+                        return res_dict
+                except Exception:
+                    pass
 
         # 引擎 1: 从网页源码提取完整 aweme JSON（含 __pace_f / RENDER_DATA / 音画分离），再兜底正则提取直链
         html_item = _extract_douyin_item_from_html(html)
@@ -822,6 +1072,111 @@ def _fetch_bili_audio_stream(session, sid, headers_bili):
         return ""
 
 
+def _build_gallery_or_files_result(
+    items: list,
+    title: str,
+    headers: dict,
+    series_type: str = "gallery",
+    used_proxy: str = "",
+    title_candidates: list = None,
+):
+    """将提取到的一组图片/附件资源封装为标准解析结果（单条直接返回，多条附带 series 供勾选批量下载）"""
+    if not items:
+        return None
+    clean_title = re.sub(r'[\r\n\t]+', ' ', (title or "网页资源").strip())[:80] or "网页资源"
+    episodes = []
+    seen_urls = set()
+    for it in items:
+        u = (it.get("url") or "").strip()
+        if not u or not u.startswith("http") or u in seen_urls:
+            continue
+        seen_urls.add(u)
+        m_type = it.get("media_type") or "file"
+        default_ext = ".jpg" if m_type == "image" else (".m4a" if m_type == "audio" else (".mp4" if m_type == "video" else ".bin"))
+        ext = it.get("ext") or _infer_url_extension(u, default_ext=default_ext)
+        idx = len(episodes) + 1
+        ep_title = (it.get("title") or "").strip() or (f"{clean_title}_{idx:02d}" if clean_title else f"资源_{idx:02d}")
+        episodes.append({
+            "index": idx,
+            "title": ep_title,
+            "url": u,
+            "page_url": u,
+            "duration": 0,
+            "cover": u if m_type == "image" else "",
+            "media_type": m_type,
+            "format": ext.lstrip("."),
+            "resolution": it.get("resolution") or ("原图" if m_type == "image" else f"文件 ({ext.lstrip('.').upper()})"),
+        })
+    if not episodes:
+        return None
+    first = episodes[0]
+    img_cnt = sum(1 for e in episodes if e["media_type"] == "image")
+    res_label = (
+        f"图文共 {img_cnt} 张" if img_cnt > 1 and len(episodes) == img_cnt
+        else (f"共 {len(episodes)} 项资源" if len(episodes) > 1 else first["resolution"])
+    )
+    series_obj = None
+    if len(episodes) > 1:
+        series_obj = {
+            "has_series": True,
+            "series_title": clean_title,
+            "series_type": series_type,
+            "total": len(episodes),
+            "current_index": 0,
+            "episodes": episodes,
+        }
+    return {
+        "success": True,
+        "title": clean_title,
+        "title_candidates": title_candidates or [clean_title],
+        "url": first["url"],
+        "audio_url": "",
+        "media_type": first["media_type"],
+        "format": first["format"],
+        "duration": 0,
+        "resolution": res_label,
+        "cover": first["cover"],
+        "headers": headers,
+        "series": series_obj,
+        "used_proxy": used_proxy,
+        "error": "",
+    }
+
+
+def _extract_bili_opus_or_article(final_url: str, html: str, session):
+    """提取 B站 动态/Opus/专栏图文中的高清配图（过滤头像与装饰图标）"""
+    if not html or not any(k in final_url for k in ("/opus/", "t.bilibili.com", "/read/cv", "h.bilibili.com")):
+        return None
+    hdrs = {
+        "Referer": "https://www.bilibili.com/",
+        "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0"),
+    }
+    m_t = re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:title|title)["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
+    if not m_t:
+        m_t = re.search(r'<title>([^<]+)</title>', html, re.I)
+    title = (m_t.group(1).replace("_哔哩哔哩_bilibili", "").replace("- 哔哩哔哩", "").strip() if m_t else "B站动态图文")
+    unesc = _unescape_web_html(html)
+    img_items = []
+    seen = set()
+    for pat in (
+        r'["\'](https?://[^"\'<>\s]+\.hdslb\.com/bfs/(?:new_dyn|opus|article|album|archive)/[^"\'<>\s]+?\.(?:jpg|jpeg|png|webp|gif|avif)[^"\'<>\s]*)["\']',
+        r'property=["\']og:image["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+        r'<img[^>]+(?:src|data-src)=["\'](https?:?//[^"\']+\.hdslb\.com/bfs/(?:new_dyn|opus|article|album)/[^"\']+)["\']',
+    ):
+        for m in re.finditer(pat, unesc, re.I):
+            u = m.group(1).strip()
+            if u.startswith("//"):
+                u = "https:" + u
+            low = u.lower()
+            if any(bad in low for bad in ("/bfs/face/", "/bfs/garb/", "/bfs/sycp/", "/bfs/activity", "@1e_", "@48w_", "favicon", "avatar")):
+                continue
+            clean_u = re.sub(r'@[0-9]+w_[^"\'\s]*$', '', u)
+            if clean_u not in seen:
+                seen.add(clean_u)
+                img_items.append({"url": clean_u, "media_type": "image"})
+    return _build_gallery_or_files_result(img_items, title, hdrs, series_type="gallery") if img_items else None
+
+
 def _parse_bilibili(url, session):
     """解析 B站 视频/番剧/音频合集 (自动获取 BV 号、分P cid、同系列合集与高质量音视频流)"""
     try:
@@ -842,6 +1197,9 @@ def _parse_bilibili(url, session):
 
         m_bv = re.search(r'(BV[a-zA-Z0-9]+)', final_url)
         if not m_bv:
+            opus_res = _extract_bili_opus_or_article(final_url, resp.text, session)
+            if opus_res:
+                return opus_res
             return _parse_generic_web(final_url, session)
 
         bvid = m_bv.group(1)
@@ -1015,6 +1373,26 @@ def _parse_kuaishou(url, session):
                 "error": ""
             }
 
+        # 快手图集 (atlas) 提取
+        atlas_obj = _extract_json_object(html, '"atlas"')
+        if isinstance(atlas_obj, dict) and isinstance(atlas_obj.get("list"), list) and atlas_obj["list"]:
+            cdns = atlas_obj.get("cdn") or atlas_obj.get("cdnList") or []
+            cdn_host = ""
+            if isinstance(cdns, list) and cdns:
+                first_c = cdns[0]
+                cdn_host = first_c.get("cdn") if isinstance(first_c, dict) else str(first_c)
+            ks_imgs = []
+            for path_item in atlas_obj["list"]:
+                p_str = str(path_item).strip()
+                if not p_str:
+                    continue
+                img_u = p_str if p_str.startswith("http") else (f"https://{cdn_host.rstrip('/')}/{p_str.lstrip('/')}" if cdn_host else "")
+                if img_u:
+                    ks_imgs.append({"url": img_u, "media_type": "image"})
+            ks_res = _build_gallery_or_files_result(ks_imgs, title or "快手图集", {"Referer": "https://www.kuaishou.com/"}, series_type="gallery")
+            if ks_res:
+                return ks_res
+
         return _parse_generic_web(resp.url, session)
     except Exception as e:
         return {"success": False, "title": "", "url": "", "error": f"快手解析失败: {e}"}
@@ -1042,6 +1420,29 @@ def _parse_xiaohongshu(url, session):
                 "headers": {"Referer": "https://www.xiaohongshu.com/"},
                 "error": ""
             }
+
+        # 小红书图文笔记解析 (window.__INITIAL_STATE__ imageList / og:image)
+        unesc = _unescape_web_html(html)
+        xhs_title = title
+        m_xhs_t = re.search(r'<title>([^<]+)</title>', html, re.I)
+        if m_xhs_t and (not xhs_title or xhs_title == "小红书视频"):
+            xhs_title = m_xhs_t.group(1).replace("- 小红书", "").strip() or "小红书图文"
+        xhs_imgs = []
+        seen_xhs = set()
+        for pat in (
+            r'"(?:urlDefault|urlPre|url)"\s*:\s*"(https?://[^"]+(?:xhscdn\.com|xiaohongshu\.com)[^"]+)"',
+            r'<meta[^>]+(?:name|property)=["\']og:image["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+        ):
+            for m in re.finditer(pat, unesc, re.I):
+                u = m.group(1).strip()
+                if any(bad in u.lower() for bad in ("avatar", "favicon", "logo", "emoji")):
+                    continue
+                if u not in seen_xhs:
+                    seen_xhs.add(u)
+                    xhs_imgs.append({"url": u, "media_type": "image"})
+        xhs_res = _build_gallery_or_files_result(xhs_imgs, xhs_title or "小红书图文", {"Referer": "https://www.xiaohongshu.com/"}, series_type="gallery")
+        if xhs_res:
+            return xhs_res
 
         return _parse_generic_web(resp.url, session)
     except Exception as e:
@@ -1496,11 +1897,32 @@ def _unescape_web_html(html: str) -> str:
 
 
 def _parse_generic_web(url, session):
-    """通用网页 HTML5 视频、Base64脱壳、MacCMS播放器、ev 加密流、JS播放器及同系列选集探测"""
+    """通用网页 HTML5 音视频、图片/图集、文档/压缩包直链与同系列选集探测"""
     try:
         resp, used_proxy = _fetch_with_proxy_fallback(session, url, timeout=10)
-        html = _unwrap_base64_document_write(resp.text)
         final_page_url = resp.url or url
+        ct_header = resp.headers.get("Content-Type", "")
+        cd_header = resp.headers.get("Content-Disposition", "")
+        non_html_hit = _classify_direct_resource(final_page_url, content_type=ct_header, content_disposition=cd_header)
+        if non_html_hit:
+            m_type, ext, res_lbl, base_name = non_html_hit
+            return {
+                "success": True,
+                "title": base_name,
+                "title_candidates": [base_name],
+                "url": final_page_url,
+                "media_type": m_type,
+                "format": ext.lstrip("."),
+                "duration": 0,
+                "resolution": res_lbl,
+                "cover": final_page_url if m_type == "image" else "",
+                "headers": {"Referer": url},
+                "series": None,
+                "used_proxy": used_proxy,
+                "error": "",
+            }
+
+        html = _unwrap_base64_document_write(resp.text)
         unescaped_html = _unescape_web_html(html)
 
         p4_info = _extract_player_aaaa(html, final_page_url)
@@ -1653,6 +2075,61 @@ def _parse_generic_web(url, session):
             except Exception:
                 pass
 
+        # 4. 提取网页中的高清图片/图集（og:image / twitter:image / img src/data-src）与文档/压缩包等可下载资源
+        res_items = []
+        seen_res = set()
+        skip_img_re = re.compile(r'(?:favicon|logo|icon|avatar|emoji|spacer|blank\.gif|1x1|/assets/static/|badge|sprite)', re.I)
+
+        def _push_web_res(raw_u: str, hint_type: str = "", item_title: str = ""):
+            ru = html_lib.unescape((raw_u or "").strip())
+            if not ru or ru.startswith(("data:", "javascript:", "blob:", "#")):
+                return
+            abs_u = urllib.parse.urljoin(final_page_url, ru)
+            if not abs_u.startswith(("http://", "https://")) or abs_u in seen_res:
+                return
+            low_u = abs_u.lower()
+            if hint_type == "image" and (skip_img_re.search(low_u) or low_u.split("?")[0].endswith(".svg")):
+                return
+            seen_res.add(abs_u)
+            classified = _classify_direct_resource(abs_u)
+            m_t = classified[0] if classified else (hint_type or "image")
+            ext_t = classified[1] if classified else (".jpg" if m_t == "image" else ".bin")
+            res_items.append({"url": abs_u, "media_type": m_t, "ext": ext_t, "title": item_title})
+
+        for pat in (
+            r'<meta[^>]+(?:property|name)=["\'](?:og:image(?::url|:secure_url)?|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image(?::url|:secure_url)?|twitter:image)["\']',
+        ):
+            for m in re.finditer(pat, html, re.I):
+                _push_web_res(m.group(1), "image")
+
+        for m in re.finditer(r'<a\b[^>]+href=["\']([^"\'#]+)["\'][^>]*>(.*?)</a>', html, re.I | re.S):
+            href_u = m.group(1).strip()
+            abs_href = urllib.parse.urljoin(final_page_url, href_u)
+            cls = _classify_direct_resource(abs_href)
+            if cls and cls[0] in ("file", "audio", "video", "image"):
+                anchor_txt = _clean_site_title_suffix(m.group(2))[:60]
+                _push_web_res(abs_href, cls[0], anchor_txt)
+
+        for m in re.finditer(r'<img\b[^>]*?(?:data-original|data-src|data-lazy-src|src)=["\']([^"\']+)["\']', unescaped_html, re.I):
+            _push_web_res(m.group(1), "image")
+            if len(res_items) >= 80:
+                break
+
+        if res_items:
+            web_res = _build_gallery_or_files_result(
+                res_items,
+                title,
+                {"Referer": final_page_url},
+                series_type="gallery" if all(r["media_type"] == "image" for r in res_items) else "resource_list",
+                used_proxy=used_proxy,
+                title_candidates=title_candidates,
+            )
+            if web_res:
+                if series_info and not web_res.get("series"):
+                    web_res["series"] = series_info
+                return web_res
+
         return {
             "success": False,
             "title": title,
@@ -1660,7 +2137,7 @@ def _parse_generic_web(url, session):
             "url": "",
             "series": series_info,
             "used_proxy": used_proxy,
-            "error": "未能在该网页中直接嗅探到公开媒体直链，请在浏览器中播放并使用配套扩展嗅探！"
+            "error": "未能在该网页中直接嗅探到公开媒体或文件直链，请在浏览器中打开并使用配套扩展嗅探！"
         }
 
     except Exception as e:
@@ -1695,13 +2172,17 @@ def resolve_episode_media(ep: dict, proxy: str = "", extra_headers: dict = None)
     支持直链、B站 bvid+cid 精确提取、番剧 ep_id、音频 sid 及通用网页二级解析
     """
     direct_url = (ep.get("url") or "").strip()
-    if direct_url and any(ext in direct_url.lower() for ext in [".m3u8", ".mpd", ".mp4", ".flv", ".mp3", ".m4a"]):
+    direct_cls = _classify_direct_resource(direct_url) if direct_url else None
+    if direct_url and (direct_cls or ep.get("media_type") in ("image", "file", "audio", "video", "dual_dash", "m3u8")):
+        m_t = ep.get("media_type") or (direct_cls[0] if direct_cls else "video")
+        ext = (ep.get("format") or (direct_cls[1].lstrip(".") if direct_cls else ("jpg" if m_t == "image" else ("m4a" if m_t == "audio" else "mp4"))))
         return {
             "success": True,
             "title": ep.get("title") or "episode",
             "url": direct_url,
             "audio_url": ep.get("audio_url") or "",
-            "media_type": ep.get("media_type") or ("m3u8" if ".m3u8" in direct_url.lower() else "video"),
+            "media_type": m_t,
+            "format": ext,
             "duration": ep.get("duration") or 0,
             "headers": extra_headers or {},
         }
@@ -1815,16 +2296,22 @@ def submit_series_downloads(
                     if ep.get("page_url") and "Referer" not in hdrs:
                         hdrs["Referer"] = ep["page_url"]
 
+                    res_mt = res.get("media_type") or ep.get("media_type") or "video"
+                    res_fmt = (
+                        res.get("format")
+                        or ep.get("format")
+                        or _infer_url_extension(res["url"], default_ext=(".jpg" if res_mt == "image" else (".m4a" if res_mt == "audio" else ".mp4"))).lstrip(".")
+                    )
                     task_info = {
                         "url": res["url"],
                         "audio_url": res.get("audio_url", ""),
                         "title": final_title,
                         "save_name": final_title,
                         "save_dir": target_dir,
-                        "media_type": res.get("media_type") or ep.get("media_type") or "video",
+                        "media_type": res_mt,
                         "resolution": res.get("resolution") or ep.get("resolution") or "",
                         "duration": res.get("duration") or ep.get("duration") or 0,
-                        "format": "m4a" if res.get("media_type") == "audio" else "mp4",
+                        "format": res_fmt,
                         "headers": hdrs,
                         "pageUrl": ep.get("page_url", ""),
                         "referer": ep.get("page_url", ""),

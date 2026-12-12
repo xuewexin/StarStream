@@ -353,9 +353,11 @@ class SettingsDialog(QDialog):
         self.del_tmp_cb = QCheckBox(t("st_del_tmp"))
         self.auto_start_cb = QCheckBox(t("st_auto_start"))
         self.notify_cb = QCheckBox(t("st_notify"))
+        self.auto_check_update_cb = QCheckBox("每次启动自动检查更新")
         c_row.addWidget(self.del_tmp_cb)
         c_row.addWidget(self.auto_start_cb)
         c_row.addWidget(self.notify_cb)
+        c_row.addWidget(self.auto_check_update_cb)
         p_layout.addLayout(c_row)
         perf_layout.addWidget(perf_group)
 
@@ -511,6 +513,7 @@ class SettingsDialog(QDialog):
         self.del_tmp_cb.setChecked(config.get("del_tmp_files", True))
         self.auto_start_cb.setChecked(config.get("auto_start_tasks", True))
         self.notify_cb.setChecked(config.get("notify_on_complete", True))
+        self.auto_check_update_cb.setChecked(config.get("auto_check_update", True))
         self.auto_convert_mp4_cb.setChecked(config.get("auto_convert_mp4", True))
         self.attach_metadata_cb.setChecked(config.get("attach_metadata", True))
         enh_on = bool(config.get("auto_enhance_video", False))
@@ -791,6 +794,7 @@ class SettingsDialog(QDialog):
             "max_threads_per_task": self.max_threads_spin.value(),
             "del_tmp_files": self.del_tmp_cb.isChecked(),
             "auto_start_tasks": self.auto_start_cb.isChecked(),
+            "auto_check_update": self.auto_check_update_cb.isChecked(),
             "notify_on_complete": self.notify_cb.isChecked(),
             "notify_on_error": self.notify_cb.isChecked(),
             "auto_convert_mp4": self.auto_convert_mp4_cb.isChecked(),

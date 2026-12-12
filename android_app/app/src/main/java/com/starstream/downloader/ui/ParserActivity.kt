@@ -252,7 +252,8 @@ class ParserActivity : AppCompatActivity() {
             val series = res.series
             if (series != null && series.episodes.size > 1) {
                 cardSeries.visibility = View.VISIBLE
-                tvSeriesTitle.text = "${series.seriesTitle} (共 ${series.total} 集)"
+                val isGallery = series.seriesType in listOf("gallery", "resource_list")
+                tvSeriesTitle.text = if (isGallery) "${series.seriesTitle} (共 ${series.total} 项资源)" else "${series.seriesTitle} (共 ${series.total} 集)"
                 rvSeries.adapter = SeriesAdapter(series.episodes) { updateSeriesBtnCount() }
                 updateSeriesBtnCount()
             }
@@ -260,7 +261,14 @@ class ParserActivity : AppCompatActivity() {
                 cardSingle.visibility = View.VISIBLE
                 val isM3u8Res = res.mediaType == "m3u8" || res.url.lowercase().contains(".m3u8")
                 btnDownloadSegments.visibility = if (isM3u8Res) View.VISIBLE else View.GONE
-                val defaultTitle = res.title.ifBlank { res.titleCandidates.firstOrNull() ?: "提取视频" }
+                val btnSingle = findViewById<Button>(R.id.btn_download_single)
+                btnSingle.text = when (res.mediaType) {
+                    "image" -> "下载图片到手机 / 相册"
+                    "file" -> "下载文件到手机"
+                    "audio" -> "下载音频到手机"
+                    else -> "立即下载到手机"
+                }
+                val defaultTitle = res.title.ifBlank { res.titleCandidates.firstOrNull() ?: "提取资源" }
                 etResTitle.setText(defaultTitle)
                 val cands = mutableListOf<String>()
                 if (defaultTitle.isNotBlank()) cands.add(defaultTitle)
@@ -387,6 +395,56 @@ class ParserActivity : AppCompatActivity() {
                     }
                 } catch (_: Throwable) {}
             }
+
+            @JavascriptInterface
+            fun onResourcesFound(resourcesJson: String, pageTitle: String, pageUrl: String) {
+                if (deferred.isCompleted || foundVideoUrl.isNotBlank()) return
+                try {
+                    val arr = org.json.JSONArray(resourcesJson)
+                    if (arr.length() == 0) return
+                    val cookie = try { CookieManager.getInstance().getCookie(targetUrl) ?: "" } catch (_: Throwable) { "" }
+                    val hdrs = mutableMapOf("Referer" to (pageUrl.ifBlank { targetUrl }), "User-Agent" to ua)
+                    if (cookie.isNotBlank()) hdrs["Cookie"] = cookie
+                    val cleanTitle = pageTitle.trim().ifBlank { foundTitle.ifBlank { "网页图集资源" } }.take(80)
+                    val eps = mutableListOf<SeriesEpisode>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val u = o.optString("url", "").trim()
+                        val mt = o.optString("mediaType", "image").ifBlank { "image" }
+                        if (!u.startsWith("http")) continue
+                        val ext = VideoParser.inferUrlExtension(u, defaultExt = if (mt == "image") "jpg" else "bin")
+                        eps.add(
+                            SeriesEpisode(
+                                index = eps.size + 1,
+                                title = o.optString("title", "").ifBlank { String.format("%s_%02d", cleanTitle, eps.size + 1) },
+                                pageUrl = u,
+                                mediaType = mt,
+                                directUrl = u,
+                                format = ext
+                            )
+                        )
+                    }
+                    if (eps.isEmpty()) return
+                    val first = eps[0]
+                    val imgCnt = eps.count { it.mediaType == "image" }
+                    val resLbl = if (imgCnt > 1 && imgCnt == eps.size) "图文共 ${imgCnt} 张" else if (eps.size > 1) "共 ${eps.size} 项资源" else "原图"
+                    val seriesObj = if (eps.size > 1) SeriesInfo(cleanTitle, if (imgCnt == eps.size) "gallery" else "resource_list", eps.size, 0, first.directUrl, eps) else null
+                    deferred.complete(
+                        ParseResult(
+                            success = true,
+                            title = cleanTitle,
+                            url = first.directUrl,
+                            mediaType = first.mediaType,
+                            resolution = resLbl,
+                            coverUrl = if (first.mediaType == "image") first.directUrl else "",
+                            format = first.format,
+                            headers = hdrs,
+                            series = seriesObj,
+                            titleCandidates = foundTitleCandidates.toList()
+                        )
+                    )
+                } catch (_: Throwable) {}
+            }
         }, "StarStreamBridge")
 
         wv.webViewClient = object : WebViewClient() {
@@ -394,6 +452,46 @@ class ParserActivity : AppCompatActivity() {
                 val t = view?.title?.trim() ?: ""
                 if (t.isNotBlank()) foundTitle = t
                 view?.evaluateJavascript(SnifferScripts.buildInjectSnifferJs(AppConfig.getSniffExtensions()), null)
+                view?.postDelayed({
+                    if (!deferred.isCompleted && foundVideoUrl.isBlank()) {
+                        val domResJs = """
+                            (function(){
+                              try {
+                                if (typeof StarStreamBridge === 'undefined' || !StarStreamBridge.onResourcesFound) return;
+                                var out = [], seen = {};
+                                var skipRe = /(?:favicon|logo|icon|avatar|emoji|spacer|blank\.gif|1x1|badge|sprite|\.svg(?:$|\?))/i;
+                                function push(u, mt, tl){
+                                  if (!u || typeof u !== 'string' || !/^https?:\/\//i.test(u) || seen[u]) return;
+                                  if (mt === 'image' && skipRe.test(u)) return;
+                                  seen[u] = 1;
+                                  out.push({url: u, mediaType: mt || 'image', title: tl || ''});
+                                }
+                                var metas = document.querySelectorAll('meta[property="og:image"], meta[name="twitter:image"]');
+                                for (var i=0; i<metas.length; i++){ push(metas[i].content, 'image', ''); }
+                                var imgs = document.querySelectorAll('img');
+                                for (var i=0; i<imgs.length && out.length<60; i++){
+                                  var im = imgs[i];
+                                  var src = im.currentSrc || im.getAttribute('data-original') || im.getAttribute('data-src') || im.src || '';
+                                  var w = im.naturalWidth || parseInt(im.getAttribute('width')||'0',10) || 0;
+                                  var h = im.naturalHeight || parseInt(im.getAttribute('height')||'0',10) || 0;
+                                  if ((w > 0 && w < 80) || (h > 0 && h < 80)) continue;
+                                  push(src, 'image', im.alt || '');
+                                }
+                                var links = document.querySelectorAll('a[href]');
+                                var fileRe = /\.(?:pdf|zip|rar|7z|apk|exe|docx?|xlsx?|pptx?|mp3|flac|m4a)(?:$|\?)/i;
+                                for (var i=0; i<links.length && out.length<80; i++){
+                                  var hr = links[i].href || '';
+                                  if (fileRe.test(hr)) push(hr, /\.(?:mp3|flac|m4a)(?:$|\?)/i.test(hr) ? 'audio' : 'file', (links[i].innerText||'').trim());
+                                }
+                                if (out.length > 0) {
+                                  StarStreamBridge.onResourcesFound(JSON.stringify(out), document.title || '', location.href);
+                                }
+                              } catch(e){}
+                            })();
+                        """.trimIndent()
+                        try { view.evaluateJavascript(domResJs, null) } catch (_: Throwable) {}
+                    }
+                }, 1800L)
             }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
@@ -426,7 +524,8 @@ class ParserActivity : AppCompatActivity() {
 
     private fun updateSeriesBtnCount() {
         val cnt = currentResult?.series?.episodes?.count { it.selected } ?: 0
-        btnDownloadSeries.text = "一键爬取选中剧集 ($cnt 集)"
+        val isGallery = currentResult?.series?.seriesType in listOf("gallery", "resource_list")
+        btnDownloadSeries.text = if (isGallery) "一键下载选中资源 ($cnt 项)" else "一键爬取选中剧集 ($cnt 集)"
         btnDownloadSeries.isEnabled = cnt > 0
     }
 }

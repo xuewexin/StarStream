@@ -26,7 +26,7 @@ import java.nio.ByteBuffer
 object AndroidMediaMuxer {
 
     fun isHtmlOrInvalidFile(file: File): Boolean {
-        if (!file.exists() || file.length() < 128) return true
+        if (!file.exists() || file.length() < 64) return true
         return try {
             val head = ByteArray(256)
             val n = FileInputStream(file).use { it.read(head) }
@@ -495,8 +495,9 @@ object AndroidMediaMuxer {
     fun exportToPublicDownloads(context: Context, sourceFile: File, subFolder: String): String {
         if (!sourceFile.exists()) return ""
         val ext = sourceFile.extension.lowercase()
-        val isAudio = ext in listOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus")
-        val isVideo = ext in listOf("mp4", "ts", "mkv", "webm", "flv", "mov", "avi")
+        val isAudio = ext in listOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma")
+        val isVideo = ext in listOf("mp4", "ts", "mkv", "webm", "flv", "mov", "avi", "m4v", "3gp")
+        val isImage = ext in listOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic", "heif", "svg", "ico", "tif", "tiff")
         val mime = when (ext) {
             "mp4" -> "video/mp4"
             "mkv" -> "video/x-matroska"
@@ -505,10 +506,31 @@ object AndroidMediaMuxer {
             "m4a", "aac" -> "audio/mp4"
             "mp3" -> "audio/mpeg"
             "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "ogg", "opus" -> "audio/ogg"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            "avif" -> "image/avif"
+            "heic", "heif" -> "image/heic"
+            "svg" -> "image/svg+xml"
             "pdf" -> "application/pdf"
             "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "txt" -> "text/plain"
+            "json" -> "application/json"
+            "csv" -> "text/csv"
+            "epub" -> "application/epub+zip"
             "apk" -> "application/vnd.android.package-archive"
-            else -> if (isAudio) "audio/*" else if (isVideo) "video/*" else "application/octet-stream"
+            else -> when {
+                isAudio -> "audio/*"
+                isVideo -> "video/*"
+                isImage -> "image/*"
+                else -> "application/octet-stream"
+            }
         }
 
         val customUriStr = AppConfig.customSaveUri
@@ -537,6 +559,7 @@ object AndroidMediaMuxer {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val baseDir = when {
+                    isImage -> Environment.DIRECTORY_PICTURES
                     isAudio -> Environment.DIRECTORY_MUSIC
                     isVideo -> Environment.DIRECTORY_MOVIES
                     else -> Environment.DIRECTORY_DOWNLOADS
@@ -549,6 +572,7 @@ object AndroidMediaMuxer {
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
                 val collection = when {
+                    isImage -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
                     isAudio -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
                     isVideo -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                     else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
@@ -562,9 +586,13 @@ object AndroidMediaMuxer {
                 context.contentResolver.update(uri, values, null, null)
                 uri.toString()
             } else {
-                val root = Environment.getExternalStoragePublicDirectory(
-                    if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
-                )
+                val pubDirType = when {
+                    isImage -> Environment.DIRECTORY_PICTURES
+                    isAudio -> Environment.DIRECTORY_MUSIC
+                    isVideo -> Environment.DIRECTORY_MOVIES
+                    else -> Environment.DIRECTORY_DOWNLOADS
+                }
+                val root = Environment.getExternalStoragePublicDirectory(pubDirType)
                 val destDir = if (subFolder.isNotBlank()) File(root, "StarStream/$subFolder") else File(root, "StarStream")
                 destDir.mkdirs()
                 val destFile = File(destDir, sourceFile.name)

@@ -336,6 +336,8 @@ class SettingsActivity : AppCompatActivity() {
         etPort.setText(AppConfig.proxyPort.toString())
         val etLanUpdateHost = findViewById<EditText>(R.id.et_lan_update_host)
         etLanUpdateHost.setText(AppConfig.lanUpdateHost)
+        val swAutoCheckUpdate = findViewById<Switch>(R.id.sw_auto_check_update)
+        swAutoCheckUpdate.isChecked = AppConfig.autoCheckUpdate
 
         findViewById<Button>(R.id.btn_save_settings).setOnClickListener {
             AppConfig.uaProfile = selectedUa
@@ -349,6 +351,7 @@ class SettingsActivity : AppCompatActivity() {
             AppConfig.proxyHost = etHost.text.toString().trim()
             AppConfig.proxyPort = etPort.text.toString().toIntOrNull() ?: 7890
             AppConfig.lanUpdateHost = etLanUpdateHost.text.toString().trim().trimEnd('/')
+            AppConfig.autoCheckUpdate = swAutoCheckUpdate.isChecked
             Toast.makeText(this, "全部设置已保存并立即生效", Toast.LENGTH_SHORT).show()
             finish()
         }

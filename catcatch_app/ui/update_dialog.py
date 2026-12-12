@@ -6,7 +6,9 @@ import os
 import sys
 import json
 import time
+import tempfile
 import urllib.request
+from urllib.parse import urlparse
 import subprocess
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -41,6 +43,17 @@ def compare_versions(v1: str, v2: str) -> int:
 import re
 
 
+def is_standalone_exe_mode() -> bool:
+    """判断是否以单文件 StarStream.exe 模式运行（目录下无源码/便携包文件夹）"""
+    if not getattr(sys, "frozen", False):
+        return False
+    has_portable_tree = (
+        os.path.isdir(os.path.join(ROOT_DIR, "catcatch_app"))
+        or os.path.isfile(os.path.join(ROOT_DIR, "run_app.py"))
+    )
+    return not has_portable_tree
+
+
 class UpdateCheckerThread(QThread):
     update_available = pyqtSignal(str, str, str, str)  # tag, title, body, download_url
     check_finished = pyqtSignal(bool, str)
@@ -67,7 +80,7 @@ class UpdateCheckerThread(QThread):
                         s.proxies = {"http": p_norm, "https": p_norm}
                     else:
                         s.trust_env = False
-                    resp = s.get(url, headers=headers, timeout=5)
+                    resp = s.get(url, headers=headers, timeout=6)
                     if resp.status_code == 200:
                         data = resp.json()
                         break
@@ -79,17 +92,25 @@ class UpdateCheckerThread(QThread):
             title = data.get("name") or tag
             body = data.get("body", "")
 
-            download_url = ""
+            portable_zip_url = ""
+            any_zip_url = ""
+            exe_url = ""
             for asset in data.get("assets", []):
                 aname = asset.get("name", "").lower()
-                if aname.endswith(".zip") and "portable" in aname:
-                    download_url = asset.get("browser_download_url", "")
-                    break
-            if not download_url:
-                for asset in data.get("assets", []):
-                    if asset.get("name", "").lower().endswith(".zip"):
-                        download_url = asset.get("browser_download_url", "")
-                        break
+                b_url = asset.get("browser_download_url", "")
+                if not b_url:
+                    continue
+                if aname.endswith(".zip") and "portable" in aname and not portable_zip_url:
+                    portable_zip_url = b_url
+                elif aname.endswith(".zip") and not any_zip_url:
+                    any_zip_url = b_url
+                elif aname.endswith(".exe") and not exe_url:
+                    exe_url = b_url
+
+            if is_standalone_exe_mode():
+                download_url = exe_url or portable_zip_url or any_zip_url
+            else:
+                download_url = portable_zip_url or any_zip_url or exe_url
 
             # 检查是否有更新
             if tag and compare_versions(tag, APP_VERSION) > 0:
@@ -115,10 +136,11 @@ class DownloadUpdateThread(QThread):
         self._is_cancelled = True
 
     def run(self):
+        part_path = f"{self.dest_path}.part"
         try:
             import ipaddress
-            from urllib.parse import urlparse
             import requests
+            from ..core.config import detect_local_active_proxies
 
             host = (urlparse(self.download_url).hostname or "").strip().lower()
             is_local = host in ("localhost", "127.0.0.1", "::1")
@@ -129,77 +151,199 @@ class DownloadUpdateThread(QThread):
                 except ValueError:
                     pass
 
-            req_kwargs = {
-                "headers": {"User-Agent": "StarStream-App"},
-                "stream": True,
-                "timeout": 30,
-            }
-            if is_local:
-                req_kwargs["proxies"] = {"http": None, "https": None}
+            attempts = [""]
+            if not is_local:
+                eff_proxy = config.get_effective_proxy(validate=True)
+                attempts = [eff_proxy] if eff_proxy else [""]
+                try:
+                    for act in detect_local_active_proxies():
+                        au = act.get("url")
+                        if au and au not in attempts:
+                            attempts.append(au)
+                except Exception:
+                    pass
+                if "" not in attempts:
+                    attempts.append("")
 
-            with requests.get(self.download_url, **req_kwargs) as resp:
-                resp.raise_for_status()
-                total_size = int(resp.headers.get("Content-Length", 0))
-                downloaded = 0
-                last_time = time.time()
-                last_downloaded = 0
+            last_err = None
+            downloaded = 0
+            for p_url in attempts:
+                if self._is_cancelled:
+                    return
+                try:
+                    s = requests.Session()
+                    if is_local or not p_url:
+                        s.trust_env = False
+                    else:
+                        p_norm = "socks5h://" + p_url[9:] if p_url.lower().startswith("socks5://") else p_url
+                        s.proxies = {"http": p_norm, "https": p_norm}
 
-                with open(self.dest_path, "wb") as f:
-                    for chunk in resp.iter_content(chunk_size=64 * 1024):
-                        if self._is_cancelled:
-                            return
-                        if not chunk:
-                            continue
-                        f.write(chunk)
-                        downloaded += len(chunk)
+                    with s.get(self.download_url, headers={"User-Agent": "StarStream-App"}, stream=True, timeout=30) as resp:
+                        resp.raise_for_status()
+                        total_size = int(resp.headers.get("Content-Length", 0))
+                        downloaded = 0
+                        last_time = time.time()
+                        last_downloaded = 0
 
-                        now = time.time()
-                        if now - last_time >= 0.3:
-                            speed = (downloaded - last_downloaded) / (now - last_time)
-                            last_time = now
-                            last_downloaded = downloaded
+                        with open(part_path, "wb") as f:
+                            for chunk in resp.iter_content(chunk_size=128 * 1024):
+                                if self._is_cancelled:
+                                    return
+                                if not chunk:
+                                    continue
+                                f.write(chunk)
+                                downloaded += len(chunk)
 
-                            pct = int((downloaded / total_size) * 100) if total_size > 0 else 50
-                            status_str = f"{format_size(downloaded)} / {format_size(total_size)} ({format_size(speed)}/s)"
-                            self.progress.emit(pct, status_str)
+                                now = time.time()
+                                if now - last_time >= 0.25:
+                                    speed = (downloaded - last_downloaded) / (now - last_time)
+                                    last_time = now
+                                    last_downloaded = downloaded
+
+                                    pct = int((downloaded / total_size) * 100) if total_size > 0 else 50
+                                    status_str = f"{format_size(downloaded)} / {format_size(total_size)} ({format_size(speed)}/s)"
+                                    self.progress.emit(pct, status_str)
+                    if os.path.exists(self.dest_path):
+                        os.remove(self.dest_path)
+                    os.replace(part_path, self.dest_path)
+                    last_err = None
+                    break
+                except Exception as req_ex:
+                    last_err = req_ex
+                    if os.path.exists(part_path):
+                        try:
+                            os.remove(part_path)
+                        except Exception:
+                            pass
+
+            if last_err is not None:
+                raise last_err
 
             self.progress.emit(100, t("upd_dl_done", mb=downloaded / (1024 * 1024)))
             self.finished.emit(True, self.dest_path)
         except Exception as e:
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except Exception:
+                    pass
             self.finished.emit(False, str(e))
 
 
-def apply_zip_hot_update(parent_widget, zip_path: str, remove_zip: bool = True) -> bool:
-    """生成批处理脚本覆盖解压更新包并自动重启当前运行入口（兼容源码直跑与 EXE 打包）"""
-    bat_path = os.path.join(ROOT_DIR, "update_and_restart.bat")
+def _shutdown_before_hot_update(parent_widget):
+    """通知主窗口释放端口、保存任务并退出进程，确保覆盖文件时无文件占用锁"""
+    try:
+        win = parent_widget.window() if hasattr(parent_widget, "window") else parent_widget
+        if hasattr(win, "quit_app"):
+            win.quit_app()
+            return
+    except Exception:
+        pass
+    app = QApplication.instance()
+    if app:
+        app.quit()
+
+
+def _spawn_overwrite_batch(parent_widget, mode: str, package_path: str, remove_package: bool = True) -> bool:
+    """
+    通过独立批处理脚本执行安全覆盖更新与无感重启：
+    1. 精确等待当前进程 PID 退出（超时后自动强杀残留进程），彻底避免 StarStream.exe 文件锁死；
+    2. 按运行模式覆盖单文件 EXE 或覆盖解压便携包/源码压缩包，保留 config.json / tasks.json / Downloads；
+    3. 自动拉起新版程序并清理临时更新脚本。
+    """
+    cur_pid = os.getpid()
+    bat_path = os.path.join(tempfile.gettempdir(), f"starstream_update_{cur_pid}.bat")
     if getattr(sys, "frozen", False):
-        restart_cmd = f'start "" "{os.path.join(ROOT_DIR, "StarStream.exe")}"'
+        target_exe = os.path.abspath(sys.executable)
+        restart_cmd = f'start "" "{target_exe}"'
     else:
+        target_exe = os.path.join(ROOT_DIR, "StarStream.exe")
         run_py = os.path.join(ROOT_DIR, "run_app.py")
         restart_cmd = f'start "" "{sys.executable}" "{run_py}"'
+
     try:
-        with open(bat_path, "w", encoding="ansi", errors="ignore") as f:
-            f.write("@echo off\r\n")
-            f.write("chcp 65001 >nul\r\n")
-            f.write("echo ========================================\r\n")
-            f.write("echo 正在执行星流媒体下载器覆盖式热更新...\r\n")
-            f.write("echo ========================================\r\n")
-            f.write("timeout /t 2 /nobreak >nul\r\n")
-            f.write(f'tar -xf "{zip_path}" -C "{ROOT_DIR}"\r\n')
-            if remove_zip:
-                f.write(f'if exist "{zip_path}" del /f /q "{zip_path}"\r\n')
-            f.write("echo 更新解压完成，正在重启星流客户端...\r\n")
-            f.write(f"{restart_cmd}\r\n")
-            f.write('del "%~f0"\r\n')
-            f.write("exit\r\n")
+        lines = [
+            "@echo off",
+            "chcp 65001 >nul",
+            "echo ========================================",
+            "echo 正在等待星流客户端退出并执行覆盖更新...",
+            "echo ========================================",
+            "set /a _wait=0",
+            ":wait_exit",
+            f'tasklist /FI "PID eq {cur_pid}" 2>nul | find "{cur_pid}" >nul',
+            "if errorlevel 1 goto apply_pkg",
+            "set /a _wait+=1",
+            "if %_wait% GEQ 6 (",
+            f"  taskkill /F /PID {cur_pid} >nul 2>&1",
+            "  ping 127.0.0.1 -n 2 >nul",
+            "  goto apply_pkg",
+            ")",
+            "ping 127.0.0.1 -n 2 >nul",
+            "goto wait_exit",
+            ":apply_pkg",
+        ]
+
+        if mode == "exe":
+            lines.extend([
+                "set /a _mv=0",
+                ":retry_move",
+                f'move /y "{package_path}" "{target_exe}" >nul 2>&1',
+                "if not errorlevel 1 goto done_apply",
+                "set /a _mv+=1",
+                "if %_mv% GEQ 10 (",
+                "  echo 覆盖 StarStream.exe 失败，请关闭杀毒软件拦截后重试。",
+                "  pause",
+                "  goto finish_clean",
+                ")",
+                "ping 127.0.0.1 -n 2 >nul",
+                "goto retry_move",
+            ])
+        else:
+            lines.extend([
+                "set /a _ext=0",
+                ":retry_tar",
+                f'tar -xf "{package_path}" -C "{ROOT_DIR}" >nul 2>&1',
+                "if not errorlevel 1 goto done_extract",
+                f'powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath \'{package_path}\' -DestinationPath \'{ROOT_DIR}\' -Force" >nul 2>&1',
+                "if not errorlevel 1 goto done_extract",
+                "set /a _ext+=1",
+                "if %_ext% GEQ 5 (",
+                "  echo 解压覆盖更新包失败，请关闭占用进程后重试。",
+                "  pause",
+                "  goto finish_clean",
+                ")",
+                "ping 127.0.0.1 -n 2 >nul",
+                "goto retry_tar",
+                ":done_extract",
+            ])
+            if remove_package:
+                lines.append(f'if exist "{package_path}" del /f /q "{package_path}" >nul 2>&1')
+
+        lines.extend([
+            ":done_apply",
+            "echo 覆盖更新完成，正在重新启动星流客户端...",
+            restart_cmd,
+            ":finish_clean",
+            'del "%~f0" >nul 2>&1',
+            "exit",
+        ])
+
+        with open(bat_path, "w", encoding="utf-8", errors="ignore") as f:
+            f.write("\r\n".join(lines) + "\r\n")
 
         creationflags = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
-        subprocess.Popen(["cmd.exe", "/c", bat_path], cwd=ROOT_DIR, creationflags=creationflags)
-        QApplication.instance().quit()
+        subprocess.Popen(["cmd.exe", "/c", bat_path], cwd=tempfile.gettempdir(), creationflags=creationflags)
+        _shutdown_before_hot_update(parent_widget)
         return True
     except Exception as e:
-        QMessageBox.warning(parent_widget, t("upd_bat_fail_title"), t("upd_bat_fail_msg", err=e, path=zip_path))
+        QMessageBox.warning(parent_widget, t("upd_bat_fail_title"), t("upd_bat_fail_msg", err=e, path=package_path))
         return False
+
+
+def apply_zip_hot_update(parent_widget, zip_path: str, remove_zip: bool = True) -> bool:
+    """兼容旧调用签名，自动识别 .exe 或 .zip 并执行安全的 PID 等待覆盖热更新"""
+    pkg_mode = "exe" if urlparse(zip_path).path.lower().endswith(".exe") else "zip"
+    return _spawn_overwrite_batch(parent_widget, pkg_mode, zip_path, remove_package=remove_zip)
 
 
 class UpdateDialog(QDialog):
@@ -313,8 +457,10 @@ class UpdateDialog(QDialog):
         self.lbl_download_status.setVisible(True)
         self.lbl_download_status.setText(t("upd_connecting"))
 
-        dest_zip = os.path.join(ROOT_DIR, "StarStream_Update.zip")
-        self.download_thread = DownloadUpdateThread(self.download_url, dest_zip)
+        is_exe_pkg = urlparse(self.download_url).path.lower().endswith(".exe")
+        dest_name = "StarStream_Update.exe" if is_exe_pkg else "StarStream_Update.zip"
+        dest_pkg = os.path.join(tempfile.gettempdir() if is_exe_pkg else ROOT_DIR, dest_name)
+        self.download_thread = DownloadUpdateThread(self.download_url, dest_pkg)
         self.download_thread.progress.connect(self._on_download_progress)
         self.download_thread.finished.connect(self._on_download_finished)
         self.download_thread.start()

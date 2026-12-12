@@ -131,7 +131,7 @@ object TaskManager {
     }
 
     private fun isValidOutputFile(f: File): Boolean {
-        if (!f.exists() || !f.isFile || f.length() < 4096L) return false
+        if (!f.exists() || !f.isFile || f.length() < 64L) return false
         return !AndroidMediaMuxer.isHtmlOrInvalidFile(f)
     }
 
@@ -147,7 +147,12 @@ object TaskManager {
         val safeName = task.title.replace(Regex("[\\\\/*?:\"<>|]"), "_").trim()
         if (safeName.isBlank()) return null
         val base = safeName.substringBeforeLast('.').ifBlank { safeName }
-        val exts = listOf("mp4", "mkv", "ts", "flv", "mov", "webm", "m4a", "mp3", "aac", "pdf", "zip", "rar", "7z", "apk")
+        val exts = listOf(
+            "mp4", "mkv", "ts", "flv", "mov", "webm",
+            "m4a", "mp3", "aac", "flac", "wav", "ogg", "opus",
+            "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic", "svg",
+            "pdf", "zip", "rar", "7z", "apk", "txt", "json", "csv", "doc", "docx", "xls", "xlsx"
+        )
         for (ext in exts) {
             val cand = File(outDir, "$base.$ext")
             if (isValidOutputFile(cand)) return cand

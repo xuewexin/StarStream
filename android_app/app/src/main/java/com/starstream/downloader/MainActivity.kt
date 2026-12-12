@@ -265,6 +265,14 @@ class MainActivity : AppCompatActivity() {
                 "星流媒体下载器 v${getAppVersionName()}"
         }
         OnboardingDialog.showIfNeeded(this, force = false)
+        if (AppConfig.autoCheckUpdate) {
+            mainScope.launch {
+                kotlinx.coroutines.delay(1200L)
+                if (!isFinishing) {
+                    checkGitHubUpdates(silent = true)
+                }
+            }
+        }
     }
 
     override fun onResume() {
@@ -329,6 +337,19 @@ class MainActivity : AppCompatActivity() {
         emptyView.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
     }
 
+    private fun compareVersions(v1: String, v2: String): Int {
+        val a = Regex("\\d+").findAll(v1).mapNotNull { it.value.toIntOrNull() }.toList()
+        val b = Regex("\\d+").findAll(v2).mapNotNull { it.value.toIntOrNull() }.toList()
+        val maxLen = maxOf(a.size, b.size)
+        for (i in 0 until maxLen) {
+            val x = a.getOrElse(i) { 0 }
+            val y = b.getOrElse(i) { 0 }
+            if (x > y) return 1
+            if (x < y) return -1
+        }
+        return 0
+    }
+
     private fun checkForUpdates() {
         val curVer = getAppVersionName()
         val items = listOf(
@@ -338,7 +359,7 @@ class MainActivity : AppCompatActivity() {
         showIconMenuDialog(this, "软件更新方式 (当前 v$curVer)", items) { which ->
             when (which) {
                 0 -> promptLanDirectUpdate()
-                1 -> checkGitHubUpdates()
+                1 -> checkGitHubUpdates(silent = false)
             }
         }
     }
@@ -370,10 +391,12 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun fetchLanApkUpdate(baseUrl: String) {
+    private fun fetchLanApkUpdate(baseUrl: String, silent: Boolean = false) {
         val curVer = getAppVersionName()
         val curCode = getAppVersionCode()
-        Toast.makeText(this, "正在连接主机检查更新...", Toast.LENGTH_SHORT).show()
+        if (!silent) {
+            Toast.makeText(this, "正在连接主机检查更新...", Toast.LENGTH_SHORT).show()
+        }
         mainScope.launch(Dispatchers.IO) {
             var errMsg = ""
             var remoteVer = ""
@@ -406,6 +429,7 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 if (isFinishing) return@withContext
                 if (errMsg.isNotEmpty()) {
+                    if (silent) return@withContext
                     ThemeManager.dialogBuilder(this@MainActivity)
                         .setTitle("拉取更新失败")
                         .setMessage("无法连接到 $baseUrl\n原因：$errMsg\n\n请确认手机与电脑处于同一 Wi-Fi，且电脑端星流软件正在运行。")
@@ -414,6 +438,7 @@ class MainActivity : AppCompatActivity() {
                     return@withContext
                 }
                 if (!apkAvailable) {
+                    if (silent) return@withContext
                     ThemeManager.dialogBuilder(this@MainActivity)
                         .setTitle("未检测到 APK 文件")
                         .setMessage("已连接主机，但电脑端目录尚未找到已打包的新版 APK 文件。")
@@ -421,7 +446,8 @@ class MainActivity : AppCompatActivity() {
                         .show()
                     return@withContext
                 }
-                val isNewer = remoteCode > curCode || (remoteVer.isNotBlank() && remoteVer != curVer)
+                val isNewer = remoteCode > curCode || (remoteVer.isNotBlank() && compareVersions(remoteVer, curVer) > 0)
+                if (silent && !isNewer) return@withContext
                 val msg = if (isNewer) {
                     "当前版本：v$curVer ($curCode)\n主机版本：v$remoteVer ($remoteCode)\n安装包：$apkName\n\n点击立即下载并覆盖安装，原有任务与设置将完整保留。"
                 } else {
@@ -439,9 +465,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun checkGitHubUpdates() {
+    private fun checkGitHubUpdates(silent: Boolean = false) {
         val curVer = getAppVersionName()
-        Toast.makeText(this, "正在连接 GitHub 检查最新版本...", Toast.LENGTH_SHORT).show()
+        if (!silent) {
+            Toast.makeText(this, "正在连接 GitHub 检查最新版本...", Toast.LENGTH_SHORT).show()
+        }
         mainScope.launch(Dispatchers.IO) {
             var latestTag = ""
             var notes = ""
@@ -483,6 +511,12 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 if (isFinishing) return@withContext
                 if (errMsg.isNotEmpty()) {
+                    if (silent) {
+                        if (AppConfig.lanUpdateHost.startsWith("http")) {
+                            fetchLanApkUpdate(AppConfig.lanUpdateHost, silent = true)
+                        }
+                        return@withContext
+                    }
                     ThemeManager.dialogBuilder(this@MainActivity)
                         .setTitle("检查更新失败")
                         .setMessage("当前版本：v$curVer\n原因：$errMsg\n\n若 GitHub 访问受限，可使用「从 PC 局域网直接拉取更新」或在设置中心配置 HTTP 代理后重试。")
@@ -490,8 +524,8 @@ class MainActivity : AppCompatActivity() {
                         .setNegativeButton("关闭", null)
                         .show()
                 } else {
-                    val cleanRemote = latestTag.removePrefix("v")
-                    val hasNew = cleanRemote.isNotBlank() && cleanRemote != curVer
+                    val hasNew = latestTag.isNotBlank() && compareVersions(latestTag, curVer) > 0
+                    if (silent && !hasNew) return@withContext
                     val msg = if (hasNew) {
                         "当前版本：v$curVer\n最新版本：$latestTag\n\n更新说明：\n${notes.ifBlank { "请前往 GitHub Releases 查看完整更新说明。" }}"
                     } else {
@@ -829,9 +863,11 @@ class MainActivity : AppCompatActivity() {
                     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
                         ?: when (ext) {
                             "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus" -> "audio/*"
+                            "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic", "svg" -> "image/*"
                             "pdf" -> "application/pdf"
                             "zip", "rar", "7z" -> "application/octet-stream"
                             "apk" -> "application/vnd.android.package-archive"
+                            "txt", "csv", "json", "xml", "srt", "ass", "vtt" -> "text/plain"
                             else -> "video/*"
                         }
                     val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -936,7 +972,7 @@ class MainActivity : AppCompatActivity() {
                 TaskManager.boostTaskToken(this, tid) { _ -> }
             }
         }
-        if (targets.size <= 1 && task.mediaType != "file" && task.url.startsWith("http")) {
+        if (targets.size <= 1 && task.mediaType !in listOf("file", "image") && task.url.startsWith("http")) {
             actions += IconMenuItem(R.drawable.ic_video, "边下边看 / 在线预览", "使用内置缓冲代理立即播放") to {
                 startWatchWhileDownloading(task)
             }

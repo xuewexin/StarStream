@@ -23,6 +23,138 @@ object VideoParser {
     private const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private const val MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 
+    val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic", "heif", "svg", "ico", "tif", "tiff")
+    val VIDEO_EXTS = setOf("mp4", "flv", "webm", "mkv", "ts", "mov", "avi", "m4v", "3gp")
+    val AUDIO_EXTS = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma")
+    val FILE_EXTS = setOf(
+        "pdf", "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
+        "apk", "exe", "msi", "dmg", "doc", "docx", "xls", "xlsx",
+        "ppt", "pptx", "txt", "csv", "json", "xml", "epub",
+        "srt", "ass", "vtt", "ttf", "otf", "woff", "woff2"
+    )
+    val ALL_RESOURCE_EXTS: Set<String> = IMAGE_EXTS + VIDEO_EXTS + AUDIO_EXTS + FILE_EXTS
+
+    val CONTENT_TYPE_EXT_MAP = mapOf(
+        "image/jpeg" to "jpg",
+        "image/jpg" to "jpg",
+        "image/png" to "png",
+        "image/webp" to "webp",
+        "image/gif" to "gif",
+        "image/bmp" to "bmp",
+        "image/avif" to "avif",
+        "image/heic" to "heic",
+        "image/heif" to "heif",
+        "image/svg+xml" to "svg",
+        "image/x-icon" to "ico",
+        "image/vnd.microsoft.icon" to "ico",
+        "image/tiff" to "tiff",
+        "video/mp4" to "mp4",
+        "video/webm" to "webm",
+        "video/x-flv" to "flv",
+        "video/quicktime" to "mov",
+        "video/mp2t" to "ts",
+        "video/x-matroska" to "mkv",
+        "audio/mpeg" to "mp3",
+        "audio/mp3" to "mp3",
+        "audio/mp4" to "m4a",
+        "audio/aac" to "aac",
+        "audio/flac" to "flac",
+        "audio/wav" to "wav",
+        "audio/ogg" to "ogg",
+        "audio/opus" to "opus",
+        "application/pdf" to "pdf",
+        "application/zip" to "zip",
+        "application/x-zip-compressed" to "zip",
+        "application/x-rar-compressed" to "rar",
+        "application/vnd.rar" to "rar",
+        "application/x-7z-compressed" to "7z",
+        "application/vnd.android.package-archive" to "apk",
+        "application/json" to "json",
+        "text/csv" to "csv",
+        "text/plain" to "txt"
+    )
+
+    fun inferUrlExtension(url: String, contentType: String = "", defaultExt: String = ""): String {
+        val cleanCt = contentType.substringBefore(";").trim().lowercase()
+        CONTENT_TYPE_EXT_MAP[cleanCt]?.let { return it }
+        try {
+            val u = URL(url)
+            val pathExt = u.path.substringAfterLast('/', "").substringAfterLast('.', "").lowercase()
+            if (pathExt in ALL_RESOURCE_EXTS) return pathExt
+            val query = u.query ?: ""
+            for (qk in listOf("format", "fm", "fmt", "ext", "wx_fmt", "tp")) {
+                val m = Regex("(?:^|&)$qk=([a-z0-9]{2,6})", RegexOption.IGNORE_CASE).find(query)
+                val qv = m?.groupValues?.get(1)?.lowercase() ?: ""
+                if (qv in ALL_RESOURCE_EXTS) return qv
+            }
+            val lowUrl = url.lowercase()
+            val lowPath = u.path.lowercase()
+            if (lowPath.endsWith(".image") || lowUrl.contains("douyinpic.com") || lowUrl.contains("byteimg.com") || lowUrl.contains("sns-webpic")) {
+                if (cleanCt.startsWith("image/")) return cleanCt.substringAfter("/").substringBefore("+")
+                return if (lowPath.endsWith(".image")) "jpg" else defaultExt.ifBlank { "jpg" }
+            }
+        } catch (_: Exception) {}
+        if (cleanCt.startsWith("image/")) return cleanCt.substringAfter("/").substringBefore("+")
+        if (cleanCt.startsWith("audio/")) return "m4a"
+        if (cleanCt.startsWith("video/")) return "mp4"
+        return defaultExt
+    }
+
+    data class DirectClassify(val mediaType: String, val ext: String, val resolutionLabel: String, val baseTitle: String)
+
+    fun classifyDirectResource(url: String, contentType: String = "", contentDisposition: String = ""): DirectClassify? {
+        val lowerUrl = url.trim().lowercase()
+        val lowerPath = lowerUrl.substringBefore("?").substringBefore("#")
+        val cleanCt = contentType.substringBefore(";").trim().lowercase()
+
+        var fname = ""
+        if (contentDisposition.isNotBlank()) {
+            val mCd = Regex("filename\\*?=(?:UTF-8'')?[\"']?([^\"';\\r\\n]+)", RegexOption.IGNORE_CASE).find(contentDisposition)
+            if (mCd != null) {
+                fname = try { URLDecoder.decode(mCd.groupValues[1], "UTF-8").trim() } catch (_: Exception) { mCd.groupValues[1].trim() }
+            }
+        }
+
+        var ext = inferUrlExtension(url, cleanCt)
+        if (fname.contains('.')) {
+            val cdExt = fname.substringAfterLast('.').lowercase()
+            if (cdExt in ALL_RESOURCE_EXTS) ext = cdExt
+        }
+
+        val rawName = fname.ifBlank { lowerPath.substringAfterLast('/') }
+        val baseTitle = try {
+            URLDecoder.decode(rawName.substringBeforeLast('.'), "UTF-8").trim()
+        } catch (_: Exception) {
+            rawName.substringBeforeLast('.').trim()
+        }
+
+        if (lowerPath.contains(".m3u8") || lowerPath.contains(".mpd") || cleanCt in setOf("application/vnd.apple.mpegurl", "application/x-mpegurl", "application/dash+xml")) {
+            return DirectClassify("m3u8", "mp4", "自适应", baseTitle.ifBlank { "流媒体视频" })
+        }
+        if (ext in VIDEO_EXTS || cleanCt.startsWith("video/")) {
+            return DirectClassify("video", ext.ifBlank { "mp4" }, "原画", baseTitle.ifBlank { "直链视频" })
+        }
+        if (ext in AUDIO_EXTS || cleanCt.startsWith("audio/")) {
+            return DirectClassify("audio", ext.ifBlank { "m4a" }, "无损/高音质", baseTitle.ifBlank { "直链音频" })
+        }
+        val looksCdnImg = cleanCt.isEmpty() && lowerPath.endsWith(".image") &&
+            (lowerUrl.contains("douyinpic.com") || lowerUrl.contains("sns-webpic") || lowerUrl.contains("xhscdn.com/spectrum") || lowerUrl.contains("~tplv-"))
+        if (ext in IMAGE_EXTS || cleanCt.startsWith("image/") || looksCdnImg) {
+            val imgExt = if (ext in IMAGE_EXTS) ext else "jpg"
+            return DirectClassify("image", imgExt, "原图 (${imgExt.uppercase()})", baseTitle.ifBlank { "直链图片" })
+        }
+        if (ext in FILE_EXTS) {
+            return DirectClassify("file", ext, "文件 (${ext.uppercase()})", baseTitle.ifBlank { "直链文件" })
+        }
+        if (cleanCt.isNotBlank() && !cleanCt.contains("html") && !cleanCt.contains("xhtml") && !cleanCt.contains("javascript") && !cleanCt.contains("css")) {
+            if (listOf("application/", "font/", "text/plain", "text/csv", "text/markdown", "model/").any { cleanCt.startsWith(it) }) {
+                val fExt = ext.ifBlank { "bin" }
+                return DirectClassify("file", fExt, "文件 (${fExt.uppercase()})", baseTitle.ifBlank { "直链文件" })
+            }
+        }
+        return null
+    }
+
     private fun mergeCookieStrings(vararg cookieStrings: String?): String {
         val jar = linkedMapOf<String, String>()
         for (raw in cookieStrings) {
@@ -51,7 +183,9 @@ object VideoParser {
         val code: Int,
         val finalUrl: String,
         val body: String,
-        val mergedCookies: String
+        val mergedCookies: String,
+        val contentType: String = "",
+        val contentDisposition: String = ""
     )
 
     private fun httpGetWithCookies(
@@ -89,8 +223,14 @@ object VideoParser {
                     if (resp.code in 300..399 && !loc.isNullOrBlank()) {
                         nextRedirectUrl = URL(URL(currentUrl), loc).toString()
                     } else {
-                        val body = resp.body?.string() ?: ""
-                        result = HttpFetchResult(resp.code, currentUrl, body, cookieStr)
+                        val ct = resp.header("Content-Type") ?: ""
+                        val cd = resp.header("Content-Disposition") ?: ""
+                        val lowCt = ct.lowercase()
+                        val isBinaryDirect = lowCt.startsWith("image/") || lowCt.startsWith("video/") ||
+                            lowCt.startsWith("audio/") || lowCt.contains("pdf") || lowCt.contains("zip") ||
+                            lowCt.contains("octet-stream") || lowCt.contains("package-archive")
+                        val body = if (isBinaryDirect) "" else (resp.body?.string() ?: "")
+                        result = HttpFetchResult(resp.code, currentUrl, body, cookieStr, ct, cd)
                     }
                 }
             if (result != null) return result!!
@@ -130,15 +270,21 @@ object VideoParser {
             return ParseResult(false, error = "未检测到有效的 http/https 链接")
         }
 
-        val lowerPath = targetUrl.lowercase().substringBefore("?")
-        if (lowerPath.contains(".m3u8") || lowerPath.contains(".mpd")) {
-            return ParseResult(true, title = "流媒体视频", url = targetUrl, mediaType = "m3u8", resolution = "自适应", headers = extraHeaders.toMutableMap())
-        }
-        if (listOf(".mp4", ".flv", ".webm", ".mkv", ".ts", ".mov").any { lowerPath.endsWith(it) }) {
-            return ParseResult(true, title = "直链视频", url = targetUrl, mediaType = "video", resolution = "原画", headers = extraHeaders.toMutableMap())
-        }
-        if (listOf(".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus").any { lowerPath.endsWith(it) }) {
-            return ParseResult(true, title = "直链音频", url = targetUrl, mediaType = "audio", resolution = "高音质", headers = extraHeaders.toMutableMap())
+        classifyDirectResource(targetUrl)?.let { hit ->
+            val hdrs = extraHeaders.toMutableMap()
+            if (hit.mediaType in setOf("image", "file") && !hdrs.containsKey("Referer")) {
+                hdrs["Referer"] = targetUrl
+            }
+            return ParseResult(
+                success = true,
+                title = hit.baseTitle,
+                url = targetUrl,
+                mediaType = hit.mediaType,
+                resolution = hit.resolutionLabel,
+                coverUrl = if (hit.mediaType == "image") targetUrl else "",
+                format = hit.ext,
+                headers = hdrs
+            )
         }
 
         val host = try { URL(targetUrl).host.lowercase() } catch (_: Exception) { "" }
@@ -188,6 +334,7 @@ object VideoParser {
             var bvid = Regex("(BV[a-zA-Z0-9]+)").find(finalUrl)?.groupValues?.get(1) ?: ""
             val aidMatch = Regex("/video/av(\\d+)").find(finalUrl)
             if (bvid.isBlank() && aidMatch == null) {
+                extractBiliOpusOrArticle(finalUrl, pageHtml, biliHeaders)?.let { return it }
                 return parseGenericWeb(finalUrl, biliHeaders)
             }
 
@@ -567,11 +714,104 @@ object VideoParser {
         }
     }
 
+    private fun buildGalleryOrFilesResult(
+        rawItems: List<Triple<String, String, String>>,
+        title: String,
+        headers: MutableMap<String, String>,
+        seriesType: String = "gallery",
+        titleCandidates: List<String> = emptyList()
+    ): ParseResult? {
+        if (rawItems.isEmpty()) return null
+        val cleanTitle = title.replace(Regex("[\\r\\n\\t]+"), " ").trim().take(80).ifBlank { "网页资源" }
+        val eps = mutableListOf<SeriesEpisode>()
+        val seen = HashSet<String>()
+        for ((uRaw, hintType, itemTitle) in rawItems) {
+            val u = uRaw.trim()
+            if (!u.startsWith("http") || !seen.add(u)) continue
+            val mType = hintType.ifBlank { classifyDirectResource(u)?.mediaType ?: "file" }
+            val defExt = when (mType) {
+                "image" -> "jpg"
+                "audio" -> "m4a"
+                "video" -> "mp4"
+                else -> "bin"
+            }
+            val ext = inferUrlExtension(u, defaultExt = defExt)
+            val idx = eps.size + 1
+            val epTitle = itemTitle.ifBlank { String.format("%s_%02d", cleanTitle, idx) }
+            eps.add(
+                SeriesEpisode(
+                    index = idx,
+                    title = epTitle,
+                    pageUrl = u,
+                    mediaType = mType,
+                    directUrl = u,
+                    format = ext
+                )
+            )
+        }
+        if (eps.isEmpty()) return null
+        val first = eps[0]
+        val imgCnt = eps.count { it.mediaType == "image" }
+        val resLabel = when {
+            imgCnt > 1 && eps.size == imgCnt -> "图文共 ${imgCnt} 张"
+            eps.size > 1 -> "共 ${eps.size} 项资源"
+            first.mediaType == "image" -> "原图 (${first.format.uppercase()})"
+            else -> "文件 (${first.format.uppercase()})"
+        }
+        val seriesObj = if (eps.size > 1) {
+            SeriesInfo(cleanTitle, seriesType, eps.size, 0, first.directUrl, eps)
+        } else null
+        return ParseResult(
+            success = true,
+            title = cleanTitle,
+            url = first.directUrl,
+            mediaType = first.mediaType,
+            resolution = resLabel,
+            coverUrl = if (first.mediaType == "image") first.directUrl else "",
+            format = first.format,
+            headers = headers,
+            series = seriesObj,
+            titleCandidates = if (titleCandidates.isNotEmpty()) titleCandidates else listOf(cleanTitle)
+        )
+    }
+
+    private fun extractBiliOpusOrArticle(finalUrl: String, html: String, biliHeaders: MutableMap<String, String>): ParseResult? {
+        if (html.isBlank() || listOf("/opus/", "t.bilibili.com", "/read/cv", "h.bilibili.com").none { finalUrl.contains(it) }) {
+            return null
+        }
+        val title = Regex("<meta[^>]+(?:property|name)=[\"'](?:og:title|title)[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1)
+            ?.replace("_哔哩哔哩_bilibili", "")?.replace("- 哔哩哔哩", "")?.trim()
+            ?: Regex("<title>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+                ?.replace("_哔哩哔哩_bilibili", "")?.replace("- 哔哩哔哩", "")?.trim()
+            ?: "B站动态图文"
+        val unesc = unescapeWebHtml(html)
+        val items = mutableListOf<Triple<String, String, String>>()
+        val seen = HashSet<String>()
+        for (re in listOf(
+            Regex("[\"'](https?://[^\"'<>\\s]+\\.hdslb\\.com/bfs/(?:new_dyn|opus|article|album|archive)/[^\"'<>\\s]+?\\.(?:jpg|jpeg|png|webp|gif|avif)[^\"'<>\\s]*)[\"']", RegexOption.IGNORE_CASE),
+            Regex("property=[\"']og:image[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE),
+            Regex("<img[^>]+(?:src|data-src)=[\"'](https?:?//[^\"']+\\.hdslb\\.com/bfs/(?:new_dyn|opus|article|album)/[^\"']+)[\"']", RegexOption.IGNORE_CASE)
+        )) {
+            for (m in re.findAll(unesc)) {
+                var u = m.groupValues[1].trim()
+                if (u.startsWith("//")) u = "https:$u"
+                val low = u.lowercase()
+                if (listOf("/bfs/face/", "/bfs/garb/", "/bfs/sycp/", "/bfs/activity", "@1e_", "@48w_", "favicon", "avatar").any { low.contains(it) }) continue
+                val cleanU = u.replace(Regex("@[0-9]+w_[^\"'\\s]*$"), "")
+                if (seen.add(cleanU)) items.add(Triple(cleanU, "image", ""))
+            }
+        }
+        return buildGalleryOrFilesResult(items, title, HashMap(biliHeaders), "gallery")
+    }
+
     private fun findDouyinPlayNode(obj: Any?): JSONObject? {
         when (obj) {
             is JSONObject -> {
                 val vid = obj.optJSONObject("video")
-                if (vid != null && (vid.has("play_addr") || vid.has("video_model") || vid.has("bit_rate"))) return obj
+                if (vid != null && (vid.has("play_addr") || vid.has("video_model") || vid.has("bit_rate") || vid.has("playAddr"))) return obj
+                val imgs = obj.optJSONArray("images") ?: obj.optJSONArray("imageList")
+                if (imgs != null && imgs.length() > 0) return obj
                 val keys = obj.keys()
                 while (keys.hasNext()) {
                     val found = findDouyinPlayNode(obj.opt(keys.next()))
@@ -586,6 +826,120 @@ object VideoParser {
             }
         }
         return null
+    }
+
+    private fun pickBestDouyinImageUrl(imgNode: JSONObject): String {
+        val cands = mutableListOf<String>()
+        for (k in listOf("download_url_list", "downloadUrlList", "url_list", "urlList")) {
+            val arr = imgNode.optJSONArray(k) ?: continue
+            for (i in 0 until arr.length()) {
+                val u = decodeDouyinUrl(arr.optString(i, ""))
+                if (u.startsWith("http")) cands.add(u)
+            }
+        }
+        if (cands.isEmpty()) {
+            for (k in listOf("url", "uri", "src")) {
+                val v = imgNode.optString(k, "")
+                if (v.startsWith("http")) cands.add(v)
+            }
+        }
+        if (cands.isEmpty()) return ""
+        cands.firstOrNull { u ->
+            val p = u.lowercase().substringBefore("?")
+            listOf(".jpg", ".jpeg", ".png", ".webp").any { p.endsWith(it) || p.contains(it) }
+        }?.let { return it }
+        return cands.firstOrNull { !it.lowercase().contains(".heic") } ?: cands.last()
+    }
+
+    private fun extractDouyinGallery(item: JSONObject, fallbackTitle: String): ParseResult? {
+        val rawImgs = item.optJSONArray("images") ?: item.optJSONArray("imageList") ?: return null
+        if (rawImgs.length() == 0) return null
+        val desc = item.optString("desc").ifBlank { item.optString("title") }.trim()
+            .ifBlank { fallbackTitle }.replace(Regex("[\\r\\n\\t]+"), " ").take(80)
+        val hdrs = mutableMapOf("User-Agent" to MOBILE_UA, "Referer" to "https://www.douyin.com/")
+        val eps = mutableListOf<SeriesEpisode>()
+        var firstImg = ""
+        var imgCount = 0
+
+        for (i in 0 until rawImgs.length()) {
+            val elem = rawImgs.opt(i)
+            val imgUrl = when (elem) {
+                is String -> if (elem.startsWith("http")) elem else ""
+                is JSONObject -> pickBestDouyinImageUrl(elem)
+                else -> ""
+            }
+            if (imgUrl.isBlank()) continue
+            imgCount++
+            if (firstImg.isBlank()) firstImg = imgUrl
+            val ext = inferUrlExtension(imgUrl, defaultExt = "jpg")
+            eps.add(
+                SeriesEpisode(
+                    index = eps.size + 1,
+                    title = String.format("%s_图%02d", desc, imgCount),
+                    pageUrl = imgUrl,
+                    mediaType = "image",
+                    directUrl = imgUrl,
+                    format = ext
+                )
+            )
+            if (elem is JSONObject && elem.has("video")) {
+                val wrap = JSONObject().put("video", elem.optJSONObject("video"))
+                val live = extractDouyinStreams(wrap)
+                val liveV = live[0] as String
+                val liveA = live[1] as String
+                val liveDur = live[3] as Int
+                if (liveV.startsWith("http")) {
+                    eps.add(
+                        SeriesEpisode(
+                            index = eps.size + 1,
+                            title = String.format("%s_图%02d_实况视频", desc, imgCount),
+                            pageUrl = liveV,
+                            durationSec = liveDur,
+                            mediaType = if (liveA.startsWith("http")) "dual_dash" else "video",
+                            directUrl = liveV,
+                            audioUrl = if (liveA.startsWith("http")) liveA else "",
+                            format = "mp4"
+                        )
+                    )
+                }
+            }
+        }
+
+        if (eps.isEmpty() || firstImg.isBlank()) return null
+
+        val music = item.optJSONObject("music")
+        val playUrl = music?.optJSONObject("play_url") ?: music?.optJSONObject("playUrl")
+        val mUrls = playUrl?.optJSONArray("url_list") ?: playUrl?.optJSONArray("urlList")
+        if (mUrls != null && mUrls.length() > 0) {
+            val bgmUrl = decodeDouyinUrl(mUrls.optString(0, ""))
+            if (bgmUrl.startsWith("http")) {
+                val mTitle = music?.optString("title")?.trim().orEmpty().ifBlank { "背景音乐" }
+                eps.add(
+                    SeriesEpisode(
+                        index = eps.size + 1,
+                        title = "BGM - $mTitle",
+                        pageUrl = bgmUrl,
+                        durationSec = music?.optInt("duration", 0) ?: 0,
+                        mediaType = "audio",
+                        directUrl = bgmUrl,
+                        format = inferUrlExtension(bgmUrl, defaultExt = "mp3")
+                    )
+                )
+            }
+        }
+
+        val seriesObj = if (eps.size > 1) SeriesInfo(desc, "gallery", eps.size, 0, firstImg, eps) else null
+        return ParseResult(
+            success = true,
+            title = desc,
+            url = firstImg,
+            mediaType = "image",
+            resolution = if (imgCount > 1) "图文共 ${imgCount} 张" else "高清原图",
+            coverUrl = firstImg,
+            format = inferUrlExtension(firstImg, defaultExt = "jpg"),
+            headers = hdrs,
+            series = seriesObj
+        )
     }
 
     private fun decodeDouyinUrl(rawVal: String): String {
@@ -715,6 +1069,7 @@ object VideoParser {
     }
 
     private fun buildDouyinParseResult(item: JSONObject, fallbackTitle: String, headers: MutableMap<String, String>): ParseResult? {
+        extractDouyinGallery(item, fallbackTitle)?.let { return it }
         val streams = extractDouyinStreams(item)
         var vUrl = streams[0] as String
         var aUrl = streams[1] as String
@@ -756,18 +1111,25 @@ object VideoParser {
                 ?: Regex("(?:item_ids|modal_id)=(\\d+)").find(finalUrl)
                 ?: Regex("\"aweme_?[iI]d\"\\s*:\\s*\"(\\d+)\"").find(pageRes.body)
 
-            // 引擎 0: 使用移动端 UA 访问 iesdouyin /share/video/{id}/ 解析内置 _ROUTER_DATA (绕过桌面端 JS WAF 验证，兼容音画分离)
+            // 引擎 0: 使用移动端 UA 访问 iesdouyin /share/video/{id}/ 或 /share/note/{id}/ 解析内置 _ROUTER_DATA (绕过桌面 JS WAF，兼顾视频与图文)
             if (vidMatch != null) {
                 val vid = vidMatch.groupValues[1]
-                try {
-                    val shareRes = httpGetWithCookies("https://www.iesdouyin.com/share/video/$vid/", mobHeaders)
-                    val routerJson = extractJsonVar(shareRes.body, "_ROUTER_DATA")
-                    val item = findDouyinPlayNode(routerJson)
-                    if (item != null) {
-                        val built = buildDouyinParseResult(item, "douyin_$vid", mobHeaders)
-                        if (built != null) return built
-                    }
-                } catch (_: Exception) {}
+                val shareUrls = if (finalUrl.contains("/note/")) {
+                    listOf("https://www.iesdouyin.com/share/note/$vid/", "https://www.iesdouyin.com/share/video/$vid/")
+                } else {
+                    listOf("https://www.iesdouyin.com/share/video/$vid/", "https://www.iesdouyin.com/share/note/$vid/")
+                }
+                for (sUrl in shareUrls) {
+                    try {
+                        val shareRes = httpGetWithCookies(sUrl, mobHeaders)
+                        val routerJson = extractJsonVar(shareRes.body, "_ROUTER_DATA")
+                        val item = findDouyinPlayNode(routerJson)
+                        if (item != null) {
+                            val built = buildDouyinParseResult(item, "douyin_$vid", mobHeaders)
+                            if (built != null) return built
+                        }
+                    } catch (_: Exception) {}
+                }
             }
 
             val html = pageRes.body
@@ -801,6 +1163,22 @@ object VideoParser {
             if (mVid != null) {
                 ParseResult(true, "快手视频", mVid.groupValues[1].replace("\\u0026", "&"), mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.kuaishou.com/"))
             } else {
+                val atlasObj = extractJsonVar(html, "\"atlas\"")
+                val imgList = atlasObj?.optJSONArray("list")
+                if (imgList != null && imgList.length() > 0) {
+                    val cdnArr = atlasObj.optJSONArray("cdn") ?: atlasObj.optJSONArray("cdnList")
+                    val cdnHost = if (cdnArr != null && cdnArr.length() > 0) {
+                        cdnArr.optJSONObject(0)?.optString("cdn")?.ifBlank { cdnArr.optString(0) } ?: cdnArr.optString(0)
+                    } else ""
+                    val ksImgs = mutableListOf<Triple<String, String, String>>()
+                    for (i in 0 until imgList.length()) {
+                        val p = imgList.optString(i).trim()
+                        if (p.isBlank()) continue
+                        val u = if (p.startsWith("http")) p else if (cdnHost.isNotBlank()) "https://${cdnHost.trimEnd('/')}/${p.trimStart('/')}" else ""
+                        if (u.startsWith("http")) ksImgs.add(Triple(u, "image", ""))
+                    }
+                    buildGalleryOrFilesResult(ksImgs, "快手图集", mutableMapOf("Referer" to "https://www.kuaishou.com/"), "gallery")?.let { return it }
+                }
                 parseGenericWeb(pageRes.finalUrl, h)
             }
         } catch (e: Exception) {
@@ -817,6 +1195,23 @@ object VideoParser {
             if (mKey != null) {
                 ParseResult(true, "小红书视频", "https://sns-video-bd.xhscdn.com/${mKey.groupValues[1]}", mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"))
             } else {
+                val unesc = unescapeWebHtml(html)
+                val xhsTitle = Regex("<title>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+                    ?.replace("- 小红书", "")?.trim()?.ifBlank { "小红书图文" } ?: "小红书图文"
+                val xhsImgs = mutableListOf<Triple<String, String, String>>()
+                val seenXhs = HashSet<String>()
+                for (re in listOf(
+                    Regex("\"(?:urlDefault|urlPre|url)\"\\s*:\\s*\"(https?://[^\"]+(?:xhscdn\\.com|xiaohongshu\\.com)[^\"]+)\"", RegexOption.IGNORE_CASE),
+                    Regex("<meta[^>]+(?:name|property)=[\"']og:image[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                )) {
+                    for (m in re.findAll(unesc)) {
+                        val u = m.groupValues[1].trim()
+                        val low = u.lowercase()
+                        if (listOf("avatar", "favicon", "logo", "emoji").any { low.contains(it) }) continue
+                        if (seenXhs.add(u)) xhsImgs.add(Triple(u, "image", ""))
+                    }
+                }
+                buildGalleryOrFilesResult(xhsImgs, xhsTitle, mutableMapOf("Referer" to "https://www.xiaohongshu.com/"), "gallery")?.let { return it }
                 parseGenericWeb(pageRes.finalUrl, h)
             }
         } catch (e: Exception) {
@@ -983,6 +1378,19 @@ object VideoParser {
             val hdrs = extraHeaders.toMutableMap()
             val pageRes = httpGetWithCookies(url, hdrs)
             val finalUrl = pageRes.finalUrl
+            classifyDirectResource(finalUrl, pageRes.contentType, pageRes.contentDisposition)?.let { directHit ->
+                return ParseResult(
+                    success = true,
+                    title = directHit.baseTitle,
+                    url = finalUrl,
+                    mediaType = directHit.mediaType,
+                    resolution = directHit.resolutionLabel,
+                    coverUrl = if (directHit.mediaType == "image") finalUrl else "",
+                    format = directHit.ext,
+                    headers = mutableMapOf("Referer" to url),
+                    titleCandidates = listOf(directHit.baseTitle)
+                )
+            }
             val html = unwrapBase64DocumentWrite(pageRes.body)
             val unescapedHtml = unescapeWebHtml(html)
             val p4 = extractPlayerAaaa(html, finalUrl)
@@ -1049,7 +1457,52 @@ object VideoParser {
                 } catch (_: Exception) {}
             }
 
-            ParseResult(false, title = title, series = seriesInfo, titleCandidates = titleCandidates, error = if (seriesInfo != null) "已识别合集共 ${seriesInfo.total} 集，可选集批量爬取！" else "该网页通过 JS 动态加载加密流，点击「在内置浏览器中打开」播放即可自动嗅探捕获！")
+            val resItems = mutableListOf<Triple<String, String, String>>()
+            val seenRes = HashSet<String>()
+            val skipImgRe = Regex("(?:favicon|logo|icon|avatar|emoji|spacer|blank\\.gif|1x1|/assets/static/|badge|sprite)", RegexOption.IGNORE_CASE)
+
+            fun pushWebRes(rawU: String, hintType: String, itemTitle: String = "") {
+                val ru = android.text.Html.fromHtml(rawU.trim(), android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim()
+                if (ru.isEmpty() || ru.startsWith("data:") || ru.startsWith("javascript:") || ru.startsWith("blob:") || ru.startsWith("#")) return
+                val absU = try { URL(URL(finalUrl), ru).toString() } catch (_: Exception) { return }
+                if (!absU.startsWith("http") || !seenRes.add(absU)) return
+                val low = absU.lowercase()
+                if (hintType == "image" && (skipImgRe.containsMatchIn(low) || low.substringBefore("?").endsWith(".svg"))) return
+                val cls = classifyDirectResource(absU)
+                val mt = cls?.mediaType ?: hintType.ifBlank { "image" }
+                resItems.add(Triple(absU, mt, itemTitle))
+            }
+
+            listOf(
+                Regex("<meta[^>]+(?:property|name)=[\"'](?:og:image(?::url|:secure_url)?|twitter:image)[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE),
+                Regex("<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"'](?:og:image(?::url|:secure_url)?|twitter:image)[\"']", RegexOption.IGNORE_CASE)
+            ).forEach { re ->
+                re.findAll(html).forEach { pushWebRes(it.groupValues[1], "image") }
+            }
+
+            Regex("<a\\b[^>]+href=[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .findAll(html).forEach { m ->
+                    val absHref = try { URL(URL(finalUrl), m.groupValues[1].trim()).toString() } catch (_: Exception) { return@forEach }
+                    val cls = classifyDirectResource(absHref)
+                    if (cls != null && cls.mediaType in setOf("file", "audio", "video", "image")) {
+                        val txt = cleanSiteTitleSuffix(m.groupValues[2]).take(60)
+                        pushWebRes(absHref, cls.mediaType, txt)
+                    }
+                }
+
+            for (m in Regex("<img\\b[^>]*?(?:data-original|data-src|data-lazy-src|src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml)) {
+                pushWebRes(m.groupValues[1], "image")
+                if (resItems.size >= 80) break
+            }
+
+            if (resItems.isNotEmpty()) {
+                val sType = if (resItems.all { it.second == "image" }) "gallery" else "resource_list"
+                buildGalleryOrFilesResult(resItems, title, mutableMapOf("Referer" to finalUrl), sType, titleCandidates)?.let { built ->
+                    return if (seriesInfo != null && built.series == null) built.copy(series = seriesInfo) else built
+                }
+            }
+
+            ParseResult(false, title = title, series = seriesInfo, titleCandidates = titleCandidates, error = if (seriesInfo != null) "已识别合集共 ${seriesInfo.total} 集，可选集批量爬取！" else "该网页通过 JS 动态加载内容，点击「在内置浏览器中打开」或等待静默内核提取！")
         } catch (e: Exception) {
             ParseResult(false, error = "网页请求失败: ${e.message}")
         }
@@ -1239,6 +1692,23 @@ object VideoParser {
                 }
 
                 val res: ParseResult = when {
+                    ep.directUrl.isNotBlank() -> {
+                        val directHdrs = mutableMapOf<String, String>()
+                        if (extraHeaders["Referer"].isNullOrBlank()) {
+                            directHdrs["Referer"] = ep.pageUrl.ifBlank { ep.directUrl }
+                        }
+                        ParseResult(
+                            success = true,
+                            title = title,
+                            url = ep.directUrl,
+                            audioUrl = ep.audioUrl,
+                            mediaType = ep.mediaType,
+                            durationSec = ep.durationSec,
+                            resolution = if (ep.mediaType == "image") "原图" else "高清",
+                            format = ep.format,
+                            headers = directHdrs
+                        )
+                    }
                     ep.audioSid > 0L -> {
                         ensureBiliSessionCookies(biliHeaders)
                         val aUrl = fetchBiliAudioStream(ep.audioSid, biliHeaders)
@@ -1280,7 +1750,7 @@ object VideoParser {
                 delay(200)
             }
             withContext(Dispatchers.Main) {
-                onStatus("已加入下载队列: 成功 $okCount / ${episodes.size} 集")
+                onStatus("已加入下载队列: 成功 $okCount / ${episodes.size} 项")
             }
         }
     }

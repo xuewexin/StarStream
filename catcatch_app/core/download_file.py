@@ -261,10 +261,11 @@ class FileDownloadTask:
         accept_ranges = False
         final_filename = save_name
         head_resp = None
+        probe_ct = ""
         probe_succeeded = False
 
         def _probe_head_and_range():
-            nonlocal content_length, accept_ranges, final_filename, head_resp
+            nonlocal content_length, accept_ranges, final_filename, head_resp, probe_ct
             ok_any = False
             try:
                 head_resp = self.session.head(url, headers=req_headers, allow_redirects=True, timeout=10)
@@ -272,6 +273,7 @@ class FileDownloadTask:
                     ok_any = True
                     content_length = int(head_resp.headers.get("Content-Length", 0))
                     accept_ranges = "bytes" in head_resp.headers.get("Accept-Ranges", "").lower()
+                    probe_ct = head_resp.headers.get("Content-Type", "") or probe_ct
                     cd = head_resp.headers.get("Content-Disposition", "")
                     if not final_filename and cd:
                         cd_match = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';\r\n]+)', cd)
@@ -280,7 +282,7 @@ class FileDownloadTask:
             except Exception:
                 pass
 
-            if content_length <= 0:
+            if content_length <= 0 or not probe_ct:
                 try:
                     probe_headers = dict(req_headers)
                     probe_headers["Range"] = "bytes=0-0"
@@ -288,6 +290,11 @@ class FileDownloadTask:
                         if pr.status_code in (200, 206):
                             ok_any = True
                             accept_ranges = (pr.status_code == 206)
+                            probe_ct = pr.headers.get("Content-Type", "") or probe_ct
+                            if not final_filename and pr.headers.get("Content-Disposition"):
+                                cd_m = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';\r\n]+)', pr.headers.get("Content-Disposition", ""))
+                                if cd_m:
+                                    final_filename = unquote(cd_m.group(1))
                             cr = pr.headers.get("Content-Range", "")
                             if "/" in cr:
                                 tot_s = cr.split("/")[-1].strip()
@@ -322,40 +329,42 @@ class FileDownloadTask:
                 final_filename = unquote(path_file)
             else:
                 ext = self.task_data.get("format", "mp4")
-                final_filename = f"video_{int(time.time())}.{ext}"
+                final_filename = f"resource_{int(time.time())}.{ext}"
 
         final_filename = re.sub(r'[\\/*?:"<>|]', '_', final_filename).strip()
 
-        # 确保短视频/直链文件具备标准音视频扩展名
+        # 确保媒体/图片/文档等直链文件具备准确的标准扩展名（不误强制覆盖为 .mp4）
         base_name, existing_ext = os.path.splitext(final_filename)
-        valid_media_exts = {".mp4", ".flv", ".webm", ".mkv", ".ts", ".mov", ".m4a", ".mp3", ".aac", ".avi"}
-        if existing_ext.lower() not in valid_media_exts:
-            detected_ext = ""
-            url_path_ext = os.path.splitext(urlparse(url).path)[1].lower()
-            if url_path_ext in valid_media_exts:
-                detected_ext = url_path_ext
-            elif 'head_resp' in locals() and head_resp is not None and getattr(head_resp, "headers", None):
-                ct = head_resp.headers.get("Content-Type", "").lower()
-                if "video/mp4" in ct:
-                    detected_ext = ".mp4"
-                elif "video/webm" in ct:
-                    detected_ext = ".webm"
-                elif "video/x-flv" in ct:
-                    detected_ext = ".flv"
-                elif "video/quicktime" in ct:
-                    detected_ext = ".mov"
-                elif "video/mp2t" in ct:
-                    detected_ext = ".ts"
-                elif "audio/mpeg" in ct or "audio/mp3" in ct:
-                    detected_ext = ".mp3"
-                elif "audio/" in ct:
-                    detected_ext = ".m4a"
-
+        valid_exts = {
+            ".mp4", ".flv", ".webm", ".mkv", ".ts", ".mov", ".m4a", ".mp3", ".aac", ".avi",
+            ".wav", ".flac", ".ogg", ".opus", ".wma", ".m4v", ".3gp",
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic", ".heif", ".svg", ".ico", ".tif", ".tiff",
+            ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".apk", ".exe", ".msi", ".dmg",
+            ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".json", ".xml", ".epub", ".srt", ".ass", ".vtt",
+        }
+        if existing_ext.lower() not in valid_exts:
+            from .video_parser import CONTENT_TYPE_EXT_MAP, _infer_url_extension
+            ct_val = (probe_ct or (head_resp.headers.get("Content-Type", "") if head_resp is not None and getattr(head_resp, "headers", None) else "")).lower()
+            detected_ext = _infer_url_extension(url, content_type=ct_val)
+            if not detected_ext or detected_ext not in valid_exts:
+                clean_ct = ct_val.split(";")[0].strip()
+                detected_ext = CONTENT_TYPE_EXT_MAP.get(clean_ct, "")
             if not detected_ext:
-                fmt = str(self.task_data.get("format", "mp4")).strip().lower()
-                detected_ext = f".{fmt}" if not fmt.startswith(".") else fmt
-                if detected_ext not in valid_media_exts:
-                    detected_ext = ".mp4"
+                m_type = str(self.task_data.get("media_type", "")).lower()
+                raw_fmt = str(self.task_data.get("format", "")).strip().lower()
+                if raw_fmt and raw_fmt not in ("auto", "default"):
+                    cand_fmt = f".{raw_fmt}" if not raw_fmt.startswith(".") else raw_fmt
+                    if cand_fmt in valid_exts:
+                        detected_ext = cand_fmt
+                if not detected_ext:
+                    if m_type == "image":
+                        detected_ext = ".jpg"
+                    elif m_type == "audio":
+                        detected_ext = ".m4a"
+                    elif m_type == "file":
+                        detected_ext = ".bin"
+                    else:
+                        detected_ext = ".mp4"
 
             final_filename = f"{final_filename}{detected_ext}"
 

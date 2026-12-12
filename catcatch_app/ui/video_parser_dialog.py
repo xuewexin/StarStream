@@ -424,10 +424,10 @@ class VideoParserDialog(QDialog):
         dur = res.get("duration", 0)
         self.tag_dur.setText(f"{t('vp_tag_duration')} {dur // 60:02d}:{dur % 60:02d}" if dur > 0 else f"{t('vp_tag_duration')} --")
 
-        # 异步加载封面
-        cover_url = res.get("cover")
+        # 异步加载封面/图片预览
+        cover_url = res.get("cover") or (res.get("url") if res.get("media_type") == "image" else "")
         if cover_url:
-            self._load_cover(cover_url)
+            self._load_cover(cover_url, res.get("headers") or {})
         else:
             self.cover_lbl.setText(t("vp_no_cover"))
 
@@ -464,14 +464,20 @@ class VideoParserDialog(QDialog):
         episodes = series["episodes"]
         cur_idx = int(series.get("current_index") or 0)
         s_title = series.get("series_title") or t("vp_series_list")
-        self.series_title_lbl.setText(t("vp_series_total", title=s_title, count=len(episodes)))
+        s_type = series.get("series_type") or ""
+        if s_type in ("gallery", "resource_list"):
+            self.series_title_lbl.setText(f"{s_title} (共 {len(episodes)} 项资源)")
+        else:
+            self.series_title_lbl.setText(t("vp_series_total", title=s_title, count=len(episodes)))
 
         th = get_current_theme()
+        type_badge_map = {"image": "[图片] ", "audio": "[音频] ", "file": "[文件] ", "dual_dash": "[实况/双流] "}
         for i, ep in enumerate(episodes):
             dur = int(ep.get("duration") or 0)
             dur_str = f"  [{dur // 60:02d}:{dur % 60:02d}]" if dur > 0 else ""
             cur_mark = t("vp_cur_ep") if i == cur_idx else ""
-            label = f"{int(ep.get('index') or (i + 1)):02d}. {ep.get('title') or t('vp_ep_fmt', idx=i+1)}{dur_str}{cur_mark}"
+            t_badge = type_badge_map.get(ep.get("media_type") or "", "")
+            label = f"{int(ep.get('index') or (i + 1)):02d}. {t_badge}{ep.get('title') or t('vp_ep_fmt', idx=i+1)}{dur_str}{cur_mark}"
             item = QListWidgetItem(label)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked)
@@ -520,7 +526,11 @@ class VideoParserDialog(QDialog):
         for i in range(self.series_list.count()):
             if self.series_list.item(i).checkState() == Qt.Checked:
                 cnt += 1
-        self.series_download_btn.setText(t("vp_dl_selected", count=cnt))
+        s_type = (self._current_series or {}).get("series_type") or ""
+        if s_type in ("gallery", "resource_list"):
+            self.series_download_btn.setText(f"一键下载选中资源 ({cnt} 项)")
+        else:
+            self.series_download_btn.setText(t("vp_dl_selected", count=cnt))
         self.series_download_btn.setEnabled(cnt > 0)
 
     def _submit_series_downloads(self):
@@ -574,10 +584,15 @@ class VideoParserDialog(QDialog):
             self.status_lbl.setText(f"{t('notice')}: {msg}")
             self.status_lbl.setStyleSheet("color: #f87171; font-size: 11px;")
 
-    def _load_cover(self, url):
+    def _load_cover(self, url, extra_headers=None):
         def _fetch():
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                hdrs = {"User-Agent": "Mozilla/5.0"}
+                if isinstance(extra_headers, dict):
+                    for k, v in extra_headers.items():
+                        if v:
+                            hdrs[k] = v
+                req = urllib.request.Request(url, headers=hdrs)
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     data = resp.read()
                     pix = QPixmap()
@@ -610,8 +625,13 @@ class VideoParserDialog(QDialog):
         url = self.url_display.text().strip() or self._current_result.get("url")
         title = self.title_edit.text().strip() or self._current_result.get("title") or "video"
         audio_url = self._current_result.get("audio_url", "")
+        from catcatch_app.core.video_parser import _infer_url_extension
         media_type = self._current_result.get("media_type") or ("bili_dash" if audio_url else ("m3u8" if ".m3u8" in url else "video"))
         headers = self._current_result.get("headers", {})
+        fmt = (
+            self._current_result.get("format")
+            or _infer_url_extension(url, default_ext=(".jpg" if media_type == "image" else (".m4a" if media_type == "audio" else ".mp4"))).lstrip(".")
+        )
 
         task_info = {
             "url": url,
@@ -622,7 +642,7 @@ class VideoParserDialog(QDialog):
             "media_type": media_type,
             "resolution": self._current_result.get("resolution", ""),
             "duration": self._current_result.get("duration", 0),
-            "format": "m4a" if media_type == "audio" else "mp4",
+            "format": fmt,
             "headers": headers,
             "thread_count": config.get("max_threads_per_task", 16),
             "proxy": config.get_effective_proxy()

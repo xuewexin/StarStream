@@ -31,7 +31,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="全网视频 / 同系列合集一键提取"
+                android:text="全网视频 / 图文图片 / 多格式资源提取"
                 android:textColor="@color/accent_cyan"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -41,7 +41,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="支持 B站多P/合集/番剧、抖音无水印、快手、小红书、泛影视选集及 M3U8"
+            android:text="支持抖音/快手/小红书无水印视频与图文、B站动态/合集、图片/音频/文档直链解析"
             android:textColor="@color/text_muted"
             android:textSize="11.5sp" />
 
@@ -52,7 +52,7 @@
             android:layout_marginTop="10dp"
             android:background="@drawable/bg_input"
             android:gravity="top|start"
-            android:hint="粘贴分享口令或选集网页链接..."
+            android:hint="粘贴分享口令（视频或图文）、网页地址或图片/文件直链..."
             android:padding="12dp"
             android:textColor="@color/text_primary"
             android:textColorHint="@color/text_muted"
@@ -125,7 +125,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:background="@drawable/bg_input"
-            android:hint="提取视频标题（可直接编辑）"
+            android:hint="提取资源标题（可直接编辑）"
             android:inputType="text"
             android:paddingHorizontal="10dp"
             android:paddingVertical="8dp"

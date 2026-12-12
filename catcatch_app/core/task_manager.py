@@ -29,7 +29,7 @@ def _is_valid_completed_file(path):
         return False
     try:
         sz = os.path.getsize(path)
-        if sz < 4096:
+        if sz < 64:
             return False
         with open(path, "rb") as f:
             head = f.read(256).lstrip().lower()
@@ -58,7 +58,12 @@ def _find_completed_output_on_disk(task):
     if tl and tl not in cand_names:
         cand_names.append(tl)
 
-    exts = [".mp4", ".mkv", ".ts", ".flv", ".mov", ".webm", ".avi", ".mp3", ".m4a", ".aac", ".flac", ".wav", ".pdf", ".zip", ".rar", ".7z", ".apk"]
+    exts = [
+        ".mp4", ".mkv", ".ts", ".flv", ".mov", ".webm", ".avi",
+        ".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus",
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic", ".svg",
+        ".pdf", ".zip", ".rar", ".7z", ".apk", ".txt", ".json", ".csv", ".doc", ".docx", ".xls", ".xlsx",
+    ]
     for base in cand_names:
         b_no_ext = os.path.splitext(base)[0] if os.path.splitext(base)[1].lower() in exts else base
         for ext in exts:

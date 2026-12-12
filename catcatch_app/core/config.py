@@ -10,7 +10,7 @@ import uuid
 import re
 import urllib.request
 
-APP_VERSION = "v3.3.5"
+APP_VERSION = "v3.3.6"
 
 if getattr(sys, 'frozen', False):
     ROOT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -77,6 +77,7 @@ DEFAULT_CONFIG = {
     "notify_on_complete": True,
     "notify_on_error": True,
     "auto_start_tasks": True,
+    "auto_check_update": True,
     "update_source_url": "",
 }
 

@@ -53,6 +53,8 @@ class SniffedAdapter(
                 Triple(R.drawable.ic_video, R.color.accent_cyan, "M3U8 流媒体")
             m.mediaType == "audio" ->
                 Triple(R.drawable.ic_audio, R.color.accent_green, "音频 ${m.fileExt.uppercase().ifBlank { "AUDIO" }}")
+            m.mediaType == "image" ->
+                Triple(R.drawable.ic_file, R.color.accent_cyan, "图片 ${m.fileExt.uppercase().ifBlank { "IMG" }}")
             m.mediaType == "file" ->
                 Triple(R.drawable.ic_file, R.color.accent_amber, "文件 ${m.fileExt.uppercase().ifBlank { "FILE" }}")
             else ->
@@ -120,7 +122,14 @@ class SeriesAdapter(
     override fun onBindViewHolder(holder: VH, position: Int) {
         val ep = items[position]
         val durStr = if (ep.durationSec > 0) String.format(" [%02d:%02d]", ep.durationSec / 60, ep.durationSec % 60) else ""
-        holder.title.text = String.format("%02d. %s%s", ep.index, ep.title, durStr)
+        val typeTag = when (ep.mediaType) {
+            "image" -> "[图片] "
+            "audio" -> "[音频] "
+            "file" -> "[文件] "
+            "dual_dash" -> "[实况/双流] "
+            else -> ""
+        }
+        holder.title.text = String.format("%02d. %s%s%s", ep.index, typeTag, ep.title, durStr)
         holder.cb.setOnCheckedChangeListener(null)
         holder.cb.isChecked = ep.selected
         holder.cb.setOnCheckedChangeListener { _, checked ->
@@ -227,7 +236,7 @@ class DownloadTaskAdapter(
         holder.btnAction.text = btnText
         holder.btnAction.isEnabled = t.status != TaskStatus.MUXING
 
-        val canWatchLive = t.mediaType != "file" && t.url.startsWith("http") &&
+        val canWatchLive = t.mediaType !in listOf("file", "image") && t.url.startsWith("http") &&
             (t.status == TaskStatus.DOWNLOADING || t.status == TaskStatus.PAUSED || t.status == TaskStatus.WAITING)
         holder.btnPreview.visibility = if (canWatchLive) View.VISIBLE else View.GONE
         holder.btnPreview.setOnClickListener { onPreview(t) }

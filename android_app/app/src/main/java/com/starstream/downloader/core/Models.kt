@@ -73,6 +73,9 @@ data class SeriesEpisode(
     val isPgc: Boolean = false,
     val audioSid: Long = 0L,
     val mediaType: String = "video",
+    val directUrl: String = "",
+    val audioUrl: String = "",
+    val format: String = "",
     var selected: Boolean = true
 )
 
@@ -97,7 +100,8 @@ data class ParseResult(
     val headers: MutableMap<String, String> = mutableMapOf(),
     val series: SeriesInfo? = null,
     val titleCandidates: List<String> = emptyList(),
-    val error: String = ""
+    val error: String = "",
+    val format: String = ""
 )
 
 object AppConfig {
@@ -172,6 +176,10 @@ object AppConfig {
     var saveToGallery: Boolean
         get() = prefs.getBoolean("save_to_gallery", true)
         set(v) = prefs.edit().putBoolean("save_to_gallery", v).apply()
+
+    var autoCheckUpdate: Boolean
+        get() = prefs.getBoolean("auto_check_update", true)
+        set(v) = prefs.edit().putBoolean("auto_check_update", v).apply()
 
     var proxyHost: String
         get() = prefs.getString("proxy_host", "") ?: ""

@@ -330,9 +330,28 @@ class MainWindow(QMainWindow):
         self.speed_timer.start(1000)
 
     def _check_update_on_startup(self):
+        if not config.get("auto_check_update", True):
+            return
         self._update_checker = UpdateCheckerThread(self)
         self._update_checker.update_available.connect(self._on_update_found)
         self._update_checker.start()
+
+    def _action_check_update_manual(self):
+        self.statusBar().showMessage("正在检查 GitHub 最新版本...", 3000)
+        self._manual_update_checker = UpdateCheckerThread(self)
+        self._manual_found = False
+
+        def _on_avail(tag, title, body, dl_url):
+            self._manual_found = True
+            self._on_update_found(tag, title, body, dl_url)
+
+        def _on_done(has_upd, msg):
+            if not self._manual_found:
+                QMessageBox.information(self, t("upd_title"), msg)
+
+        self._manual_update_checker.update_available.connect(_on_avail)
+        self._manual_update_checker.check_finished.connect(_on_done)
+        self._manual_update_checker.start()
 
     def _on_update_found(self, tag, title, body, download_url):
         dlg = UpdateDialog(tag, title, body, download_url, self)
@@ -555,6 +574,9 @@ class MainWindow(QMainWindow):
 
         self.act_view_errors = tools_menu.addAction(get_icon("log", "#38bdf8", 16), t("error_logs"))
         self.act_view_errors.triggered.connect(self._action_open_master_error_log)
+
+        self.act_check_update = tools_menu.addAction(get_icon("refresh", "#38bdf8", 16), "检查软件更新 (自动覆盖更新)")
+        self.act_check_update.triggered.connect(self._action_check_update_manual)
 
         self.act_direct_update = tools_menu.addAction(get_icon("download", "#38bdf8", 16), "直接拉取覆盖更新 (免GitHub)")
         self.act_direct_update.triggered.connect(self._action_direct_update)
@@ -978,7 +1000,9 @@ class MainWindow(QMainWindow):
             if status != self.current_category:
                 return False
         elif self.current_category in ["m3u8", "video", "audio", "file"]:
-            if self.current_category in ["m3u8", "video"] and media == "bili_dash":
+            if self.current_category in ["m3u8", "video"] and media in ("bili_dash", "dual_dash"):
+                pass
+            elif self.current_category == "file" and media == "image":
                 pass
             elif media != self.current_category:
                 return False

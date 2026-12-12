@@ -1101,11 +1101,46 @@ class DownloadRunner(
     }
 
     private suspend fun downloadSingleFile(outDir: File, safeName: String): File = coroutineScope {
-        val cleanPath = task.url.substringBefore("?").substringBefore("#").lowercase()
-        val urlExt = cleanPath.substringAfterLast('.', "")
-        val knownExts = (AppConfig.getSniffExtensions() + listOf("mp4", "mkv", "webm", "flv", "mov", "avi", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "pdf", "zip", "rar", "7z", "apk")).toSet()
+        var resolvedExt = VideoParser.inferUrlExtension(task.url)
+        if (resolvedExt !in VideoParser.ALL_RESOURCE_EXTS) {
+            try {
+                val client = HttpClientProvider.getClient()
+                val reqHead = buildRequest(task.url).newBuilder().head().build()
+                client.newCall(reqHead).execute().use { r ->
+                    if (r.code < 400) {
+                        val ct = r.header("Content-Type") ?: ""
+                        val cd = r.header("Content-Disposition") ?: ""
+                        val cls = VideoParser.classifyDirectResource(task.url, ct, cd)
+                        if (cls != null && cls.ext in VideoParser.ALL_RESOURCE_EXTS) {
+                            resolvedExt = cls.ext
+                        } else {
+                            resolvedExt = VideoParser.inferUrlExtension(task.url, contentType = ct)
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        if (resolvedExt !in VideoParser.ALL_RESOURCE_EXTS) {
+            try {
+                val client = HttpClientProvider.getClient()
+                val reqRange = buildRequest(task.url).newBuilder().header("Range", "bytes=0-0").build()
+                client.newCall(reqRange).execute().use { r ->
+                    if (r.code == 200 || r.code == 206) {
+                        val ct = r.header("Content-Type") ?: ""
+                        val cd = r.header("Content-Disposition") ?: ""
+                        val cls = VideoParser.classifyDirectResource(task.url, ct, cd)
+                        if (cls != null && cls.ext in VideoParser.ALL_RESOURCE_EXTS) {
+                            resolvedExt = cls.ext
+                        } else {
+                            resolvedExt = VideoParser.inferUrlExtension(task.url, contentType = ct)
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
         val ext = when {
-            urlExt in knownExts -> urlExt
+            resolvedExt in VideoParser.ALL_RESOURCE_EXTS -> resolvedExt
+            task.mediaType == "image" -> "jpg"
             task.mediaType == "audio" -> "m4a"
             task.mediaType == "file" -> "bin"
             else -> "mp4"
