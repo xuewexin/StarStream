@@ -47,6 +47,37 @@ function isDouyinVodUrl(url) {
   return /(douyinvod\.com|bytevcloudvod\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play)/i.test(String(url));
 }
 
+// 抖音会话签名链（*-prime.douyinvod.com 或带 signature= / tk=webid / is_ssr=1）：仅对该浏览器会话有效，下载器请求会被 CDN 以 403 拒绝
+function isSignedDouyinLink(url) {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const p = new URL(url);
+    if (/(?:^|-)prime\./i.test(p.hostname)) return true;
+    return /(?:^|&)(?:signature|tk|is_ssr)=/i.test(p.search);
+  } catch (e) {
+    return false;
+  }
+}
+
+function douyinUrlTier(url) {
+  if (!url || typeof url !== "string") return 9;
+  try {
+    const p = new URL(url);
+    if (isSignedDouyinLink(url)) return 2;
+    if (/\/aweme\/v\d+\/play\/?$/i.test(p.pathname)) return 1;
+    if (/(?:^|\.)(?:douyinvod\.com|bytevcloudvod\.com|bytevod\.com|amemv\.com|snssdk\.com)$/i.test(p.hostname)) return 0;
+    return 1;
+  } catch (e) {
+    return 9;
+  }
+}
+
+// 去重并按可下载性分级稳定排序（普通直链 > 播放接口 > 会话签名链），同级保持原有画质顺序
+function rankDouyinUrls(list) {
+  const cleaned = (Array.isArray(list) ? list : []).filter((u) => typeof u === "string" && u.trim()).map((u) => u.trim());
+  return cleaned.filter((u, i) => cleaned.indexOf(u) === i).sort((a, b) => douyinUrlTier(a) - douyinUrlTier(b));
+}
+
 function isDouyinAudioUrl(url, contentType = "") {
   const ct = String(contentType || "").toLowerCase();
   if (ct.startsWith("audio/")) return true;
@@ -601,13 +632,16 @@ function isGenericSiteTitle(title) {
 }
 
 async function captureMediaRequest(details, respInfo) {
-  const url = details.url;
+  let url = details.url;
   if (!url || url.startsWith("blob:") || url.startsWith("data:") || url.startsWith("chrome:")) {
     return;
   }
   if (isFragmentUrl(url)) {
     return;
   }
+  // 抖音：随任务附带的候选直链（普通直链排前），供客户端在嗅探链接被 CDN 拒绝时自动切换
+  let dyVideoUrlList = Array.isArray(details.videoUrlList) ? details.videoUrlList.filter(Boolean) : [];
+  let dyAudioUrlList = Array.isArray(details.audioUrlList) ? details.audioUrlList.filter(Boolean) : [];
 
   let tabId = details.tabId;
   let pageTitle = cleanSniffedTitle(details.pageTitle || "");
@@ -793,6 +827,27 @@ async function captureMediaRequest(details, respInfo) {
       if (!resolvedAudioUrl && dyCatalogItem.audioUrl && dyRole !== "audio") {
         resolvedAudioUrl = dyCatalogItem.audioUrl;
       }
+
+      // 页面目录里的普通直链（不绑定浏览器会话）与内容脚本随请求传来的候选合并，按可下载性分级排序
+      const catVideos = rankDouyinUrls([
+        ...(Array.isArray(dyCatalogItem.allVideoUrls) ? dyCatalogItem.allVideoUrls : []),
+        dyCatalogItem.videoUrl || ""
+      ]);
+      const catAudios = rankDouyinUrls([
+        ...(Array.isArray(dyCatalogItem.allAudioUrls) ? dyCatalogItem.allAudioUrls : []),
+        dyCatalogItem.audioUrl || ""
+      ]);
+      dyVideoUrlList = rankDouyinUrls([...dyVideoUrlList, ...catVideos]).slice(0, 12);
+      dyAudioUrlList = rankDouyinUrls([...dyAudioUrlList, ...catAudios]).slice(0, 12);
+
+      // 嗅探到的视频地址若是会话签名链（下载器必被 403 拒绝），直接改用目录中的普通直链作为下载地址
+      if (dyRole !== "audio" && isSignedDouyinLink(url) && catVideos.length && !isSignedDouyinLink(catVideos[0])) {
+        url = catVideos[0];
+      }
+      // 独立音轨同理
+      if (resolvedAudioUrl && isSignedDouyinLink(resolvedAudioUrl) && catAudios.length && !isSignedDouyinLink(catAudios[0])) {
+        resolvedAudioUrl = catAudios[0];
+      }
     }
   }
 
@@ -808,7 +863,7 @@ async function captureMediaRequest(details, respInfo) {
       : (isBili ? `bili_dash_${tabId}_${Date.now()}` : `dual_${tabId}_${Date.now()}`);
     const compositeItem = {
       id: stableId,
-      url: details.url,
+      url: url,
       audioUrl: resolvedAudioUrl || '',
       tabId: tabId,
       pageTitle: `${tagPrefix}${cleanTitle}`,
@@ -819,7 +874,7 @@ async function captureMediaRequest(details, respInfo) {
       referer: referer || (isDy ? 'https://www.douyin.com/' : 'https://www.bilibili.com/'),
       userAgent: userAgent,
       cookie: cookie,
-      baseUrl: details.url.substring(0, details.url.lastIndexOf('/') + 1),
+      baseUrl: url.substring(0, url.lastIndexOf('/') + 1),
       contentType: 'video/mp4',
       contentLength: (respInfo && respInfo.contentLength) || 0,
       frameId: details.frameId || 0,
@@ -829,6 +884,8 @@ async function captureMediaRequest(details, respInfo) {
       awemeId: resolvedAwemeId,
       vid: resolvedVid,
       douyinKey: extractPrimaryDouyinKey(details.url),
+      videoUrlList: isDy ? dyVideoUrlList : [],
+      audioUrlList: isDy ? dyAudioUrlList : [],
       duration: resolvedDuration,
       resolution: resolvedResolution || extractQualityFromUrl(details.url) || (isBili ? '1080P' : ''),
       hasKey: false,
@@ -1006,6 +1063,8 @@ async function captureMediaRequest(details, respInfo) {
     awemeId: resolvedAwemeId,
     vid: resolvedVid,
     douyinKey: details.douyinKey || extractPrimaryDouyinKey(url),
+    videoUrlList: resolvedAwemeId ? dyVideoUrlList : [],
+    audioUrlList: resolvedAwemeId ? dyAudioUrlList : [],
     duration: resolvedDuration,
     resolution: resolvedResolution || extractQualityFromUrl(url),
     hasKey: false,
@@ -1127,7 +1186,8 @@ async function insertIntoStorage(entry) {
   if (existIdx >= 0) {
     const old = mediaList[existIdx];
     if (entry.isActive && entry.url && old.awemeId && entry.awemeId === old.awemeId && entry.mediaType !== "audio") {
-      old.url = entry.url;
+      // 旧地址是会话签名链而新地址是普通直链时才升级，避免被后续的签名链覆盖回去
+      if (!isSignedDouyinLink(entry.url) || isSignedDouyinLink(old.url)) old.url = entry.url;
     }
     old.referer = entry.referer || old.referer;
     old.userAgent = entry.userAgent || old.userAgent;
@@ -1135,6 +1195,22 @@ async function insertIntoStorage(entry) {
     if (entry.awemeId && !old.awemeId) old.awemeId = entry.awemeId;
     if (entry.vid && !old.vid) old.vid = entry.vid;
     if (entry.douyinKey && !old.douyinKey) old.douyinKey = entry.douyinKey;
+    // 抖音候选直链列表合并（普通直链排前，去重，最多 12 条）
+    if (Array.isArray(entry.videoUrlList) && entry.videoUrlList.length) {
+      old.videoUrlList = rankDouyinUrls([...(old.videoUrlList || []), ...entry.videoUrlList]).slice(0, 12);
+    }
+    if (Array.isArray(entry.audioUrlList) && entry.audioUrlList.length) {
+      old.audioUrlList = rankDouyinUrls([...(old.audioUrlList || []), ...entry.audioUrlList]).slice(0, 12);
+    }
+    // 列表里出现普通直链而当前地址是签名链：直接升级为普通直链（下载器请求签名链会被 CDN 拒绝）
+    if (old.awemeId && isSignedDouyinLink(old.url) && Array.isArray(old.videoUrlList)) {
+      const better = old.videoUrlList.find((u) => !isSignedDouyinLink(u));
+      if (better) old.url = better;
+    }
+    if (old.awemeId && old.audioUrl && isSignedDouyinLink(old.audioUrl) && Array.isArray(old.audioUrlList)) {
+      const betterA = old.audioUrlList.find((u) => !isSignedDouyinLink(u));
+      if (betterA) old.audioUrl = betterA;
+    }
     if (entry.audioUrl) {
       applyDualDashBadgeAndTitle(old, entry.audioUrl);
     }
@@ -1818,6 +1894,8 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           awemeId: req.data.awemeId || "",
           vid: req.data.vid || "",
           douyinKey: req.data.douyinKey || "",
+          videoUrlList: Array.isArray(req.data.videoUrlList) ? req.data.videoUrlList.filter(Boolean) : [],
+          audioUrlList: Array.isArray(req.data.audioUrlList) ? req.data.audioUrlList.filter(Boolean) : [],
           duration: Number(req.data.duration) || 0,
           resolution: req.data.resolution || "",
           isActivePlay: Boolean(req.data.isActivePlay) || req.data.sourceType === "event_play" || req.data.sourceType === "media_play",

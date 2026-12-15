@@ -242,11 +242,23 @@ class BuiltInPreviewDialog(QDialog):
         except Exception:
             pass
 
-    def closeEvent(self, event):
+    def _release_media(self):
+        """彻底释放播放器占用的文件句柄（仅 stop() 不会释放媒体源，Windows 下会让已下载的文件一直无法删除/移动）"""
         try:
             self.player.stop()
         except Exception:
             pass
+        try:
+            self.player.setMedia(QMediaContent())
+        except Exception:
+            pass
+        try:
+            self.player.setVideoOutput(None)
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self._release_media()
         for p in self._boost_tmp_files:
             try:
                 if os.path.exists(p):
@@ -254,6 +266,8 @@ class BuiltInPreviewDialog(QDialog):
             except Exception:
                 pass
         super().closeEvent(event)
+        # 关闭即销毁播放器与窗口，确保不再占用任何文件
+        self.deleteLater()
 
 
 def parse_speed_to_bytes(spd_str):

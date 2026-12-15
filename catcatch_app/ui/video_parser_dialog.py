@@ -694,7 +694,11 @@ class VideoParserDialog(QDialog):
             "excluded_segments": getattr(self, "_excluded_segments", []),
             "keep_all_segments": getattr(self, "_keep_all_segments", False),
             "thread_count": config.get("max_threads_per_task", 16),
-            "proxy": self._current_result.get("preferred_proxy") or config.get_effective_proxy()
+            "proxy": self._current_result.get("preferred_proxy") or config.get_effective_proxy(),
+            # 抖音适配：视频 ID 与候选直链（解析结果已逐条验证，候选供下载阶段兜底切换）
+            "aweme_id": self._current_result.get("aweme_id", ""),
+            "video_url_list": [u for u in (self._current_result.get("url_list") or []) if isinstance(u, str) and u.strip()],
+            "audio_url_list": [u for u in (self._current_result.get("audio_url_list") or []) if isinstance(u, str) and u.strip()],
         }
 
         task_manager.add_task(task_info, auto_start=True)

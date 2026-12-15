@@ -493,7 +493,11 @@
             'User-Agent': ua,
             Cookie: it.cookie || ''
           },
-          baseUrl: it.baseUrl || ''
+          baseUrl: it.baseUrl || '',
+          // 抖音：视频 ID 与候选直链（普通直链排前），供客户端在嗅探链接被 CDN 拒绝时自动切换
+          awemeId: it.awemeId || '',
+          videoUrlList: Array.isArray(it.videoUrlList) ? it.videoUrlList.filter(Boolean).slice(0, 12) : [],
+          audioUrlList: Array.isArray(it.audioUrlList) ? it.audioUrlList.filter(Boolean).slice(0, 12) : []
         };
       });
 
@@ -2416,7 +2420,11 @@
         baseUrl: item.baseUrl || '',
         saveDir: cfg.saveDir,
         threadCount: cfg.threadCount,
-        proxy: cfg.proxy || (siteRule && siteRule.proxy) || 'auto'
+        proxy: cfg.proxy || (siteRule && siteRule.proxy) || 'auto',
+        // 抖音：视频 ID 与候选直链（普通直链排前），供客户端在嗅探链接被 CDN 拒绝时自动切换
+        awemeId: item.awemeId || '',
+        videoUrlList: Array.isArray(item.videoUrlList) ? item.videoUrlList.filter(Boolean).slice(0, 12) : [],
+        audioUrlList: Array.isArray(item.audioUrlList) ? item.audioUrlList.filter(Boolean).slice(0, 12) : []
       };
       if (siteRule) {
         if (siteRule.target_format && siteRule.target_format !== 'auto') taskData.targetFormat = siteRule.target_format;

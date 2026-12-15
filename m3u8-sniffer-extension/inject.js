@@ -327,6 +327,9 @@
           awemeId: data.awemeId || '',
           vid: data.vid || '',
           douyinKey: data.douyinKey || '',
+          // 抖音：随任务附带页面目录里的候选直链（普通直链排前），供客户端在嗅探链接被 CDN 拒绝时自动切换
+          videoUrlList: rankDouyinUrls(data.videoUrlList).slice(0, 12),
+          audioUrlList: rankDouyinUrls(data.audioUrlList).slice(0, 12),
           duration: data.duration || 0,
           resolution: data.resolution || '',
           isActivePlay: Boolean(data.isActivePlay),
@@ -373,12 +376,39 @@
     return keys;
   }
 
+  // 抖音直链可下载性分级：0 = 普通直链（下载器可直接下载）| 1 = aweme/v1/play 播放接口 | 2 = 会话签名链（仅浏览器会话有效，下载器会被 CDN 拒绝）
+  function isSignedDouyinLink(u) {
+    if (!u || typeof u !== 'string') return false;
+    try {
+      const p = new URL(u, window.location.href);
+      if (/(?:^|-)prime\./i.test(p.hostname)) return true;
+      return /(?:^|&)(?:signature|tk|is_ssr)=/i.test(p.search);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function douyinUrlTier(u) {
+    if (!u || typeof u !== 'string') return 9;
+    try {
+      const p = new URL(u, window.location.href);
+      if (isSignedDouyinLink(u)) return 2;
+      if (/\/aweme\/v\d+\/play\/?$/i.test(p.pathname)) return 1;
+      if (/(?:^|\.)(?:douyinvod\.com|bytevcloudvod\.com|bytevod\.com|amemv\.com|snssdk\.com)$/i.test(p.hostname)) return 0;
+      return 1;
+    } catch (e) {
+      return 9;
+    }
+  }
+
+  function rankDouyinUrls(list) {
+    const cleaned = (Array.isArray(list) ? list : []).map(decodeDouyinMediaUrl).filter(Boolean);
+    return cleaned.filter((u, i) => cleaned.indexOf(u) === i).sort((a, b) => douyinUrlTier(a) - douyinUrlTier(b));
+  }
+
   function pickPreferredDouyinUrl(urlList) {
-    if (!Array.isArray(urlList) || !urlList.length) return '';
-    const cleaned = urlList.map(decodeDouyinMediaUrl).filter(Boolean);
-    if (!cleaned.length) return '';
-    const vod = cleaned.find((u) => /(douyinvod\.com|bytevcloudvod\.com)/i.test(u));
-    return vod || cleaned[0];
+    // 优先普通直链；同一画质下的会话签名链排到最后（下载器请求签名链会被 CDN 以 403 拒绝）
+    return rankDouyinUrls(urlList)[0] || '';
   }
 
   function extractUrlsFromDouyinObj(obj) {
@@ -958,6 +988,15 @@
     return null;
   }
 
+  // 取某条嗅探请求所属视频在页面目录中的候选直链（普通直链排前），随任务发给客户端兜底
+  function douyinCatalogLists(dyHit) {
+    let item = null;
+    if (dyHit && dyHit.awemeId && douyinAwemeStore.has(dyHit.awemeId)) item = douyinAwemeStore.get(dyHit.awemeId);
+    if (!item && douyinCurrentActiveState.awemeId && douyinAwemeStore.has(douyinCurrentActiveState.awemeId)) item = douyinAwemeStore.get(douyinCurrentActiveState.awemeId);
+    if (!item) return { videoUrlList: [], audioUrlList: [] };
+    return { videoUrlList: (item.allVideoUrls || []).slice(0, 24), audioUrlList: (item.allAudioUrls || []).slice(0, 12) };
+  }
+
   function getActiveDouyinVideoElement() {
     const activeWrap = document.querySelector('[data-e2e="feed-active-video"]');
     if (activeWrap) {
@@ -1167,6 +1206,8 @@
         vid: matchedItem.vid,
         videoUrl: matchedItem.videoUrl,
         audioUrl: matchedItem.audioUrl || '',
+        allVideoUrls: matchedItem.allVideoUrls || [],
+        allAudioUrls: matchedItem.allAudioUrls || [],
         title: finalTitle,
         duration: matchedItem.duration || elDur,
         resolution: matchedItem.resolution || elRes,
@@ -1181,6 +1222,8 @@
         vid: '',
         videoUrl: directSrc,
         audioUrl: '',
+        allVideoUrls: [],
+        allAudioUrls: [],
         title: (ctxTitle && ctxTitle.title) || '',
         duration: elDur,
         resolution: elRes,
@@ -1188,7 +1231,7 @@
       };
     }
 
-    return { awemeId: awemeId || '', vid: '', videoUrl: '', audioUrl: '', title: '', duration: elDur, resolution: elRes, mediaEl: el };
+    return { awemeId: awemeId || '', vid: '', videoUrl: '', audioUrl: '', allVideoUrls: [], allAudioUrls: [], title: '', duration: elDur, resolution: elRes, mediaEl: el };
   }
 
   function syncActiveDouyinVideo(forceEmit = false, targetEl = null) {
@@ -1217,6 +1260,8 @@
           sourceType: 'douyin_active',
           awemeId: ctx.awemeId,
           vid: ctx.vid,
+          videoUrlList: ctx.allVideoUrls || [],
+          audioUrlList: ctx.allAudioUrls || [],
           duration: ctx.duration,
           resolution: ctx.resolution,
           isActivePlay: true,
@@ -1372,6 +1417,7 @@
               mediaType: (ctype.includes('mpegurl') || PLAYLIST_REGEX.test(finalUrl)) ? 'm3u8' : (isAud ? 'audio' : 'video'),
               mimeType: ctype,
               awemeId: dyHit ? dyHit.awemeId : '',
+              ...douyinCatalogLists(dyHit),
               sourceType: 'fetch_content_type'
             });
           } else {
@@ -1432,6 +1478,7 @@
               mediaType: isAud ? 'audio' : 'video',
               mimeType: ctype || 'application/octet-stream',
               awemeId: dyHit ? dyHit.awemeId : '',
+              ...douyinCatalogLists(dyHit),
               sourceType: 'fetch_douyin_octet'
             });
             return;
@@ -1505,6 +1552,7 @@
               mediaType: (ctype.includes('mpegurl') || PLAYLIST_REGEX.test(u)) ? 'm3u8' : (isAud ? 'audio' : 'video'),
               mimeType: ctype,
               awemeId: dyHit ? dyHit.awemeId : '',
+              ...douyinCatalogLists(dyHit),
               sourceType: 'xhr_content_type'
             });
           } else {

@@ -70,6 +70,15 @@ def diagnose_error(log_lines=None, error_msg="", url=""):
     # 过滤时间戳（如 23:21:56.504）与纯数字段，避免毫秒数或版本号误触发 HTTP 状态码正则
     text_clean = re.sub(r"\d{1,2}:\d{2}:\d{2}(?:\.\d+)?", " ", all_text)
 
+    # 0.4 抖音直链适配失败（会话签名链被 CDN 拒绝且无法重新解析；这不是人机验证，优先于通用 403 / 风控规则）
+    if re.search(r"抖音直链均不可下载|抖音适配.*?重新解析未得到可用直链", all_text):
+        return (
+            "抖音视频直链均已失效 (会话签名链接被 CDN 拒绝)",
+            "浏览器推荐流交给客户端的是仅对该浏览器会话有效的签名链接，下载器请求会被抖音 CDN 以 HTTP 403 拒绝（响应为空，并不是人机验证）；"
+            "客户端已自动尝试候选直链并按视频 ID 重新解析，但仍未取得可下载的链接。\n"
+            "【解决建议】请在浏览器中重新播放该视频（或刷新推荐页）后再次嗅探下载；也可以直接复制视频页链接，用客户端的【链接解析】功能下载。"
+        )
+
     # 0.5 浏览器访问异常 / 安全风控 / 人机验证拦截 (HTTP 412 / 验证码 / 滑块 / Cloudflare)
     if re.search(r"(?:HTTP[/\s]*(?:status|code|response)?[:\s]*412\b|Precondition\s*Failed|sec\.bilibili\.com|验证码|人机验证|人机认证|安全验证|滑块|geetest|cf-chl|Cloudflare\s*challenge|Just\s*a\s*moment|访问过于频繁.*?验证|风控)", text_clean, re.I):
         return (

@@ -6,6 +6,7 @@ import os
 import re
 import ssl
 import time
+import shutil
 import threading
 from urllib.parse import urlparse, unquote
 from concurrent.futures import ThreadPoolExecutor
@@ -162,12 +163,32 @@ def check_auto_convert_mp4(file_path, on_log=None):
     return file_path
 
 
+def _looks_like_challenge(r):
+    """
+    判断 401/403/412 响应是否为真正的验证码/风控页面。
+    验证页一定带有内容（HTML/JSON）；而 CDN 直接拒绝某条链接时响应体为空（如抖音签名链的 403），
+    后者不是人机验证，去浏览器里也找不到任何可验证的东西。
+    """
+    try:
+        ct = (r.headers.get("Content-Type") or "").lower()
+        if "text/html" in ct or "json" in ct or "text/plain" in ct:
+            return True
+        clen = (r.headers.get("Content-Length") or "").strip()
+        if clen.isdigit():
+            return int(clen) > 0
+        head = r.raw.read(256) if getattr(r, "raw", None) is not None else b""
+        return bool(head) and (b"<" in head or b"{" in head)
+    except Exception:
+        return True
+
+
 class FileDownloadTask:
     def __init__(self, task_data, on_progress=None, on_log=None, on_finished=None):
         self.task_data = task_data
         self.on_progress = on_progress  # cb(percent, speed_str, eta_str, downloaded_bytes, total_bytes)
         self.on_log = on_log            # cb(line)
         self.on_finished = on_finished  # cb(success, message, output_file)
+        self._last_reject_status = 0    # 最近一次被服务器拒绝的状态码（401/403/412）
         
         self._is_cancelled = False
         self._is_paused = False
@@ -203,6 +224,68 @@ class FileDownloadTask:
 
     def pause(self):
         self._is_paused = True
+
+    def _handle_rejected_response(self, r, label="", mark_abnormal=False):
+        """
+        统一处理 401/403/412 响应：
+        - 响应是验证码/风控页面：刷新凭证，并按需提示到浏览器完成人机验证；
+        - 响应体为空（CDN 直接拒绝该链接，如抖音会话签名链）：如实记录状态码，不再误报人机验证。
+        """
+        status = int(r.status_code)
+        self._last_reject_status = status
+        challenge = _looks_like_challenge(r)
+        if self.on_log:
+            if challenge:
+                self.on_log(f"{label}遇到 HTTP {status} 访问被拦截，正在跟随浏览器自动刷新 Token/Cookie...")
+            else:
+                self.on_log(f"{label}遇到 HTTP {status}：目标 CDN 拒绝了该链接（链接鉴权失效或已过期），正在刷新凭证重试...")
+        try:
+            from .download_stream import refresh_task_credentials
+            refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
+        except Exception:
+            pass
+        if challenge and mark_abnormal:
+            try:
+                from .server import record_access_abnormality
+                verify_url = self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url")
+                record_access_abnormality(self.task_data, reason=f"目标站点返回 HTTP {status} 访问异常或触发人机验证", verification_url=verify_url)
+                self.task_data["verification_required"] = True
+                self.task_data["verification_url"] = verify_url
+                if self.on_log:
+                    self.on_log("[安全风控告警] 目标站点触发安全风控/人机验证，请在客户端右键点击【去浏览器人机验证】并在浏览器中完成认证")
+            except Exception:
+                pass
+        return challenge
+
+    def _reject_failure_message(self, prefix="下载失败"):
+        status = self._last_reject_status
+        if status:
+            return f"{prefix}: 目标服务器拒绝了该链接 (HTTP {status})"
+        return f"{prefix}: 未能与目标服务器建立数据连接"
+
+    def _work_dir(self):
+        """
+        直链下载过程中的分块文件 / 临时文件统一存放在分片缓存目录（与 m3u8 分片同一位置），
+        下载目录里只出现最终成品；任务完成、失败或取消时整个目录一并清理。
+        """
+        task_key = re.sub(r"[^0-9A-Za-z_\-]", "_", str(self.task_data.get("id") or int(time.time() * 1000)))
+        d = os.path.join(get_temp_segments_dir(), f"file_{task_key}")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    @staticmethod
+    def _cleanup_work_dir(d):
+        if d and os.path.isdir(d):
+            shutil.rmtree(d, ignore_errors=True)
+
+    @staticmethod
+    def _remove_files(paths):
+        for p in paths or []:
+            try:
+                if p and os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
 
     def _run(self):
         try:
@@ -326,9 +409,42 @@ class FileDownloadTask:
 
         # 检查是否为 DASH / 音画分离双流任务 (B站 / 抖音 / 通用音画合并)
         audio_url = (self.task_data.get("audio_url") or self.task_data.get("audioUrl") or "").strip()
+
+        # 抖音独立适配：浏览器推荐流偶尔会把"会话签名链"交给客户端，该类链接对下载器一律 HTTP 403（并非人机验证）。
+        # 这里逐条轻量探测候选直链并锁定真正可下载的一条；全部被拒时按视频 ID 经分享页重新解析（与安卓端同一思路）。
+        dy_probe = None
+        audio_headers = None
+        try:
+            from .douyin_adapter import is_douyin_media_url
+            is_dy = is_douyin_media_url(url) or is_douyin_media_url(audio_url)
+        except Exception:
+            is_dy = False
+        if is_dy:
+            from .douyin_adapter import DouyinSourceError, select_douyin_source
+            try:
+                sel = select_douyin_source(self.task_data, self.session, req_headers, url, audio_url=audio_url, on_log=self.on_log)
+            except DouyinSourceError as e:
+                if self.on_log:
+                    self.on_log(f"[下载失败] {e}")
+                if self.on_finished:
+                    self.on_finished(False, str(e), "")
+                return
+            url = sel["video_url"]
+            audio_url = sel["audio_url"]
+            dy_probe = sel["video_probe"]
+            req_headers = dict(sel["video_headers"])
+            audio_headers = dict(sel["audio_headers"]) if audio_url else None
+            self.task_data["url"] = url
+            self.task_data["aweme_id"] = sel["aweme_id"]
+            if sel["switched"]:
+                # 已换用重新解析出的普通直链：下载与重试均沿用探测通过的那组请求头
+                self.task_data["headers"] = dict(req_headers)
+            if audio_url:
+                self.task_data["audio_url"] = audio_url
+
         if audio_url or self.task_data.get("media_type") in ("bili_dash", "dual_dash"):
             if audio_url:
-                self._download_dual_stream(url, audio_url, req_headers, save_dir, save_name)
+                self._download_dual_stream(url, audio_url, req_headers, save_dir, save_name, audio_headers=audio_headers)
                 return
             elif self.on_log:
                 self.on_log("[音画提示] 检测到单轨流，正在按视频标准格式下载...")
@@ -390,7 +506,21 @@ class FileDownloadTask:
                     pass
             return ok_any
 
-        probe_succeeded = _probe_head_and_range()
+        if dy_probe is not None:
+            # 抖音适配阶段已用 1 字节 Range 请求完成探测，直接复用结果（避免再对签名链做无意义的 HEAD 探测）
+            content_length = int(dy_probe.get("size") or 0)
+            accept_ranges = bool(dy_probe.get("accept_ranges"))
+            probe_ct = dy_probe.get("content_type") or ""
+            cd_probe = dy_probe.get("content_disposition") or ""
+            if not final_filename and cd_probe:
+                cd_match = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';\r\n]+)', cd_probe)
+                if cd_match:
+                    final_filename = unquote(cd_match.group(1))
+            probe_succeeded = content_length > 0
+            if not probe_succeeded:
+                probe_succeeded = _probe_head_and_range()
+        else:
+            probe_succeeded = _probe_head_and_range()
         if not probe_succeeded and not self.proxy and allow_proxy_fallback:
             fb_cand = detect_system_proxy()
             if not (fb_cand and is_proxy_alive(fb_cand, timeout=0.5)[0]):
@@ -472,7 +602,9 @@ class FileDownloadTask:
             end = total_size - 1 if i == num_threads - 1 else (start + part_size - 1)
             part_ranges.append((start, end))
 
-        part_files = [f"{self.output_file}.part{i}" for i in range(num_threads)]
+        # 分块文件写入分片缓存目录（不占用下载目录），合并完成后连同目录一起清理
+        work_dir = self._work_dir()
+        part_files = [os.path.join(work_dir, f"part{i}") for i in range(num_threads)]
         downloaded_bytes = [0] * num_threads
         chunk_errors = []
         lock = threading.Lock()
@@ -483,7 +615,8 @@ class FileDownloadTask:
         peak_speed = 0.0
 
         def download_chunk(idx, start_byte, end_byte):
-            nonlocal last_time, last_downloaded, peak_speed
+            # cur_total_acc 为外层累计字节数，必须声明 nonlocal，否则 += 会把它当成局部变量而触发 UnboundLocalError
+            nonlocal last_time, last_downloaded, peak_speed, cur_total_acc
             part_path = part_files[idx]
             cur_start = start_byte
 
@@ -510,23 +643,10 @@ class FileDownloadTask:
                     chunk_headers["Range"] = f"bytes={cur_start}-{end_byte}"
                     with self.session.get(url, headers=chunk_headers, stream=True, timeout=25) as r:
                         if r.status_code in (401, 403, 412):
-                            if self.on_log:
-                                self.on_log(f"[分块 {idx}] 遇到 HTTP {r.status_code} 凭证失效，正在跟随浏览器自动刷新 Token/Cookie...")
-                            from .download_stream import refresh_task_credentials
-                            refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
+                            self._handle_rejected_response(r, label=f"[分块 {idx}] ", mark_abnormal=attempt >= max_retries - 2)
                             headers.update(self.task_data.get("headers", {}))
                             chunk_headers.update(headers)
                             time.sleep(1.0)
-                            if attempt >= max_retries - 2:
-                                try:
-                                    from .server import record_access_abnormality
-                                    record_access_abnormality(self.task_data, reason=f"目标站点返回 HTTP {r.status_code} 访问异常或触发人机验证", verification_url=self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url"))
-                                    self.task_data["verification_required"] = True
-                                    self.task_data["verification_url"] = self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url")
-                                    if self.on_log:
-                                        self.on_log("[安全风控告警] 目标站点触发安全风控/人机验证，请在客户端右键点击【去浏览器人机验证】并在浏览器中完成认证")
-                                except Exception:
-                                    pass
                             continue
                         if r.status_code not in (200, 206):
                             r.raise_for_status()
@@ -575,12 +695,7 @@ class FileDownloadTask:
                 executor.submit(download_chunk, idx, s, e)
 
         if self._is_cancelled or self._is_paused:
-            for p in part_files:
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except Exception:
-                        pass
+            self._cleanup_work_dir(work_dir)
             if self.on_finished:
                 self.on_finished(False, "任务已暂停或取消", "")
             return
@@ -591,6 +706,9 @@ class FileDownloadTask:
             err_detail = f"分块下载未完成: 已接收 {format_size(total_dl)} / 期望 {format_size(total_size)}"
             if chunk_errors:
                 err_detail += f" (原因: {chunk_errors[-1]})"
+            self._cleanup_work_dir(work_dir)
+            if self.on_log:
+                self.on_log("[清理] 未完成的分块文件已从分片缓存目录清除")
             if self.on_finished:
                 self.on_finished(False, err_detail, "")
             return
@@ -598,19 +716,18 @@ class FileDownloadTask:
         # 合并各分块文件
         if self.on_log:
             self.on_log("所有分块接收完毕，正在合并生成目标文件...")
-        with open(self.output_file, "wb") as out_f:
-            for p in part_files:
-                if os.path.exists(p):
-                    with open(p, "rb") as in_f:
-                        while True:
-                            buf = in_f.read(1024 * 1024)
-                            if not buf:
-                                break
-                            out_f.write(buf)
-                    try:
-                        os.remove(p)
-                    except Exception:
-                        pass
+        try:
+            with open(self.output_file, "wb") as out_f:
+                for p in part_files:
+                    if os.path.exists(p):
+                        with open(p, "rb") as in_f:
+                            while True:
+                                buf = in_f.read(1024 * 1024)
+                                if not buf:
+                                    break
+                                out_f.write(buf)
+        finally:
+            self._cleanup_work_dir(work_dir)
 
         final_out = convert_output_to_target_format(
             self.output_file,
@@ -631,8 +748,11 @@ class FileDownloadTask:
         cur_dl = 0
         peak_speed = 0.0
 
-        tmp_out = f"{self.output_file}.tmp"
+        # 临时文件写入分片缓存目录（不占用下载目录），下载完成后才移入下载目录成为成品
+        work_dir = self._work_dir()
+        tmp_out = os.path.join(work_dir, "data.tmp")
         max_retries = 3
+        stream_ok = False  # 是否至少有一次成功建立数据流并写入临时文件
 
         for attempt in range(max_retries):
             if self._is_cancelled or self._is_paused:
@@ -647,23 +767,10 @@ class FileDownloadTask:
 
                 with self.session.get(url, headers=cur_headers, stream=True, timeout=25) as r:
                     if r.status_code in (401, 403, 412):
-                        if self.on_log:
-                            self.on_log(f"遇到 HTTP {r.status_code} 凭证失效，正在跟随浏览器自动刷新 Token/Cookie...")
-                        from .download_stream import refresh_task_credentials
-                        refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
+                        self._handle_rejected_response(r, mark_abnormal=attempt >= max_retries - 2)
                         headers.update(self.task_data.get("headers", {}))
                         cur_headers.update(headers)
                         time.sleep(1.0)
-                        if attempt >= max_retries - 2:
-                            try:
-                                from .server import record_access_abnormality
-                                record_access_abnormality(self.task_data, reason=f"目标站点返回 HTTP {r.status_code} 访问异常或触发人机验证", verification_url=self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url"))
-                                self.task_data["verification_required"] = True
-                                self.task_data["verification_url"] = self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url")
-                                if self.on_log:
-                                    self.on_log("[安全风控告警] 目标站点触发安全风控/人机验证，请在客户端右键点击【去浏览器人机验证】并在浏览器中完成认证")
-                            except Exception:
-                                pass
                         continue
                     if r.status_code not in (200, 206):
                         r.raise_for_status()
@@ -695,6 +802,7 @@ class FileDownloadTask:
 
                                     if self.on_progress:
                                         self.on_progress(pct, spd_str, eta_str, cur_dl, total_size)
+                stream_ok = True
                 break
             except Exception as e:
                 if attempt < max_retries - 1 and not (self._is_cancelled or self._is_paused):
@@ -702,23 +810,25 @@ class FileDownloadTask:
                         self.on_log(f"网络连接中断，第 {attempt + 1} 次尝试自动断点续传: {e}")
                     time.sleep(1.5)
                 else:
-                    if os.path.exists(tmp_out):
-                        try:
-                            os.remove(tmp_out)
-                        except Exception:
-                            pass
+                    self._cleanup_work_dir(work_dir)
                     if self.on_finished:
                         self.on_finished(False, f"下载失败: {e}", "")
                     return
 
         if self._is_cancelled or self._is_paused:
-            if os.path.exists(tmp_out):
-                try:
-                    os.remove(tmp_out)
-                except Exception:
-                    pass
+            self._cleanup_work_dir(work_dir)
             if self.on_finished:
                 self.on_finished(False, "任务已取消或暂停", "")
+            return
+
+        # 重试耗尽仍未拿到任何数据（典型如链接被 CDN 以 403 拒绝）：如实报告状态码，绝不对不存在的临时文件重命名
+        if not stream_ok or not os.path.exists(tmp_out) or os.path.getsize(tmp_out) == 0:
+            empty_file = stream_ok and os.path.exists(tmp_out)
+            self._cleanup_work_dir(work_dir)
+            if self.on_log:
+                self.on_log("[下载失败] 未从目标服务器接收到任何视频数据")
+            if self.on_finished:
+                self.on_finished(False, "下载失败: 目标服务器返回了空文件" if empty_file else self._reject_failure_message(), "")
             return
 
         if os.path.exists(self.output_file):
@@ -726,7 +836,12 @@ class FileDownloadTask:
                 os.remove(self.output_file)
             except Exception:
                 pass
-        os.rename(tmp_out, self.output_file)
+        try:
+            os.rename(tmp_out, self.output_file)
+        except OSError:
+            # 分片缓存目录与下载目录不在同一磁盘时无法直接重命名，改为跨盘移动
+            shutil.move(tmp_out, self.output_file)
+        self._cleanup_work_dir(work_dir)
 
         final_out = convert_output_to_target_format(
             self.output_file,
@@ -739,8 +854,8 @@ class FileDownloadTask:
         if self.on_finished:
             self.on_finished(True, "下载完成", final_out)
 
-    def _download_dual_stream(self, video_url, audio_url, req_headers, save_dir, save_name):
-        """音画分离双流下载与 FFmpeg 极速无损合并封装 (针对 B站 等 DASH 音视频分离平台)"""
+    def _download_dual_stream(self, video_url, audio_url, req_headers, save_dir, save_name, audio_headers=None):
+        """音画分离双流下载与 FFmpeg 极速无损合并封装 (针对 B站 等 DASH 音视频分离平台；audio_headers 可为音轨指定独立请求头)"""
         clean_name = re.sub(r'[\\/*?:"<>|]', '_', save_name).strip()
         if not clean_name:
             clean_name = f"video_{int(time.time())}"
@@ -781,7 +896,7 @@ class FileDownloadTask:
         if self.on_log:
             self.on_log("[音画合一] 正在下载高品质独立音频轨...")
 
-        ok_a = self._download_track(audio_url, req_headers, tmp_audio, 65.0, 85.0, "音频轨")
+        ok_a = self._download_track(audio_url, audio_headers or req_headers, tmp_audio, 65.0, 85.0, "音频轨")
         if not ok_a or self._is_cancelled or self._is_paused:
             if not (self._is_cancelled or self._is_paused) and self.on_finished:
                 self.on_finished(False, "音频轨下载失败", "")
@@ -978,23 +1093,10 @@ class FileDownloadTask:
                     chunk_headers["Range"] = f"bytes={cur_start}-{end_byte}"
                     with self.session.get(url, headers=chunk_headers, stream=True, timeout=25) as r:
                         if r.status_code in (401, 403, 412):
-                            if self.on_log:
-                                self.on_log(f"[分块 {idx}] 遇到 HTTP {r.status_code} 凭证失效，正在跟随浏览器自动刷新 Token/Cookie...")
-                            from .download_stream import refresh_task_credentials
-                            refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
+                            self._handle_rejected_response(r, label=f"[分块 {idx}] ", mark_abnormal=attempt >= max_retries - 2)
                             headers.update(self.task_data.get("headers", {}))
                             chunk_headers.update(headers)
                             time.sleep(1.0)
-                            if attempt >= max_retries - 2:
-                                try:
-                                    from .server import record_access_abnormality
-                                    record_access_abnormality(self.task_data, reason=f"目标站点返回 HTTP {r.status_code} 访问异常或触发人机验证", verification_url=self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url"))
-                                    self.task_data["verification_required"] = True
-                                    self.task_data["verification_url"] = self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url")
-                                    if self.on_log:
-                                        self.on_log("[安全风控告警] 目标站点触发安全风控/人机验证，请在客户端右键点击【去浏览器人机验证】并在浏览器中完成认证")
-                                except Exception:
-                                    pass
                             continue
                         if r.status_code not in (200, 206):
                             r.raise_for_status()
@@ -1063,6 +1165,7 @@ class FileDownloadTask:
         last_dl = 0
         cur_dl = 0
         max_retries = 3
+        stream_ok = False  # 是否至少有一次成功建立数据流并写入临时文件
 
         for attempt in range(max_retries):
             if self._is_cancelled or self._is_paused:
@@ -1077,23 +1180,10 @@ class FileDownloadTask:
 
                 with self.session.get(url, headers=cur_headers, stream=True, timeout=25) as r:
                     if r.status_code in (401, 403, 412):
-                        if self.on_log:
-                            self.on_log(f"遇到 HTTP {r.status_code} 凭证失效，正在跟随浏览器自动刷新 Token/Cookie...")
-                        from .download_stream import refresh_task_credentials
-                        refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
+                        self._handle_rejected_response(r, mark_abnormal=attempt >= max_retries - 2)
                         headers.update(self.task_data.get("headers", {}))
                         cur_headers.update(headers)
                         time.sleep(1.0)
-                        if attempt >= max_retries - 2:
-                            try:
-                                from .server import record_access_abnormality
-                                record_access_abnormality(self.task_data, reason=f"目标站点返回 HTTP {r.status_code} 访问异常或触发人机验证", verification_url=self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url"))
-                                self.task_data["verification_required"] = True
-                                self.task_data["verification_url"] = self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url")
-                                if self.on_log:
-                                    self.on_log("[安全风控告警] 目标站点触发安全风控/人机验证，请在客户端右键点击【去浏览器人机验证】并在浏览器中完成认证")
-                            except Exception:
-                                pass
                         continue
                     if r.status_code not in (200, 206):
                         r.raise_for_status()
@@ -1121,6 +1211,7 @@ class FileDownloadTask:
                                     eta_str = f"{eta_sec // 60:02d}:{eta_sec % 60:02d}"
                                     if self.on_progress:
                                         self.on_progress(mapped_pct, spd_str, eta_str, cur_dl, total_size)
+                stream_ok = True
                 break
             except Exception as e:
                 if attempt < max_retries - 1 and not (self._is_cancelled or self._is_paused):
@@ -1132,6 +1223,15 @@ class FileDownloadTask:
                     return False
 
         if self._is_cancelled or self._is_paused:
+            if os.path.exists(tmp_out):
+                try: os.remove(tmp_out)
+                except Exception: pass
+            return False
+
+        # 重试耗尽仍未拿到任何数据：如实报告原因，绝不对不存在的临时文件重命名
+        if not stream_ok or not os.path.exists(tmp_out) or os.path.getsize(tmp_out) == 0:
+            if self.on_log:
+                self.on_log(f"[{track_name or '轨道'}下载失败] {self._reject_failure_message('未从目标服务器接收到数据')}")
             if os.path.exists(tmp_out):
                 try: os.remove(tmp_out)
                 except Exception: pass

@@ -1538,6 +1538,17 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             "merge_scope": (item.get("mergeScope") or item.get("merge_scope") or "with_existing").strip(),
             "target_folder": target_folder,
         }
+        # 抖音适配字段：视频 ID + 候选直链列表（嗅探到的若是会话签名链，下载阶段据此自动改用普通直链）
+        def _dy_list(v):
+            if isinstance(v, str):
+                v = [v]
+            if not isinstance(v, (list, tuple)):
+                return []
+            return [str(x).strip() for x in v if isinstance(x, str) and x.strip()][:12]
+        _pr = p_res if ('p_res' in locals() and isinstance(p_res, dict)) else {}
+        task_info["aweme_id"] = str(item.get("awemeId") or item.get("aweme_id") or _pr.get("aweme_id") or "").strip()
+        task_info["video_url_list"] = _dy_list(item.get("videoUrlList") or item.get("video_url_list") or _pr.get("url_list"))
+        task_info["audio_url_list"] = _dy_list(item.get("audioUrlList") or item.get("audio_url_list") or _pr.get("audio_url_list"))
         if segments_only:
             task_info["del_after_done"] = False
         elif "keepSegments" in item or "keep_segments" in item:

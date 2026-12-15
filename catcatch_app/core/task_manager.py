@@ -86,7 +86,7 @@ def _cleanup_task_temp_dirs(task_id, save_dir="", save_name=""):
     removed = 0
     tmp_root = get_temp_segments_dir()
     if task_id and os.path.isdir(tmp_root):
-        for prefix in (f".tmp_{task_id}", f".tmp_py_{task_id}", f"dual_{task_id}", f"tmp_{task_id}"):
+        for prefix in (f".tmp_{task_id}", f".tmp_py_{task_id}", f"dual_{task_id}", f"tmp_{task_id}", f"file_{task_id}"):
             p = os.path.join(tmp_root, prefix)
             if os.path.exists(p):
                 try:
@@ -484,6 +484,10 @@ class TaskManager(QObject):
             "auto_merge": bool(task_info.get("auto_merge", True)),
             "merge_scope": (task_info.get("merge_scope") or "with_existing").strip(),
             "target_folder": (task_info.get("target_folder") or "").strip(),
+            # 抖音适配：视频 ID 与候选直链（嗅探到会话签名链时，下载阶段据此自动改用普通直链）
+            "aweme_id": str(task_info.get("aweme_id") or task_info.get("awemeId") or "").strip(),
+            "video_url_list": [str(u).strip() for u in (task_info.get("video_url_list") or []) if isinstance(u, str) and u.strip()][:12],
+            "audio_url_list": [str(u).strip() for u in (task_info.get("audio_url_list") or []) if isinstance(u, str) and u.strip()][:12],
             "status": "error" if is_blob else ("waiting" if auto_start else "paused"),
             "progress": 0.0,
             "speed": "失败" if is_blob else "",

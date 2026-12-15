@@ -646,6 +646,234 @@ def _extract_douyin_streams(item: dict):
     return best_v_url, best_a_url, res_label, dur_sec
 
 
+def _douyin_urls_from_node(node):
+    """递归收集一个 play_addr / url_list 类节点中的全部直链（保持原有顺序，自动 Base64 解码）"""
+    out = []
+    if isinstance(node, str):
+        u = _decode_douyin_url(node)
+        if u:
+            out.append(u)
+    elif isinstance(node, list):
+        for v in node:
+            out.extend(_douyin_urls_from_node(v))
+    elif isinstance(node, dict):
+        for key in ("url_list", "main_url", "backup_url", "backup_url_list", "backup_urls", "urls", "src", "url", "play_url"):
+            if key in node:
+                out.extend(_douyin_urls_from_node(node[key]))
+    seen = set()
+    uniq = []
+    for u in out:
+        if u not in seen:
+            seen.add(u)
+            uniq.append(u)
+    return uniq
+
+
+def _douyin_item_duration(item):
+    video = item.get("video") if isinstance(item.get("video"), dict) else {}
+    raw_dur = item.get("duration") or video.get("duration") or 0
+    try:
+        dur_num = float(raw_dur)
+        return int(dur_num / 1000) if dur_num > 1000 else int(dur_num)
+    except Exception:
+        return 0
+
+
+def _collect_douyin_stream_candidates(item):
+    """
+    收集抖音 aweme item 中全部视频 / 音频直链候选，按画质从高到低排列。
+    返回 (video_cands, audio_cands)，每项为 {"url","width","height","bitrate"}。
+    同一画质的多个 CDN 地址全部保留，供下载阶段逐条探测（会话签名链对下载器不可用）。
+    """
+    v_out, a_out = [], []
+    if not isinstance(item, dict):
+        return v_out, a_out
+    video = item.get("video") if isinstance(item.get("video"), dict) else {}
+
+    def _int(v):
+        try:
+            return int(v or 0)
+        except Exception:
+            return 0
+
+    def add_v(urls, w=0, h=0, br=0, src=0):
+        for u in urls:
+            v_out.append({"url": u, "width": _int(w), "height": _int(h), "bitrate": _int(br), "_src": src})
+
+    def add_a(urls, br=0, src=0):
+        for u in urls:
+            a_out.append({"url": u, "bitrate": _int(br), "_src": src})
+
+    # 1. video_model (DASH 动态音画分离模型，URL 可能为 Base64)
+    vm_raw = video.get("video_model")
+    vm = None
+    if isinstance(vm_raw, dict):
+        vm = vm_raw
+    elif isinstance(vm_raw, str) and vm_raw.strip().startswith("{"):
+        try:
+            vm = json.loads(vm_raw)
+        except Exception:
+            vm = None
+    if isinstance(vm, dict):
+        dyn = vm.get("dynamic_video") if isinstance(vm.get("dynamic_video"), dict) else vm
+        for v_node in (dyn.get("dynamic_video_list") or []):
+            if isinstance(v_node, dict):
+                add_v(
+                    _douyin_urls_from_node(v_node),
+                    v_node.get("vwidth") or v_node.get("width"),
+                    v_node.get("vheight") or v_node.get("height"),
+                    v_node.get("bitrate"),
+                    0,
+                )
+        for a_node in (dyn.get("dynamic_audio_list") or []):
+            if isinstance(a_node, dict):
+                add_a(_douyin_urls_from_node(a_node), a_node.get("bitrate"), 0)
+
+    # 2. bit_rate / bit_rate_audio (多画质列表)
+    for b_node in (video.get("bit_rate") or []):
+        if not isinstance(b_node, dict):
+            continue
+        pa = b_node.get("play_addr") if isinstance(b_node.get("play_addr"), dict) else b_node
+        add_v(
+            _douyin_urls_from_node(pa),
+            pa.get("width") or b_node.get("width"),
+            pa.get("height") or b_node.get("height"),
+            b_node.get("bit_rate"),
+            1,
+        )
+    for a_node in (video.get("bit_rate_audio") or []):
+        if not isinstance(a_node, dict):
+            continue
+        meta = a_node.get("audio_meta") if isinstance(a_node.get("audio_meta"), dict) else a_node
+        urls = _douyin_urls_from_node(meta) or _douyin_urls_from_node(meta.get("play_addr"))
+        add_a(urls, a_node.get("bit_rate") or meta.get("bitrate"), 1)
+
+    # 3. 兜底 play_addr_h264 / play_addr
+    for key, src in (("play_addr_h264", 3), ("play_addr", 2)):
+        pa = video.get(key)
+        if isinstance(pa, dict):
+            add_v(_douyin_urls_from_node(pa), pa.get("width"), pa.get("height"), 0, src)
+
+    def _dedup(lst):
+        seen, out = set(), []
+        for c in lst:
+            if c["url"] in seen:
+                continue
+            seen.add(c["url"])
+            out.append(c)
+        return out
+
+    def _short_side(c):
+        w, h = c["width"], c["height"]
+        return min(w, h) if (w and h) else max(w, h)
+
+    v_out = _dedup(v_out)
+    a_out = _dedup(a_out)
+    # 画质(短边)降序 -> 码率降序 -> 来源优先级(数值小者优先)
+    v_out.sort(key=lambda c: (_short_side(c), c["bitrate"], -c["_src"]), reverse=True)
+    a_out.sort(key=lambda c: (c["bitrate"], -c["_src"]), reverse=True)
+    for c in v_out + a_out:
+        c.pop("_src", None)
+    return v_out, a_out
+
+
+def _fetch_douyin_share_item(aweme_id, session, ua, attempts=3):
+    """
+    请求移动端分享页并提取 aweme 条目（视频 / 图文两种路径）。
+    分享页对新会话的前 1~2 次请求只返回占位页（服务端借此下发 Cookie），带 Cookie 再请求才会内嵌数据，
+    因此在同一会话内重试几次（与安卓端保持 Cookie 的做法一致）。
+    """
+    aweme_id = str(aweme_id or "").strip()
+    if not aweme_id.isdigit():
+        return None
+    headers = {
+        "User-Agent": ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    paths = (f"https://www.iesdouyin.com/share/video/{aweme_id}/", f"https://www.iesdouyin.com/share/note/{aweme_id}/")
+    attempts = max(1, int(attempts or 1))
+    for i in range(attempts):
+        for s_url in paths:
+            try:
+                resp = session.get(s_url, headers=headers, timeout=8)
+                router_data = _extract_json_object(resp.text, "_ROUTER_DATA")
+                found = _find_douyin_item(router_data) if router_data else None
+                if found:
+                    return found
+            except Exception:
+                pass
+        if i < attempts - 1:
+            time.sleep(0.5)
+    return None
+
+
+def _rank_douyin_candidates(cands):
+    """候选按可下载性分级稳定排序（普通直链 > 播放接口 > 会话签名链），同级保持画质顺序"""
+    try:
+        from .douyin_adapter import douyin_url_tier
+        return sorted(cands, key=lambda c: douyin_url_tier(c.get("url")))
+    except Exception:
+        return list(cands)
+
+
+def resolve_douyin_by_aweme_id(aweme_id, session=None, proxy=""):
+    """
+    按抖音视频 ID (aweme_id) 经移动端分享页重新解析出普通直链，供下载阶段的抖音适配兜底调用。
+    返回: {"success", "aweme_id", "title", "video_urls", "audio_urls", "resolution", "duration", "headers", "error"}
+    """
+    aweme_id = str(aweme_id or "").strip()
+    base = {"success": False, "aweme_id": aweme_id, "title": "", "video_urls": [], "audio_urls": [],
+            "resolution": "", "duration": 0, "headers": {}, "error": ""}
+    if not aweme_id.isdigit():
+        base["error"] = "无效的视频 ID"
+        return base
+    own_session = session is None
+    if own_session:
+        session = _build_session(f"https://www.iesdouyin.com/share/video/{aweme_id}/", proxy=proxy)
+    mob_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+    item = None
+    try:
+        item = _fetch_douyin_share_item(aweme_id, session, mob_ua, attempts=3)
+        if item is None:
+            # 兜底：移动端分享接口
+            api_url = f"https://www.iesdouyin.com/web/api/v2/aweme/iteminfo/?item_ids={aweme_id}"
+            api_resp = session.get(api_url, headers={"User-Agent": mob_ua}, timeout=6)
+            if api_resp.status_code == 200 and api_resp.text.strip():
+                item_list = (api_resp.json() or {}).get("item_list") or []
+                item = item_list[0] if item_list else None
+    except Exception as e:
+        base["error"] = f"分享页请求失败: {type(e).__name__}: {e}"
+        return base
+    finally:
+        if own_session:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    if not item:
+        base["error"] = "分享页未返回该视频的数据"
+        return base
+    v_cands, a_cands = _collect_douyin_stream_candidates(item)
+    v_cands = _rank_douyin_candidates(v_cands)
+    a_cands = _rank_douyin_candidates(a_cands)
+    v_urls = [c["url"] for c in v_cands if c["url"]]
+    a_urls = [c["url"] for c in a_cands if c["url"]]
+    height = v_cands[0]["height"] if v_cands else 0
+    base.update({
+        "success": bool(v_urls),
+        "title": re.sub(r'[\r\n\t]+', ' ', (item.get("desc") or "").strip())[:80],
+        "video_urls": v_urls,
+        "audio_urls": a_urls,
+        "resolution": f"{height}P" if height > 0 else "",
+        "duration": _douyin_item_duration(item),
+        "headers": {"User-Agent": mob_ua, "Referer": "https://www.douyin.com/"},
+        "error": "" if v_urls else "分享页数据中不含视频直链",
+    })
+    return base
+
+
 def _extract_douyin_item_from_html(raw_html: str):
     """兼容桌面 SSR (__pace_f / RENDER_DATA / unescaped JSON) 中的 aweme 对象提取"""
     for candidate in (raw_html, urllib.parse.unquote(raw_html)):
@@ -679,6 +907,7 @@ def _parse_douyin(url, session):
         final_url = resp.url
 
         m_vid = re.search(r'/(?:video|note)/(\d+)', final_url) or re.search(r'(?:item_ids|modal_id)=(\d+)', final_url)
+        vid_hint = m_vid.group(1) if m_vid else ""
         html = resp.text
         m_title = re.search(r'<title>([^<]+)</title>', html)
         title = m_title.group(1).replace(" - 抖音", "").strip() if m_title else "抖音视频"
@@ -688,55 +917,60 @@ def _parse_douyin(url, session):
             gallery_res = _extract_douyin_gallery(item_obj, fallback_title, req_ua)
             if gallery_res:
                 return gallery_res
-            v_url, a_url, res_lbl, dur_s = _extract_douyin_streams(item_obj)
-            if not v_url:
+            v_cands, a_cands = _collect_douyin_stream_candidates(item_obj)
+            if not v_cands:
                 return None
             desc = (item_obj.get("desc") or fallback_title or "douyin_video").strip()
-            try:
-                r_cdn = session.get(v_url, headers={"User-Agent": req_ua}, allow_redirects=True, stream=True, timeout=6)
-                if r_cdn.url and r_cdn.url.startswith("http"):
-                    v_url = r_cdn.url
-                r_cdn.close()
-            except Exception:
-                pass
-            if a_url:
+            dy_headers = {"User-Agent": req_ua, "Referer": "https://www.douyin.com/"}
+
+            # 抖音直链分"普通直链"与"会话签名链"两类，后者对下载器一律 403。
+            # 这里按 可下载性分级 > 画质 逐条轻量探测，锁定第一条真正可下载的直链，其余候选一并交给下载阶段兜底。
+            v_ranked = _rank_douyin_candidates(v_cands)
+            a_ranked = _rank_douyin_candidates(a_cands)
+
+            def _pick_downloadable(cands):
+                if not cands:
+                    return "", None, None
                 try:
-                    r_acdn = session.get(a_url, headers={"User-Agent": req_ua}, allow_redirects=True, stream=True, timeout=6)
-                    if r_acdn.url and r_acdn.url.startswith("http"):
-                        a_url = r_acdn.url
-                    r_acdn.close()
+                    from .douyin_adapter import probe_media_url
                 except Exception:
-                    pass
+                    probe_media_url = None
+                if probe_media_url is not None:
+                    for c in cands[:8]:
+                        info = probe_media_url(session, c["url"], dy_headers, timeout=6.0)
+                        if info.get("ok"):
+                            return (info.get("final_url") or c["url"]), info, c
+                return cands[0]["url"], None, cands[0]
+
+            v_url, _v_info, v_pick = _pick_downloadable(v_ranked)
+            a_url, _a_info, a_pick = _pick_downloadable(a_ranked)
+            best_height = int((v_pick or {}).get("height") or 0)
+            res_lbl = f"{best_height}P" if best_height > 0 else "1080P"
             return {
                 "success": True,
                 "title": re.sub(r'[\r\n\t]+', ' ', desc)[:80],
                 "url": v_url,
                 "audio_url": a_url,
                 "media_type": "dual_dash" if a_url else "video",
-                "duration": dur_s,
+                "duration": _douyin_item_duration(item_obj),
                 "resolution": res_lbl,
-                "headers": {"User-Agent": req_ua, "Referer": "https://www.douyin.com/"},
+                "headers": dy_headers,
+                "aweme_id": str(item_obj.get("aweme_id") or item_obj.get("awemeId") or vid_hint or ""),
+                "url_list": [c["url"] for c in v_ranked if c["url"] != v_url][:12],
+                "audio_url_list": [c["url"] for c in a_ranked if c["url"] != a_url][:12],
                 "error": ""
             }
 
         # 引擎 0: 移动端 iesdouyin /share/video/{id}/ 或 /share/note/{id}/ 内嵌 _ROUTER_DATA (绕过桌面 JS 校验，兼顾视频与图文)
         if m_vid:
             vid = m_vid.group(1)
-            share_paths = (
-                [f"https://www.iesdouyin.com/share/note/{vid}/", f"https://www.iesdouyin.com/share/video/{vid}/"]
-                if "/note/" in final_url
-                else [f"https://www.iesdouyin.com/share/video/{vid}/", f"https://www.iesdouyin.com/share/note/{vid}/"]
-            )
-            for s_url in share_paths:
-                try:
-                    share_resp = session.get(s_url, headers={"User-Agent": mob_ua}, timeout=8)
-                    router_data = _extract_json_object(share_resp.text, "_ROUTER_DATA")
-                    item = _find_douyin_item(router_data) if router_data else None
-                    res_dict = _build_dy_result(item, title or f"douyin_{vid}", mob_ua) if item else None
-                    if res_dict:
-                        return res_dict
-                except Exception:
-                    pass
+            try:
+                item = _fetch_douyin_share_item(vid, session, mob_ua, attempts=3)
+                res_dict = _build_dy_result(item, title or f"douyin_{vid}", mob_ua) if item else None
+                if res_dict:
+                    return res_dict
+            except Exception:
+                pass
 
         # 引擎 1: 从网页源码提取完整 aweme JSON（含 __pace_f / RENDER_DATA / 音画分离），再兜底正则提取直链
         html_item = _extract_douyin_item_from_html(html)
