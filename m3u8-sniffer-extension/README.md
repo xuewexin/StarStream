@@ -22,15 +22,11 @@
 
 ## ☕ 赞赏支持作者
 
-<table align="center">
-  <tr>
-    <td align="center" valign="top"><img src="../docs/images/donate_alipay.jpg" width="210" alt="支付宝收款码"></td>
-    <td width="40"></td>
-    <td align="center" valign="top"><img src="../docs/images/donate_wechat.jpg" width="210" alt="微信支付收款码"></td>
-  </tr>
-  <tr>
-    <td align="center"><b>支付宝 (Alipay)</b></td>
-    <td></td>
-    <td align="center"><b>微信支付 (WeChat Pay)</b></td>
-  </tr>
-</table>
+<p align="center">
+  <img src="../docs/images/donate_alipay.jpg" width="210" alt="支付宝收款码">
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="../docs/images/donate_wechat.jpg" width="210" alt="微信支付收款码">
+</p>
+<p align="center">
+  <b>支付宝 (Alipay)</b> &nbsp;&nbsp;&nbsp;&nbsp;·&nbsp;&nbsp;&nbsp;&nbsp; <b>微信支付 (WeChat Pay)</b>
+</p>
