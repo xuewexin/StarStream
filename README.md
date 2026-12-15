@@ -223,14 +223,18 @@ gradle assembleDebug --no-daemon
 
 如果 **StarStream Pro** 为你节省了宝贵时间，欢迎点亮仓库右上角 ⭐ **Star**，或通过支付宝 / 微信扫码请作者喝杯咖啡，持续支持三端免费迭代维护！
 
-<p align="center">
-  <img src="docs/images/donate_alipay.jpg" width="220" alt="支付宝收款码">
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="docs/images/donate_wechat.jpg" width="220" alt="微信支付收款码">
-</p>
-<p align="center">
-  <b>支付宝 (Alipay)</b> &nbsp;·&nbsp; <b>微信支付 (WeChat Pay)</b>
-</p>
+<table align="center">
+  <tr>
+    <td align="center" valign="top"><img src="docs/images/donate_alipay.jpg" width="220" alt="支付宝收款码"></td>
+    <td width="40"></td>
+    <td align="center" valign="top"><img src="docs/images/donate_wechat.jpg" width="220" alt="微信支付收款码"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>支付宝 (Alipay)</b></td>
+    <td></td>
+    <td align="center"><b>微信支付 (WeChat Pay)</b></td>
+  </tr>
+</table>
 
 ---
 

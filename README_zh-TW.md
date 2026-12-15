@@ -122,14 +122,18 @@
 
 如果 **StarStream Pro** 對你有幫助，歡迎為專案點亮 ⭐ **Star**，或透過支付寶 / 微信掃碼讚賞請作者喝杯咖啡！
 
-<p align="center">
-  <img src="docs/images/donate_alipay.jpg" width="220" alt="支付寶收款碼">
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="docs/images/donate_wechat.jpg" width="220" alt="微信支付收款碼">
-</p>
-<p align="center">
-  <b>支付寶 (Alipay)</b> &nbsp;·&nbsp; <b>微信支付 (WeChat Pay)</b>
-</p>
+<table align="center">
+  <tr>
+    <td align="center" valign="top"><img src="docs/images/donate_alipay.jpg" width="220" alt="支付寶收款碼"></td>
+    <td width="40"></td>
+    <td align="center" valign="top"><img src="docs/images/donate_wechat.jpg" width="220" alt="微信支付收款碼"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>支付寶 (Alipay)</b></td>
+    <td></td>
+    <td align="center"><b>微信支付 (WeChat Pay)</b></td>
+  </tr>
+</table>
 
 ---
 

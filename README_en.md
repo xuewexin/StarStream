@@ -139,14 +139,18 @@
 
 If **StarStream Pro** helps your workflow, please consider giving us a ⭐ **Star** or buying the author a coffee via Alipay or WeChat Pay:
 
-<p align="center">
-  <img src="docs/images/donate_alipay.jpg" width="220" alt="Alipay QR">
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="docs/images/donate_wechat.jpg" width="220" alt="WeChat Pay QR">
-</p>
-<p align="center">
-  <b>Alipay</b> &nbsp;·&nbsp; <b>WeChat Pay</b>
-</p>
+<table align="center">
+  <tr>
+    <td align="center" valign="top"><img src="docs/images/donate_alipay.jpg" width="220" alt="Alipay QR"></td>
+    <td width="40"></td>
+    <td align="center" valign="top"><img src="docs/images/donate_wechat.jpg" width="220" alt="WeChat Pay QR"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Alipay</b></td>
+    <td></td>
+    <td align="center"><b>WeChat Pay</b></td>
+  </tr>
+</table>
 
 ---
 
