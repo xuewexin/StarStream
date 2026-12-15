@@ -877,8 +877,8 @@ def refresh_task_credentials(task_data, proxy=None, on_log=None, force=False):
         "sec-ch-ua-platform": '"Windows"'
     }
 
-    # B站等主流平台严格校验 Referer 与 Origin
-    if any(d in url.lower() for d in ["bilivideo.com", "bilibili.com", "hdslb.com"]):
+    # B站等主流平台严格校验 Referer 与 Origin（含 MCDN/PCDN 域名）
+    if any(d in url.lower() for d in ["bilivideo.com", "bilivideo.cn", "bilibili.com", "hdslb.com", "mountaintoys.cn", "szbdyd.com", "/upgcxcode/"]):
         if not ref or not ref.startswith("http"):
             ref = "https://www.bilibili.com/"
         req_headers["Referer"] = ref
@@ -937,28 +937,27 @@ def refresh_task_credentials(task_data, proxy=None, on_log=None, force=False):
         except Exception:
             pass
 
-    # 步骤 2: 重新请求主 M3U8 地址，获取更新后的 CDN 签名 URL 或重定向 Token
-    if url and not is_loopback_url(url):
+    # 步骤 2: 重新请求主 M3U8 地址，获取更新后的 CDN 签名 URL 或重定向 Token（直链 M4S/MP4 仅作 1 字节 Range 探测，绝不拉取整片）
+    if url and not is_loopback_url(url) and (".m3u8" in url.lower() or ".mpd" in url.lower()):
         try:
-            r_url = session.get(url, headers=req_headers, proxies=proxies, timeout=6, allow_redirects=True, stream=True, verify=False)
-            if r_url.url and r_url.url != url:
-                task_data["url"] = r_url.url
-                refreshed_items.append("最新 Token 重定向地址")
-            if r_url.cookies:
-                cookie_dict = r_url.cookies.get_dict()
-                old_cookie_str = headers.get("Cookie", "")
-                old_cookies = {}
-                for part in old_cookie_str.split(";"):
-                    if "=" in part:
-                        k, v = part.strip().split("=", 1)
-                        old_cookies[k.strip()] = v.strip()
-                old_cookies.update(cookie_dict)
-                new_cookie_str = "; ".join(f"{k}={v}" for k, v in old_cookies.items())
-                headers["Cookie"] = new_cookie_str
-                task_data.setdefault("headers", {})["Cookie"] = new_cookie_str
-                if "源站会话 Cookie" not in refreshed_items:
-                    refreshed_items.append("CDN 节点 Cookie")
-            r_url.close()
+            with session.get(url, headers=req_headers, proxies=proxies, timeout=6, allow_redirects=True, stream=True, verify=False) as r_url:
+                if r_url.url and r_url.url != url:
+                    task_data["url"] = r_url.url
+                    refreshed_items.append("最新 Token 重定向地址")
+                if r_url.cookies:
+                    cookie_dict = r_url.cookies.get_dict()
+                    old_cookie_str = headers.get("Cookie", "")
+                    old_cookies = {}
+                    for part in old_cookie_str.split(";"):
+                        if "=" in part:
+                            k, v = part.strip().split("=", 1)
+                            old_cookies[k.strip()] = v.strip()
+                    old_cookies.update(cookie_dict)
+                    new_cookie_str = "; ".join(f"{k}={v}" for k, v in old_cookies.items())
+                    headers["Cookie"] = new_cookie_str
+                    task_data.setdefault("headers", {})["Cookie"] = new_cookie_str
+                    if "源站会话 Cookie" not in refreshed_items:
+                        refreshed_items.append("CDN 节点 Cookie")
         except Exception:
             pass
 
@@ -1008,22 +1007,32 @@ class StreamDownloadTask:
 
     def cancel(self):
         self._is_cancelled = True
-        if self.process:
+        proc = self.process
+        if proc:
             try:
                 if os.name == 'nt':
                     subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(self.process.pid)],
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         creationflags=subprocess.CREATE_NO_WINDOW
                     )
                 else:
-                    self.process.terminate()
+                    proc.terminate()
             except Exception:
                 try:
-                    self.process.kill()
+                    proc.kill()
                 except Exception:
                     pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
 
     def _run(self):
         # 若指定了分片下载区间、要求仅下载分片不合并、补充指定目录或要求转码 MP4，交由原生流媒体引擎精准处理

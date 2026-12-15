@@ -196,6 +196,7 @@ class FileDownloadTask:
         self.output_file = ""
         self.proxy = None
         self.session = None
+        self._active_proc = None
         self._throttle_break_requested = False
 
     def trigger_throttle_break(self):
@@ -221,9 +222,58 @@ class FileDownloadTask:
 
     def cancel(self):
         self._is_cancelled = True
+        proc = getattr(self, "_active_proc", None)
+        if proc is not None:
+            try:
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                else:
+                    proc.kill()
+            except Exception:
+                pass
 
     def pause(self):
+        self.cancel()
         self._is_paused = True
+
+    def _run_cancellable_subprocess(self, cmd, timeout=180):
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=flags,
+        )
+        self._active_proc = proc
+        try:
+            deadline = time.time() + timeout
+            while proc.poll() is None:
+                if self._is_cancelled or self._is_paused:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    proc.wait(timeout=3)
+                    return -1, b"", b"cancelled"
+                if time.time() > deadline:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    proc.wait(timeout=3)
+                    return -1, b"", b"timeout"
+                time.sleep(0.15)
+            out_b, err_b = proc.communicate(timeout=3)
+            return proc.returncode, out_b, err_b
+        finally:
+            if self._active_proc is proc:
+                self._active_proc = None
 
     def _handle_rejected_response(self, r, label="", mark_abnormal=False):
         """
@@ -295,6 +345,13 @@ class FileDownloadTask:
                 self.on_log(f"下载任务异常终止: {e}")
             if self.on_finished:
                 self.on_finished(False, f"下载异常: {e}", "")
+        finally:
+            if self.session is not None:
+                try:
+                    self.session.close()
+                except Exception:
+                    pass
+                self.session = None
 
     def _do_run(self):
         url = self.task_data.get("url")
@@ -331,7 +388,7 @@ class FileDownloadTask:
                 req_headers["Referer"] = ref
             elif any(d in url for d in ["douyinvod.com", "douyin.com", "snssdk.com", "iesdouyin.com"]):
                 req_headers["Referer"] = "https://www.douyin.com/"
-            elif any(d in url for d in ["bilivideo.com", "bilivideo.cn", "hdslb.com"]):
+            elif self._is_bili_url(url):
                 req_headers["Referer"] = "https://www.bilibili.com/"
             elif any(d in url for d in ["kwaicdn.com", "kwai.net"]):
                 req_headers["Referer"] = "https://www.kuaishou.com/"
@@ -397,15 +454,16 @@ class FileDownloadTask:
         self.proxy = proxy
         self.session = get_requests_session(proxy, pool_size=max(64, req_threads * 2))
 
-        # 尝试跟随爬取浏览器同步最新凭证与 Cookie
-        try:
-            from .download_stream import refresh_task_credentials
-            refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
-            # 刷新可能返回的重定向新 URL 或 Cookie
-            url = self.task_data.get("url") or url
-            req_headers.update({k: v for k, v in self.task_data.get("headers", {}).items() if v})
-        except Exception:
-            pass
+        # 尝试跟随爬取浏览器同步最新凭证与 Cookie（B站双流优先使用稳定 CDN 节点，避免同步整页阻塞）
+        audio_url_pre = (self.task_data.get("audio_url") or self.task_data.get("audioUrl") or "").strip()
+        if not (audio_url_pre and (self._is_bili_url(url) or self._is_bili_url(audio_url_pre))):
+            try:
+                from .download_stream import refresh_task_credentials
+                refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
+                url = self.task_data.get("url") or url
+                req_headers.update({k: v for k, v in self.task_data.get("headers", {}).items() if v})
+            except Exception:
+                pass
 
         # 检查是否为 DASH / 音画分离双流任务 (B站 / 抖音 / 通用音画合并)
         audio_url = (self.task_data.get("audio_url") or self.task_data.get("audioUrl") or "").strip()
@@ -641,7 +699,7 @@ class FileDownloadTask:
                 try:
                     chunk_headers = dict(headers)
                     chunk_headers["Range"] = f"bytes={cur_start}-{end_byte}"
-                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=25) as r:
+                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=(8, 18)) as r:
                         if r.status_code in (401, 403, 412):
                             self._handle_rejected_response(r, label=f"[分块 {idx}] ", mark_abnormal=attempt >= max_retries - 2)
                             headers.update(self.task_data.get("headers", {}))
@@ -765,7 +823,7 @@ class FileDownloadTask:
                     cur_headers["Range"] = f"bytes={cur_dl}-"
                     mode = "ab"
 
-                with self.session.get(url, headers=cur_headers, stream=True, timeout=25) as r:
+                with self.session.get(url, headers=cur_headers, stream=True, timeout=(8, 20)) as r:
                     if r.status_code in (401, 403, 412):
                         self._handle_rejected_response(r, mark_abnormal=attempt >= max_retries - 2)
                         headers.update(self.task_data.get("headers", {}))
@@ -854,8 +912,33 @@ class FileDownloadTask:
         if self.on_finished:
             self.on_finished(True, "下载完成", final_out)
 
+    @staticmethod
+    def _is_bili_url(u):
+        if not u:
+            return False
+        low = str(u).lower()
+        return any(d in low for d in [
+            "bilivideo.com", "bilivideo.cn", "bilibili.com", "hdslb.com",
+            "mountaintoys.cn", "szbdyd.com", "/upgcxcode/", "gen=playurlv3"
+        ])
+
+    @staticmethod
+    def _rank_bili_track_urls(urls):
+        uniq = []
+        for u in urls:
+            s = (u or "").strip()
+            if s and s not in uniq:
+                uniq.append(s)
+        def _tier(u_s):
+            low = u_s.lower()
+            is_pcdn = ("mcdn" in low or "mountaintoys.cn" in low or "szbdyd.com" in low or re.search(r":\d{4,5}/", low) is not None)
+            is_upos = ("upos-" in low or "bilivideo.com" in low) and not is_pcdn
+            return (0 if is_upos else (2 if is_pcdn else 1))
+        uniq.sort(key=_tier)
+        return uniq
+
     def _download_dual_stream(self, video_url, audio_url, req_headers, save_dir, save_name, audio_headers=None):
-        """音画分离双流下载与 FFmpeg 极速无损合并封装 (针对 B站 等 DASH 音视频分离平台；audio_headers 可为音轨指定独立请求头)"""
+        """音画分离双流下载与 FFmpeg 极速无损合并封装 (针对 B站 等 DASH 音视频分离平台；支持候选节点与重解析容灾)"""
         clean_name = re.sub(r'[\\/*?:"<>|]', '_', save_name).strip()
         if not clean_name:
             clean_name = f"video_{int(time.time())}"
@@ -876,17 +959,70 @@ class FileDownloadTask:
             self.on_log(f"[音画合一] 视频轨: {video_url[:80]}...")
             self.on_log(f"[音画合一] 音频轨: {audio_url[:80]}...")
 
-        # 针对 B站 等平台的防盗链和跨域标头校验
-        if any(d in video_url or d in audio_url for d in ["bilivideo.com", "bilivideo.cn", "bilibili.com", "hdslb.com"]):
+        # 针对 B站 等平台的防盗链和跨域标头校验（涵盖 MCDN/PCDN 域名）
+        is_bili_task = self._is_bili_url(video_url) or self._is_bili_url(audio_url) or self._is_bili_url(self.task_data.get("pageUrl"))
+        if is_bili_task:
             ref = self.task_data.get("referer") or self.task_data.get("pageUrl") or "https://www.bilibili.com/"
-            req_headers["Referer"] = ref
+            req_headers["Referer"] = ref if ref.startswith("http") else "https://www.bilibili.com/"
             req_headers["Origin"] = "https://www.bilibili.com"
+            if self.proxy and (should_bypass_proxy(video_url) or should_bypass_proxy(audio_url)):
+                self.proxy = None
+                try:
+                    self.session.close()
+                except Exception:
+                    pass
+                self.session = get_requests_session(None)
+
+        v_cands = [video_url] + list(self.task_data.get("video_url_list") or [])
+        a_cands = [audio_url] + list(self.task_data.get("audio_url_list") or [])
+        if is_bili_task:
+            v_cands = self._rank_bili_track_urls(v_cands)
+            a_cands = self._rank_bili_track_urls(a_cands)
+        else:
+            v_cands = list(dict.fromkeys([u.strip() for u in v_cands if u and u.strip()]))
+            a_cands = list(dict.fromkeys([u.strip() for u in a_cands if u and u.strip()]))
+
+        def _try_bili_reparse():
+            page_u = (self.task_data.get("pageUrl") or self.task_data.get("referer") or "").strip()
+            if not is_bili_task or not page_u.startswith("http") or "bilibili.com" not in page_u.lower():
+                return None
+            try:
+                from .video_parser import parse_video_url
+                if self.on_log:
+                    self.on_log("[B站自愈] 当前 MCDN/PCDN 节点不可用，正在从 B站页面自动重新解析高稳 UPOS CDN 镜像地址...")
+                pr = parse_video_url(page_u, proxy=None)
+                if pr and pr.get("success") and pr.get("url"):
+                    return pr
+            except Exception as ex_rp:
+                if self.on_log:
+                    self.on_log(f"[B站自愈] 重解析失败: {ex_rp}")
+            return None
 
         # 1. 下载视频轨 (0% -> 65%)
         if self.on_log:
             self.on_log("[音画合一] 正在高速下载 1080P/高清独立视频轨...")
 
-        ok_v = self._download_track(video_url, req_headers, tmp_video, 0.0, 65.0, "视频轨")
+        ok_v = False
+        for idx_c, v_cand in enumerate(v_cands):
+            if self._is_cancelled or self._is_paused:
+                return
+            if idx_c > 0 and self.on_log:
+                self.on_log(f"[音画合一] 切换备用视频轨节点 ({idx_c + 1}/{len(v_cands)})...")
+            if self._download_track(v_cand, req_headers, tmp_video, 0.0, 65.0, "视频轨"):
+                ok_v = True
+                break
+        if not ok_v and not (self._is_cancelled or self._is_paused):
+            refreshed = _try_bili_reparse()
+            if refreshed:
+                for rv in (refreshed.get("video_url_list") or [refreshed.get("url")]):
+                    if rv and self._download_track(rv, req_headers, tmp_video, 0.0, 65.0, "视频轨"):
+                        ok_v = True
+                        break
+                if refreshed.get("audio_url") and ok_v:
+                    for ra in reversed(refreshed.get("audio_url_list") or [refreshed.get("audio_url")]):
+                        if ra and ra not in a_cands:
+                            a_cands.insert(0, ra)
+
         if not ok_v or self._is_cancelled or self._is_paused:
             if not (self._is_cancelled or self._is_paused) and self.on_finished:
                 self.on_finished(False, "视频轨下载失败", "")
@@ -896,7 +1032,24 @@ class FileDownloadTask:
         if self.on_log:
             self.on_log("[音画合一] 正在下载高品质独立音频轨...")
 
-        ok_a = self._download_track(audio_url, audio_headers or req_headers, tmp_audio, 65.0, 85.0, "音频轨")
+        ok_a = False
+        a_hdrs = audio_headers or req_headers
+        for idx_c, a_cand in enumerate(a_cands):
+            if self._is_cancelled or self._is_paused:
+                return
+            if idx_c > 0 and self.on_log:
+                self.on_log(f"[音画合一] 切换备用音频轨节点 ({idx_c + 1}/{len(a_cands)})...")
+            if self._download_track(a_cand, a_hdrs, tmp_audio, 65.0, 85.0, "音频轨"):
+                ok_a = True
+                break
+        if not ok_a and not (self._is_cancelled or self._is_paused):
+            refreshed = _try_bili_reparse()
+            if refreshed:
+                for ra in (refreshed.get("audio_url_list") or ([refreshed.get("audio_url")] if refreshed.get("audio_url") else [])):
+                    if ra and self._download_track(ra, a_hdrs, tmp_audio, 65.0, 85.0, "音频轨"):
+                        ok_a = True
+                        break
+
         if not ok_a or self._is_cancelled or self._is_paused:
             if not (self._is_cancelled or self._is_paused) and self.on_finished:
                 self.on_finished(False, "音频轨下载失败", "")
@@ -970,9 +1123,11 @@ class FileDownloadTask:
             ]
         )
         try:
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=120)
+            rc, _out_b, err_b = self._run_cancellable_subprocess(cmd, timeout=120)
             # 若无损 copy 混流受阻（例如部分音轨编码非 AAC，无法以 copy 形式装入 MP4），自动降级为 AAC 极速转码混流
-            if res.returncode != 0 or not os.path.exists(final_mp4) or os.path.getsize(final_mp4) == 0:
+            if rc != 0 or not os.path.exists(final_mp4) or os.path.getsize(final_mp4) == 0:
+                if self._is_cancelled or self._is_paused:
+                    return
                 if self.on_log:
                     self.on_log("[音画合一] 无损直接混流受限，正在自动降级转码为 AAC 高清音轨混流...")
                 fallback_cmd = [
@@ -987,9 +1142,9 @@ class FileDownloadTask:
                     "-movflags", "+faststart",
                     final_mp4
                 ]
-                res = subprocess.run(fallback_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=180)
+                rc, _out_b, err_b = self._run_cancellable_subprocess(fallback_cmd, timeout=180)
 
-            if res.returncode == 0 and os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 0:
+            if rc == 0 and os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 0:
                 if self.task_data.get("del_after_done", config.get("del_tmp_files", True)):
                     try:
                         import shutil
@@ -1005,7 +1160,14 @@ class FileDownloadTask:
                 if self.on_finished:
                     self.on_finished(True, "下载完成", final_mp4)
             else:
-                err_text = res.stderr.decode("utf-8", errors="ignore")[:300]
+                if self._is_cancelled or self._is_paused:
+                    try:
+                        if os.path.exists(final_mp4):
+                            os.remove(final_mp4)
+                    except Exception:
+                        pass
+                    return
+                err_text = (err_b or b"").decode("utf-8", errors="ignore")[:300]
                 if self.on_finished:
                     self.on_finished(False, f"FFmpeg 封装失败: {err_text}", "")
         except Exception as e:
@@ -1048,9 +1210,13 @@ class FileDownloadTask:
 
         thread_num = int(self.task_data.get("thread_count", config.get("max_threads_per_task", 8)))
         if accept_ranges and content_length > 2 * 1024 * 1024 and thread_num > 1:
-            return self._download_chunked_track(track_url, headers, out_path, content_length, thread_num, prog_start, prog_end, track_name)
-        else:
-            return self._download_single_stream_track(track_url, headers, out_path, content_length, prog_start, prog_end, track_name)
+            if self._download_chunked_track(track_url, headers, out_path, content_length, thread_num, prog_start, prog_end, track_name):
+                return True
+            if self._is_cancelled or self._is_paused:
+                return False
+            if self.on_log:
+                self.on_log(f"[{track_name or '轨道'}] 多分块下载未完成，自动切换为单流稳定续传...")
+        return self._download_single_stream_track(track_url, headers, out_path, content_length, prog_start, prog_end, track_name)
 
     def _download_chunked_track(self, url, headers, out_path, total_size, num_threads, prog_start, prog_end, track_name):
         """多线程分块下载音视频单轨"""
@@ -1091,7 +1257,7 @@ class FileDownloadTask:
                 try:
                     chunk_headers = dict(headers)
                     chunk_headers["Range"] = f"bytes={cur_start}-{end_byte}"
-                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=25) as r:
+                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=(8, 18)) as r:
                         if r.status_code in (401, 403, 412):
                             self._handle_rejected_response(r, label=f"[分块 {idx}] ", mark_abnormal=attempt >= max_retries - 2)
                             headers.update(self.task_data.get("headers", {}))
@@ -1144,6 +1310,12 @@ class FileDownloadTask:
             return False
 
         if sum(downloaded_bytes) < total_size:
+            for p in part_files:
+                if os.path.exists(p):
+                    try: os.remove(p)
+                    except Exception: pass
+            if chunk_errors and self.on_log:
+                self.on_log(f"[{track_name or '轨道'}分块告警] 部分分块失败 ({chunk_errors[-1]})")
             return False
 
         with open(out_path, "wb") as out_f:
@@ -1178,7 +1350,7 @@ class FileDownloadTask:
                     cur_headers["Range"] = f"bytes={cur_dl}-"
                     mode = "ab"
 
-                with self.session.get(url, headers=cur_headers, stream=True, timeout=25) as r:
+                with self.session.get(url, headers=cur_headers, stream=True, timeout=(8, 20)) as r:
                     if r.status_code in (401, 403, 412):
                         self._handle_rejected_response(r, mark_abnormal=attempt >= max_retries - 2)
                         headers.update(self.task_data.get("headers", {}))

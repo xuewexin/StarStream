@@ -36,6 +36,7 @@
   let selectedIds = new Set();
   let clientOnline = false;
   let clientPort = 18910;
+  let currentMinSizeKB = 0;
   let activeHls = null;
   let currentPreviewItem = null;
   const PREVIEW_RULE_ID = 20001;
@@ -1720,11 +1721,12 @@
     const res = await chrome.storage.local.get('settings');
     const settings = res.settings || {};
     clientPort = settings.serverPort || 18910;
+    currentMinSizeKB = parseInt(settings.minSizeKB, 10) || 0;
     document.getElementById('settingPort').value = clientPort;
     document.getElementById('settingFilterFragments').checked = settings.filterFragments !== false;
     document.getElementById('settingAutoPurge').checked = settings.onlyLiveTabs !== false;
     document.getElementById('settingAutoPush').checked = !!settings.autoPush;
-    document.getElementById('settingMinSize').value = settings.minSizeKB || 0;
+    document.getElementById('settingMinSize').value = currentMinSizeKB;
   }
 
   async function saveSettings() {
@@ -1735,6 +1737,7 @@
     const minSizeKB = parseInt(document.getElementById('settingMinSize').value, 10) || 0;
 
     clientPort = port;
+    currentMinSizeKB = minSizeKB;
     const settings = {
       serverPort: port,
       filterFragments,
@@ -1868,11 +1871,37 @@
     return 0;
   }
 
+  function buildPairedAudioSet(list) {
+    const s = new Set();
+    (list || []).forEach((it) => {
+      if (it && it.audioUrl && it.mediaType !== 'audio') {
+        s.add(String(it.tabId || '') + '|' + it.audioUrl);
+        if (Array.isArray(it.audioUrlList)) {
+          it.audioUrlList.forEach((au) => {
+            if (au) s.add(String(it.tabId || '') + '|' + au);
+          });
+        }
+      }
+    });
+    return s;
+  }
+
+  function isNoiseOrCollapsedItem(item, pairedAudioSet, isFilterAds) {
+    if (!item || !item.url) return true;
+    if (isExcludedByExtPrefs(item)) return true;
+    if (isFilterAds && item.isAd && !item.isMaster) return true;
+    if (item.isChildVariant) return true;
+    if (item.mediaType === 'other' && !item.audioUrl) return true;
+    if (item.mediaType === 'audio' && pairedAudioSet && pairedAudioSet.has(String(item.tabId || '') + '|' + item.url)) return true;
+    if (currentMinSizeKB > 0 && item.contentLength > 0 && item.contentLength < currentMinSizeKB * 1024 && item.mediaType !== 'm3u8' && item.mediaType !== 'mpd') return true;
+    return false;
+  }
+
   function getFilteredMedia() {
     const isFilterAds = document.getElementById('filterAdsCheckbox').checked;
+    const pairedAudioSet = buildPairedAudioSet(mediaList);
     const filtered = mediaList.filter((item) => {
-      if (isExcludedByExtPrefs(item)) return false;
-      if (isFilterAds && item.isAd && !item.isMaster) {
+      if (isNoiseOrCollapsedItem(item, pairedAudioSet, isFilterAds)) {
         return false;
       }
       if (currentScope === 'current') {
@@ -1938,8 +1967,9 @@
 
   function updateCategoryCounts() {
     const isFilterAds = document.getElementById('filterAdsCheckbox').checked;
+    const pairedAudioSet = buildPairedAudioSet(mediaList);
     const scopedList = mediaList.filter((item) => {
-      if (isFilterAds && item.isAd && !item.isMaster) return false;
+      if (isNoiseOrCollapsedItem(item, pairedAudioSet, isFilterAds)) return false;
       if (currentScope === 'current') {
         const matchTab = currentActiveTabId >= 0 && item.tabId === currentActiveTabId;
         const matchUrl = currentActiveTabUrl && item.pageUrl && item.pageUrl === currentActiveTabUrl;

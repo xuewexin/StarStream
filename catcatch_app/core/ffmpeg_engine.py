@@ -105,13 +105,16 @@ def probe_media_info(file_path):
         return info
 
     try:
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         proc = subprocess.run(
             [ffmpeg_exe, "-hide_banner", "-i", file_path],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="ignore",
+            creationflags=creationflags,
             timeout=10
         )
         output = proc.stderr

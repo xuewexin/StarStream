@@ -10,7 +10,30 @@
   const MEDIA_REGEX = /\.(m3u8|mpd|mp4|webm|flv|f4v|mkv|avi|mov|wmv|mp3|m4a|aac|wav|ogg|flac|opus)(\?|#|$)/i;
   const SHORT_VIDEO_CDN_REGEX = /(douyinvod\.com|bytevcloudvod\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play|bilivideo\.(com|cn)\/.*?\.(m4s|mp4|flv)|googlevideo\.com\/videoplayback)/i;
   const STREAM_KEYWORD_REGEX = /((\.m3u8|\.mpd|\.flv|\.mp4|\.m4s|\/playlist\.m3u8|\/master\.m3u8)([\?&#\/]|$))/i;
-  const NOISE_MEDIA_URL_REGEX = /(\.(jpg|jpeg|png|webp|avif|gif|svg|ico|css|js|jsx|ts|tsx|json|xml|html|htm|php|asp|woff2?|ttf|eot|wasm|vtt|srt|ass)(\?|#|$))|(\/(manifest\.json|avatar|favicon|sprite|bvc_preview|storyboard|thumb(?:nail)?)\b)/i;
+  const NOISE_MEDIA_URL_REGEX = /(\.(jpg|jpeg|png|webp|avif|gif|svg|ico|css|js|jsx|ts|tsx|json|xml|html|htm|php|asp|woff2?|ttf|eot|otf|wasm|vtt|srt|ass)(\?|#|$))|(\/(manifest\.json|bvc_preview|preview[-_]?(?:video|clip|img)?|thumb(?:nail)?s?|storyboard|sprite|poster|avatar|emoji|sticker|loading|hover[-_]?(?:video|preview)?|teaser|watermark|promo|banner[-_]?video|telemetry|analytics|beacon|metrics|tracking|heartbeat|logview|report)\b)|([-_.](?:thumb|preview|poster|sprite)\.(?:mp4|webm|m4s)(\?|#|$)|\.gif\.mp4(\?|#|$))/i;
+  const AD_HOST_OR_PATH_REGEX = /(?:^|\/\/|\.)(googleads|doubleclick|popads|jads\.co|juicyads\.com|exosrv\.com|exoclick\.com|91selfie\.com|xo4ivo\.com|1rrl4h\.com|l5ass3\.com)(?:\/|:|$)|(?:\/|\b)(preroll|midroll|postroll|vpaid|adjump|ad_video|video_ad)(?:\/|\.|\?|$)/i;
+
+  function isDecorativeOrPreviewMediaEl(el) {
+    try {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = (el.tagName || '').toLowerCase();
+      if (tag !== 'video' && tag !== 'audio') return false;
+      if (tag === 'video') {
+        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+        if (rect && rect.width > 0 && rect.height > 0 && (rect.width < 120 || rect.height < 80)) {
+          return true;
+        }
+        if (el.loop && el.muted && (!Number.isFinite(el.duration) || el.duration < 8)) {
+          return true;
+        }
+        const cls = `${el.className || ''} ${el.id || ''} ${el.parentElement ? (el.parentElement.className || '') : ''}`;
+        if (el.muted && el.paused && /(?:^|[\s_-])(ad|ads|banner|promo|thumb|preview|poster|hover|avatar|cover)(?:$|[\s_-])/i.test(cls)) {
+          return true;
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
 
   function isDouyinSite() {
     try {
@@ -281,7 +304,10 @@
     if (isFragment(url) || isLikelyNoiseUrl(url)) {
       return;
     }
-    if (/(?:^|\/\/|\.)(jads\.co|juicyads\.com|exosrv\.com|exoclick\.com|91selfie\.com|xo4ivo\.com|1rrl4h\.com|l5ass3\.com)(?:\/|:|$)/i.test(url)) {
+    if (AD_HOST_OR_PATH_REGEX.test(url)) {
+      return;
+    }
+    if (!data.isActivePlay && isDecorativeOrPreviewMediaEl(data._mediaEl)) {
       return;
     }
 
@@ -1389,14 +1415,6 @@
       reqUrl = input.url;
     }
 
-    if (reqUrl && !isDouyinSite() && MEDIA_REGEX.test(reqUrl) && !isLikelyNoiseUrl(reqUrl) && !isFragment(reqUrl) && !reqUrl.startsWith('blob:')) {
-      notifyMedia({
-        url: reqUrl,
-        mediaType: guessMediaType(reqUrl),
-        sourceType: 'fetch_url'
-      });
-    }
-
     const p = origFetch.apply(this, arguments);
     p.then((res) => {
       try {
@@ -1450,10 +1468,11 @@
             if (matches) {
               const seenApi = new Set();
               for (const rawU of matches) {
-                if (seenApi.has(rawU) || isFragment(rawU) || isLikelyNoiseUrl(rawU) || seenApi.size >= 4) continue;
-                seenApi.add(rawU);
+                if (seenApi.has(rawU) || isFragment(rawU) || isLikelyNoiseUrl(rawU) || AD_HOST_OR_PATH_REGEX.test(rawU) || seenApi.size >= 2) continue;
                 const idx = norm.indexOf(rawU);
                 const near = norm.slice(Math.max(0, idx - 320), Math.min(norm.length, idx + 320));
+                if (/["'](?:recommend|related|guess|hot_list|ad_list|banner|thumb|preview|poster|avatar)["']/i.test(near)) continue;
+                seenApi.add(rawU);
                 const tm = near.match(/["'](?:title|video_title|vod_name|name|desc)["']\s*:\s*["']([^"'\\]{2,100})["']/i);
                 const nearTitle = tm ? cleanFeedTitle(tm[1]) : '';
                 notifyMedia({
@@ -1505,19 +1524,10 @@
     return p;
   };
 
-  // 5. Hook XMLHttpRequest (全量 XHR 监听与 Magic Header 分析)
+  // 5. Hook XMLHttpRequest (全量 XHR 响应与 Magic Header 分析；仅在确认响应成功后再收集，避免失败/预取噪声)
   const origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url) {
     this.__catcatch_url = url;
-    try {
-      if (url && typeof url === 'string' && !isDouyinSite() && MEDIA_REGEX.test(url) && !isLikelyNoiseUrl(url) && !isFragment(url) && !url.startsWith('blob:')) {
-        notifyMedia({
-          url: url,
-          mediaType: guessMediaType(url),
-          sourceType: 'xhr_url'
-        });
-      }
-    } catch (e) {}
     return origOpen.apply(this, arguments);
   };
 
@@ -1635,6 +1645,17 @@
     if (hookTries > 25) clearInterval(hookTimer);
   }, 400);
 
+  function rankBiliStreamUrls(urls) {
+    const uniq = Array.from(new Set((urls || []).filter((u) => typeof u === 'string' && u.trim()).map((u) => u.trim())));
+    const tier = (u) => {
+      const low = u.toLowerCase();
+      const isPcdn = /mcdn|mountaintoys\.cn|szbdyd\.com|:\d{4,5}\//.test(low);
+      const isUpos = (/upos-|bilivideo\.com/.test(low)) && !isPcdn;
+      return isUpos ? 0 : (isPcdn ? 2 : 1);
+    };
+    return uniq.sort((a, b) => tier(a) - tier(b));
+  }
+
   // 7. B站原生 DASH 音画双轨实时深度解析与自动配对
   function checkBilibiliPlayInfo() {
     try {
@@ -1646,12 +1667,24 @@
         if (videos.length > 0) {
           const bestVideo = videos.reduce((prev, curr) => ((curr.id || 0) > (prev.id || 0) ? curr : prev), videos[0]);
           const bestAudio = audios.length > 0 ? audios.reduce((prev, curr) => ((curr.id || 0) > (prev.id || 0) ? curr : prev), audios[0]) : null;
-          const vUrl = bestVideo.baseUrl || bestVideo.base_url || (bestVideo.backupUrl && bestVideo.backupUrl[0]) || '';
-          const aUrl = bestAudio ? (bestAudio.baseUrl || bestAudio.base_url || (bestAudio.backupUrl && bestAudio.backupUrl[0]) || '') : '';
+          const vList = rankBiliStreamUrls([
+            bestVideo.baseUrl, bestVideo.base_url,
+            ...(Array.isArray(bestVideo.backupUrl) ? bestVideo.backupUrl : []),
+            ...(Array.isArray(bestVideo.backup_url) ? bestVideo.backup_url : [])
+          ]);
+          const aList = bestAudio ? rankBiliStreamUrls([
+            bestAudio.baseUrl, bestAudio.base_url,
+            ...(Array.isArray(bestAudio.backupUrl) ? bestAudio.backupUrl : []),
+            ...(Array.isArray(bestAudio.backup_url) ? bestAudio.backup_url : [])
+          ]) : [];
+          const vUrl = vList[0] || '';
+          const aUrl = aList[0] || '';
           if (vUrl) {
             notifyMedia({
               url: vUrl,
               audioUrl: aUrl,
+              videoUrlList: vList.slice(0, 10),
+              audioUrlList: aList.slice(0, 10),
               title: document.title || 'B站高清视频',
               mediaType: 'bili_dash',
               sourceType: 'bili_playinfo'
@@ -1694,7 +1727,9 @@
         for (let i = 0; i < resources.length; i++) {
           const entry = resources[i];
           const u = entry.name;
-          if (!u || u.startsWith('blob:') || isFragment(u) || isLikelyNoiseUrl(u)) continue;
+          if (!u || u.startsWith('blob:') || isFragment(u) || isLikelyNoiseUrl(u) || AD_HOST_OR_PATH_REGEX.test(u)) continue;
+          const sz = Number(entry.encodedBodySize || entry.transferSize || 0);
+          if (sz > 0 && sz < 80 * 1024 && !PLAYLIST_REGEX.test(u) && !isBiliDashUrl(u)) continue;
           const isExplicitMedia = MEDIA_REGEX.test(u) || PLAYLIST_REGEX.test(u) || isBiliDashUrl(u);
           const isRealVideoEntry = (entry.initiatorType === 'video' || entry.initiatorType === 'audio') && SHORT_VIDEO_CDN_REGEX.test(u);
           if (isExplicitMedia || isRealVideoEntry) {
@@ -1714,6 +1749,7 @@
         const tag = (el.tagName || '').toLowerCase();
         const ownerMedia = tag === 'source' ? (el.closest('video, audio') || el) : el;
         if (isDouyinSite() && !isDouyinActiveMediaEl(ownerMedia)) return;
+        if (isDecorativeOrPreviewMediaEl(ownerMedia)) return;
         const candidates = [
           el.currentSrc,
           el.src,
@@ -1726,8 +1762,8 @@
         candidates.forEach((rawSrc) => {
           let src = String(rawSrc).trim();
           if (src.startsWith('//')) src = window.location.protocol + src;
-          if (!src || src.startsWith('blob:') || src.startsWith('data:') || isFragment(src)) return;
-          if (tag === 'video' || tag === 'audio' || tag === 'source' || MEDIA_REGEX.test(src) || PLAYLIST_REGEX.test(src) || SHORT_VIDEO_CDN_REGEX.test(src) || STREAM_KEYWORD_REGEX.test(src)) {
+          if (!src || src.startsWith('blob:') || src.startsWith('data:') || isFragment(src) || isLikelyNoiseUrl(src) || AD_HOST_OR_PATH_REGEX.test(src)) return;
+          if (MEDIA_REGEX.test(src) || PLAYLIST_REGEX.test(src) || SHORT_VIDEO_CDN_REGEX.test(src)) {
             notifyMedia({
               url: src,
               mediaType: tag === 'audio' ? 'audio' : (PLAYLIST_REGEX.test(src) ? 'm3u8' : 'video'),
@@ -1779,7 +1815,8 @@
       for (const sc of scripts) {
         let txt = sc.textContent || '';
         if (!txt || txt.length > 300000) continue;
-        // 尝试还原 URI 编码片段（常见于 91porn 等页面的 <source> / strencode2 文本）
+        if (!/(player|dplayer|artplayer|xgplayer|ckplayer|jwplayer|hls|source|strencode|vod_url|playurl|m3u8|videojs)/i.test(txt)) continue;
+        // 尝试还原 URI 编码片段（常见于播放器页面的 <source> / strencode2 文本）
         if (txt.includes('%3C') || txt.includes('%3c') || txt.includes('http%3A') || txt.includes('http%3a')) {
           try { txt += '\n' + decodeURIComponent(txt); } catch (e) {}
         }
@@ -1788,10 +1825,11 @@
         if (urls) {
           const seenSc = new Set();
           for (const rawU of urls) {
-            if (seenSc.has(rawU) || isFragment(rawU) || isLikelyNoiseUrl(rawU) || seenSc.size >= 4) continue;
-            seenSc.add(rawU);
+            if (seenSc.has(rawU) || isFragment(rawU) || isLikelyNoiseUrl(rawU) || AD_HOST_OR_PATH_REGEX.test(rawU) || seenSc.size >= 2) continue;
             const idx = norm.indexOf(rawU);
             const near = norm.slice(Math.max(0, idx - 320), Math.min(norm.length, idx + 320));
+            if (/["'](?:recommend|related|guess|hot_list|ad_list|banner|thumb|preview|poster|avatar)["']/i.test(near)) continue;
+            seenSc.add(rawU);
             const tm = near.match(/["'](?:title|video_title|vod_name|name)["']\s*:\s*["']([^"'\\]{2,100})["']/i);
             const nearT = tm ? cleanFeedTitle(tm[1]) : '';
             notifyMedia({

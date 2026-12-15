@@ -60,11 +60,30 @@ from catcatch_app.core.i18n import (
 
 class BuiltInPreviewDialog(QDialog):
     """内置媒体预览播放器（支持 0.25x~16.0x 倍速与音量调节/最高 800 倍音频增益）"""
+    _open_instances = []
+
+    @classmethod
+    def release_locks_for_path(cls, target_path=None):
+        """释放正在预览目标路径（或全部）的内置播放器文件句柄"""
+        norm_target = os.path.abspath(target_path).lower() if target_path else ""
+        for dlg in list(cls._open_instances):
+            try:
+                cur_orig = os.path.abspath(getattr(dlg, "orig_video_path", "") or "").lower()
+                cur_vid = os.path.abspath(getattr(dlg, "video_path", "") or "").lower()
+                if not norm_target or norm_target in (cur_orig, cur_vid):
+                    dlg._release_media()
+                    if dlg.isVisible():
+                        dlg.reject()
+            except Exception:
+                pass
+
     def __init__(self, video_path: str, title: str = "媒体预览", parent=None):
         super().__init__(parent)
         self.orig_video_path = video_path
         self.video_path = video_path
         self._boost_tmp_files = []
+        self._media_released = False
+        BuiltInPreviewDialog._open_instances.append(self)
         self.setWindowTitle(f"内置预览 - {title}")
         self.resize(900, 580)
         self._dragging = False
@@ -243,19 +262,29 @@ class BuiltInPreviewDialog(QDialog):
             pass
 
     def _release_media(self):
-        """彻底释放播放器占用的文件句柄（仅 stop() 不会释放媒体源，Windows 下会让已下载的文件一直无法删除/移动）"""
-        try:
-            self.player.stop()
-        except Exception:
-            pass
-        try:
-            self.player.setMedia(QMediaContent())
-        except Exception:
-            pass
-        try:
-            self.player.setVideoOutput(None)
-        except Exception:
-            pass
+        """彻底释放播放器占用的文件句柄（必须先 stop 再 setMedia(QMediaContent())，Windows 下才能立刻解除文件占用）"""
+        if getattr(self, "_media_released", False):
+            return
+        self._media_released = True
+        if self in BuiltInPreviewDialog._open_instances:
+            try:
+                BuiltInPreviewDialog._open_instances.remove(self)
+            except ValueError:
+                pass
+        player = getattr(self, "player", None)
+        if player is not None:
+            try:
+                player.stop()
+            except Exception:
+                pass
+            try:
+                player.setMedia(QMediaContent())
+            except Exception:
+                pass
+
+    def done(self, r):
+        self._release_media()
+        super().done(r)
 
     def closeEvent(self, event):
         self._release_media()
@@ -1891,7 +1920,7 @@ class MainWindow(QMainWindow):
             return
         task_id = ids[0]
         task = task_manager.get_task(task_id)
-        save_path = (task or {}).get("output_path") or ""
+        save_path = (task or {}).get("output_file") or (task or {}).get("output_path") or ""
         if save_path and os.path.exists(save_path) and os.path.getsize(save_path) > 0:
             ok, video_path, msg = True, save_path, "已加载完成视频"
         else:
@@ -1899,12 +1928,20 @@ class MainWindow(QMainWindow):
         if ok and video_path and os.path.exists(video_path):
             self.statusBar().showMessage(t("mw_preview_started", title=msg), 4000)
             if HAS_QTMULTIMEDIA:
+                dlg = None
                 try:
                     dlg = BuiltInPreviewDialog(video_path, (task or {}).get("title") or os.path.basename(video_path), self)
                     dlg.exec_()
                     return
                 except Exception:
                     pass
+                finally:
+                    if dlg is not None:
+                        try:
+                            dlg._release_media()
+                            dlg.deleteLater()
+                        except Exception:
+                            pass
             ok2, msg2 = play_task_preview(task_id)
             if not ok2:
                 QMessageBox.information(self, t("mw_preview_title"), t("mw_preview_fail", msg=msg2))
@@ -2048,12 +2085,16 @@ class MainWindow(QMainWindow):
         ids = self._get_selected_task_ids()
         if not ids:
             return
-        ret = QMessageBox.question(
-            self, t("confirm_del_title"), t("confirm_del_msg", count=len(ids)),
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes
-        )
-        if ret == QMessageBox.Yes:
-            self._delete_tasks(ids, delete_file=False)
+        msg_box = QMessageBox(self)
+        msg_box.setIcon(QMessageBox.Question)
+        msg_box.setWindowTitle(t("confirm_del_title"))
+        msg_box.setText(t("confirm_del_msg", count=len(ids)))
+        cb_del_file = QCheckBox("同时彻底删除本地已下载的视频/文件")
+        msg_box.setCheckBox(cb_del_file)
+        msg_box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        msg_box.setDefaultButton(QMessageBox.Yes)
+        if msg_box.exec_() == QMessageBox.Yes:
+            self._delete_tasks(ids, delete_file=cb_del_file.isChecked())
 
     def _action_delete_tasks_with_files(self):
         ids = self._get_selected_task_ids()
@@ -2069,14 +2110,31 @@ class MainWindow(QMainWindow):
     def _delete_tasks(self, ids, delete_file=False):
         if not ids:
             return
+        locked_files = []
+        if delete_file:
+            for t_id in ids:
+                t_obj = task_manager.get_task(t_id)
+                out_p = (t_obj or {}).get("output_file") or ""
+                if out_p:
+                    BuiltInPreviewDialog.release_locks_for_path(out_p)
         self._checked_task_ids.difference_update(ids)
         self.table.setUpdatesEnabled(False)
         try:
             for t_id in ids:
+                t_obj = task_manager.get_task(t_id)
+                out_p = (t_obj or {}).get("output_file") or ""
                 task_manager.remove_task(t_id, delete_file=delete_file)
+                if delete_file and out_p and os.path.exists(out_p):
+                    locked_files.append(os.path.basename(out_p))
         finally:
             self.table.setUpdatesEnabled(True)
             self.refresh_table()
+        if locked_files:
+            QMessageBox.warning(
+                self,
+                "部分文件删除受限",
+                f"任务记录已移除，但以下文件可能正被外部播放器或系统进程占用，请先关闭外部播放窗口后手动删除：\n{', '.join(locked_files[:5])}"
+            )
 
     def _action_open_dir(self):
         ids = self._get_selected_task_ids()

@@ -1073,6 +1073,7 @@ load_config = config.load
 
 DOMESTIC_BYPASS_PATTERNS = [
     "bilivideo.com", "bilivideo.cn", "bilibili.com", "hdslb.com", "b23.tv",
+    "mountaintoys.cn", "szbdyd.com", "/upgcxcode/", "mcdn.bilivideo",
     "douyinvod.com", "douyin.com", "snssdk.com", "iesdouyin.com", "bytegoofy.com", "bytedance.com",
     "kwaicdn.com", "kwai.net", "kuaishou.com",
     "xhscdn.com", "xiaohongshu.com",

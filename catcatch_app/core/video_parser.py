@@ -1089,12 +1089,35 @@ def _fetch_bili_playurl(session, bvid, cid, headers_bili, is_pgc=False, ep_id=0)
             videos = dash_data.get("video", [])
             audios = dash_data.get("audio", [])
             if videos:
+                def _rank_bili_urls(item_obj):
+                    cands = []
+                    for k in ("baseUrl", "base_url"):
+                        v = item_obj.get(k)
+                        if isinstance(v, str) and v.strip() and v.strip() not in cands:
+                            cands.append(v.strip())
+                    for k in ("backupUrl", "backup_url"):
+                        arr = item_obj.get(k)
+                        if isinstance(arr, list):
+                            for v in arr:
+                                if isinstance(v, str) and v.strip() and v.strip() not in cands:
+                                    cands.append(v.strip())
+                    def _tier(u_s):
+                        low = u_s.lower()
+                        is_pcdn = ("mcdn" in low or "mountaintoys.cn" in low or "szbdyd.com" in low or re.search(r":\d{4,5}/", low) is not None)
+                        is_upos = ("upos-" in low or "bilivideo.com" in low) and not is_pcdn
+                        return (0 if is_upos else (2 if is_pcdn else 1))
+                    cands.sort(key=_tier)
+                    return cands
+
                 best_video = max(videos, key=lambda v: v.get("id", 0))
-                v_url = best_video.get("baseUrl") or best_video.get("base_url")
+                v_cands = _rank_bili_urls(best_video)
+                v_url = v_cands[0] if v_cands else ""
                 a_url = ""
+                a_cands = []
                 if audios:
                     best_audio = max(audios, key=lambda a: a.get("id", 0))
-                    a_url = best_audio.get("baseUrl") or best_audio.get("base_url")
+                    a_cands = _rank_bili_urls(best_audio)
+                    a_url = a_cands[0] if a_cands else ""
 
                 q_id = best_video.get("id", 80)
                 q_name = "1080P" if q_id >= 80 else ("720P" if q_id >= 64 else "480P")
@@ -1109,6 +1132,8 @@ def _fetch_bili_playurl(session, bvid, cid, headers_bili, is_pgc=False, ep_id=0)
                     "success": True,
                     "url": v_url,
                     "audio_url": a_url,
+                    "video_url_list": v_cands,
+                    "audio_url_list": a_cands,
                     "media_type": "bili_dash" if a_url else "video",
                     "resolution": q_name,
                 }
@@ -2509,11 +2534,16 @@ def _parse_generic_web(url, session):
                 "error": ""
             }
 
-        # 2. 检索全页所有 M3U8 清单地址（过滤排除偏好并按偏好位置/特征打分置顶）
+        _noise_stream_re = re.compile(
+            r'(?:jads\.co|juicyads|91selfie|exoclick|exosrv|doubleclick|googleads|popads|preroll|midroll|postroll|/ads?/|bvc_preview|storyboard|/thumb(?:nail)?s?/[-_.a-z0-9]*\.(?:mp4|webm|m3u8)|preview[-_]?(?:video|clip)|\.gif\.mp4)',
+            re.I,
+        )
+
+        # 2. 检索全页所有 M3U8 清单地址（过滤排除偏好与广告/预览流，并按偏好位置/特征打分置顶）
         m3u8_cands = []
         for mm in re.finditer(r'["\'](https?://[^"\'<>\s]+\.m3u8(?:\?[^"\'<>\s]*)?)["\']', unescaped_html, re.I):
             u_cand = mm.group(1)
-            if not is_excluded_by_site_preferences(final_page_url, u_cand, title) and u_cand not in m3u8_cands:
+            if not _noise_stream_re.search(u_cand) and not is_excluded_by_site_preferences(final_page_url, u_cand, title) and u_cand not in m3u8_cands:
                 m3u8_cands.append(u_cand)
         if m3u8_cands:
             m3u8_cands.sort(key=lambda u: score_stream_with_site_preferences(final_page_url, u, title), reverse=True)
@@ -2534,20 +2564,26 @@ def _parse_generic_web(url, session):
                 "error": ""
             }
 
-        # 3. 检索 HTML5 <video>/<source>、og:video 及脚本直链 (.mp4/.webm/.mkv)，结合网站偏好置顶
+        # 3. 检索 HTML5 <video>/<source>、og:video 及脚本直链 (.mp4/.webm/.mkv)，优先 DOM 主播放器标签，过滤预览/广告噪声
         vid_cands = []
-        for pat in (
-            r'<(?:video|source)[^>]+(?:src|data-src)=["\'](https?://[^"\']+)["\']',
-            r'property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']',
-            r'["\'](https?://[^"\'<>\s]+\.(?:mp4|webm|mkv|flv)(?:\?[^"\'<>\s]*)?)["\']',
+        vid_tag_priority = {}
+        for prio, pat in (
+            (3, r'property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']'),
+            (2, r'<(?:video|source)[^>]+(?:src|data-src)=["\'](https?://[^"\']+)["\']'),
+            (0, r'["\'](https?://[^"\'<>\s]+\.(?:mp4|webm|mkv|flv)(?:\?[^"\'<>\s]*)?)["\']'),
         ):
             for mv in re.finditer(pat, unescaped_html, re.I):
                 u_cand = mv.group(1)
-                if not re.search(r'(?:jads\.co|juicyads|91selfie|exoclick)', u_cand, re.I) and not is_excluded_by_site_preferences(final_page_url, u_cand, title) and u_cand not in vid_cands:
-                    vid_cands.append(u_cand)
+                if not _noise_stream_re.search(u_cand) and not is_excluded_by_site_preferences(final_page_url, u_cand, title):
+                    if u_cand not in vid_cands:
+                        vid_cands.append(u_cand)
+                    vid_tag_priority[u_cand] = max(vid_tag_priority.get(u_cand, 0), prio)
 
         if vid_cands:
-            vid_cands.sort(key=lambda u: score_stream_with_site_preferences(final_page_url, u, title), reverse=True)
+            vid_cands.sort(
+                key=lambda u: (score_stream_with_site_preferences(final_page_url, u, title), vid_tag_priority.get(u, 0)),
+                reverse=True,
+            )
             su = vid_cands[0]
             tc, t0 = _build_titles(su)
             return {

@@ -121,9 +121,18 @@ class VideoEnhanceTask(threading.Thread):
 
     def cancel(self):
         self._cancelled = True
-        if self.process:
+        proc = self.process
+        if proc is not None:
             try:
-                self.process.terminate()
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                else:
+                    proc.terminate()
             except Exception:
                 pass
 
@@ -152,7 +161,7 @@ def _mux_video_with_original_audio(video_only_path: str, orig_path: str, final_o
         final_output_path
     ]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", creationflags=flags)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", creationflags=flags)
     if proc.returncode == 0 and os.path.exists(final_output_path) and os.path.getsize(final_output_path) > 0:
         return True, "画质增强并回封音轨完成"
     return False, f"FFmpeg 回封失败 (exit={proc.returncode})"
@@ -170,11 +179,28 @@ def enhance_video_fast(
 ):
     """极速清晰增强：双边去噪 + Lanczos4 超采放大 + 自适应边缘锐化"""
     def _worker(task_obj: VideoEnhanceTask):
-        tmp_video = os.path.join(get_temp_segments_dir(), f".enh_fast_{int(time.time()*1000)}.mp4")
+        tmp_root = get_temp_segments_dir()
+        ts_tag = int(time.time() * 1000)
+        tmp_video = os.path.join(tmp_root, f".enh_fast_{ts_tag}.mp4")
+        staged_input = ""
         os.makedirs(os.path.dirname(tmp_video), exist_ok=True)
+        cap = None
+        writer = None
         try:
+            # 将源文件复制到临时目录后再交给 OpenCV 读取，避免阻塞并长期锁定 Downloads 中的成片文件
+            read_target = input_file
+            try:
+                if os.path.isfile(input_file) and os.path.getsize(input_file) <= 2 * 1024 * 1024 * 1024:
+                    ext_in = os.path.splitext(input_file)[1] or ".mp4"
+                    staged_input = os.path.join(tmp_root, f".enh_src_{ts_tag}{ext_in}")
+                    shutil.copy2(input_file, staged_input)
+                    read_target = staged_input
+            except Exception:
+                staged_input = ""
+                read_target = input_file
+
             import cv2
-            cap = cv2.VideoCapture(input_file)
+            cap = cv2.VideoCapture(read_target)
             if not cap.isOpened():
                 if on_finished:
                     on_finished(False, "无法读取视频文件")
@@ -244,7 +270,7 @@ def enhance_video_fast(
                 on_progress(95.0, "音轨封装", "2s")
             if on_log:
                 on_log("[FFmpeg] 正在无损合并原始音频轨道...")
-            ok, msg = _mux_video_with_original_audio(tmp_video, input_file, output_file)
+            ok, msg = _mux_video_with_original_audio(tmp_video, read_target, output_file)
             if ok and on_progress:
                 on_progress(100.0, "完成", "")
             if on_finished:
@@ -254,10 +280,22 @@ def enhance_video_fast(
                 on_finished(False, f"画质增强异常: {e}")
         finally:
             try:
-                if os.path.exists(tmp_video):
-                    os.remove(tmp_video)
+                if cap is not None:
+                    cap.release()
             except Exception:
                 pass
+            try:
+                if writer is not None:
+                    writer.release()
+            except Exception:
+                pass
+            for tmp_p in (tmp_video, staged_input):
+                if tmp_p:
+                    try:
+                        if os.path.exists(tmp_p):
+                            os.remove(tmp_p)
+                    except Exception:
+                        pass
 
     task = VideoEnhanceTask(_worker)
     task.start()
@@ -288,9 +326,23 @@ def enhance_video_ai(
         os.makedirs(in_dir, exist_ok=True)
         os.makedirs(out_dir, exist_ok=True)
 
+        cap = None
+        writer = None
+        staged_input = ""
         try:
+            read_target = input_file
+            try:
+                if os.path.isfile(input_file) and os.path.getsize(input_file) <= 2 * 1024 * 1024 * 1024:
+                    ext_in = os.path.splitext(input_file)[1] or ".mp4"
+                    staged_input = os.path.join(work_dir, f"src_copy{ext_in}")
+                    shutil.copy2(input_file, staged_input)
+                    read_target = staged_input
+            except Exception:
+                staged_input = ""
+                read_target = input_file
+
             import cv2
-            cap = cv2.VideoCapture(input_file)
+            cap = cv2.VideoCapture(read_target)
             if not cap.isOpened():
                 if on_finished:
                     on_finished(False, "无法打开输入视频")
@@ -340,6 +392,7 @@ def enhance_video_ai(
             proc = subprocess.Popen(
                 cmd,
                 cwd=os.path.dirname(exe_path),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -391,7 +444,7 @@ def enhance_video_ai(
                     on_progress(85.0 + min(10.0, (i / max(1, len(out_files))) * 10.0), "视频合成", "")
             writer.release()
 
-            ok, msg = _mux_video_with_original_audio(tmp_video, input_file, output_file)
+            ok, msg = _mux_video_with_original_audio(tmp_video, read_target, output_file)
             if ok and on_progress:
                 on_progress(100.0, "完成", "")
             if on_finished:
@@ -400,6 +453,16 @@ def enhance_video_ai(
             if on_finished:
                 on_finished(False, f"AI 超分异常: {e}")
         finally:
+            try:
+                if cap is not None:
+                    cap.release()
+            except Exception:
+                pass
+            try:
+                if writer is not None:
+                    writer.release()
+            except Exception:
+                pass
             shutil.rmtree(work_dir, ignore_errors=True)
 
     task = VideoEnhanceTask(_worker)

@@ -123,6 +123,7 @@ class TaskManager(QObject):
         super().__init__()
         self._tasks = []
         self._active_workers = {}  # task_id -> task_instance
+        self._active_enhancers = {}  # task_id -> VideoEnhanceTask
         self._lock = threading.RLock()
         self._patrol_lock = threading.Lock()
         self._save_timer = None
@@ -139,6 +140,8 @@ class TaskManager(QObject):
                         # 恢复时先核查是否已实际完整落盘（解决 100% 重启或异常关闭后长期卡等待中/已暂停）
                         prog = float(item.get("progress") or 0.0)
                         st = item.get("status")
+                        if st == "completed" and item.get("speed") == "画质增强中":
+                            item["speed"] = "完成"
                         if st in ["downloading", "waiting", "paused"] and prog >= 98.0:
                             found_out = _find_completed_output_on_disk(item)
                             if found_out:
@@ -592,11 +595,27 @@ class TaskManager(QObject):
         self.start_task(task_id)
         return True
 
+    def cancel_enhancer(self, task_id, join_timeout=3.0):
+        """取消并等待指定任务正在执行的后台画质增强线程退出"""
+        with self._lock:
+            enh = self._active_enhancers.pop(task_id, None)
+        if enh is not None:
+            try:
+                enh.cancel()
+            except Exception:
+                pass
+            if enh.is_alive() and enh is not threading.current_thread():
+                try:
+                    enh.join(timeout=join_timeout)
+                except Exception:
+                    pass
+
     def rename_task(self, task_id, new_title):
         """重命名任务并同步修改已落盘文件名称"""
         clean_title = (new_title or "").strip()
         if not clean_title:
             return False
+        self.cancel_enhancer(task_id)
         safe_base = clean_filename(clean_title)
         with self._lock:
             task = self.get_task(task_id)
@@ -609,11 +628,15 @@ class TaskManager(QObject):
                 ext = os.path.splitext(out_p)[1] or ".mp4"
                 new_path = os.path.join(os.path.dirname(out_p), f"{safe_base}{ext}")
                 if os.path.abspath(new_path) != os.path.abspath(out_p) and not os.path.exists(new_path):
-                    try:
-                        os.rename(out_p, new_path)
-                        task["output_file"] = new_path
-                    except Exception:
-                        pass
+                    import gc
+                    gc.collect()
+                    for _ in range(4):
+                        try:
+                            os.rename(out_p, new_path)
+                            task["output_file"] = new_path
+                            break
+                        except Exception:
+                            time.sleep(0.15)
         self.save_tasks()
         self.task_updated.emit(task_id, task)
         return True
@@ -701,14 +724,24 @@ class TaskManager(QObject):
         return count
 
     def remove_task(self, task_id, delete_file=False):
+        with self._lock:
+            active_w = self._active_workers.get(task_id)
+        self.cancel_enhancer(task_id)
         self.pause_task(task_id)
+        if active_w is not None:
+            w_thread = getattr(active_w, "_thread", None)
+            if w_thread is not None and w_thread.is_alive() and w_thread is not threading.current_thread():
+                try:
+                    w_thread.join(timeout=2.5)
+                except Exception:
+                    pass
         target_file = ""
         save_dir = ""
         save_name = ""
         with self._lock:
             for i, t in enumerate(self._tasks):
                 if t["id"] == task_id:
-                    target_file = t.get("output_file")
+                    target_file = t.get("output_file") or _find_completed_output_on_disk(t)
                     save_dir = t.get("save_dir", "")
                     save_name = t.get("save_name", "")
                     self._tasks.pop(i)
@@ -716,10 +749,13 @@ class TaskManager(QObject):
 
         _cleanup_task_temp_dirs(task_id, save_dir, save_name)
         if delete_file and target_file and os.path.exists(target_file):
-            try:
-                os.remove(target_file)
-            except Exception:
-                pass
+            for _ in range(6):
+                try:
+                    if os.path.exists(target_file):
+                        os.remove(target_file)
+                    break
+                except Exception:
+                    time.sleep(0.15)
 
         self.save_tasks()
         self.task_removed.emit(task_id)
@@ -894,13 +930,23 @@ class TaskManager(QObject):
 
                             def _on_enh_done(enh_ok, _enh_msg):
                                 try:
+                                    with self._lock:
+                                        self._active_enhancers.pop(task_id, None)
+                                        task_alive = self.get_task(task_id) is not None
+                                    if not task_alive:
+                                        if os.path.exists(hd_out):
+                                            try:
+                                                os.remove(hd_out)
+                                            except Exception:
+                                                pass
+                                        return
                                     if enh_ok and os.path.exists(hd_out) and os.path.getsize(hd_out) > 4096:
                                         mi = {}
                                         orig_mi = {}
                                         try:
                                             sz_hd = os.path.getsize(hd_out)
                                             mi = probe_media_info(hd_out)
-                                            orig_mi = probe_media_info(output_path)
+                                            orig_mi = probe_media_info(output_path) if os.path.exists(output_path) else {}
                                         except Exception:
                                             sz_hd = 0
                                         hd_dur = float(mi.get("duration") or 0)
@@ -928,14 +974,19 @@ class TaskManager(QObject):
                                     print(f"[TaskManager] 画质增强收尾异常: {ex_done}")
                                 finally:
                                     with self._lock:
-                                        task["speed"] = "完成"
+                                        self._active_enhancers.pop(task_id, None)
+                                        if self.get_task(task_id) is not None:
+                                            task["speed"] = "完成"
                                     self.save_tasks()
-                                    self.task_completed.emit(task_id, task.get("output_file", output_path))
+                                    if self.get_task(task_id) is not None:
+                                        self.task_completed.emit(task_id, task.get("output_file", output_path))
 
                             if mode == "ai" and find_realesrgan_path():
-                                enhance_video_ai(output_path, hd_out, scale=scale, on_finished=_on_enh_done)
+                                enh_task = enhance_video_ai(output_path, hd_out, scale=scale, on_finished=_on_enh_done)
                             else:
-                                enhance_video_fast(output_path, hd_out, scale=scale, on_finished=_on_enh_done)
+                                enh_task = enhance_video_fast(output_path, hd_out, scale=scale, on_finished=_on_enh_done)
+                            with self._lock:
+                                self._active_enhancers[task_id] = enh_task
                             return
                         except Exception as enh_ex:
                             print(f"[TaskManager] 自动画质增强跳过: {enh_ex}")

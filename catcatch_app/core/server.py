@@ -1390,8 +1390,8 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         if "cookie" in item and "Cookie" not in headers and item["cookie"]:
             headers["Cookie"] = item["cookie"]
 
-        # 智能防盗链补齐：针对 B站 视频流强制对齐防盗链头
-        if any(d in url.lower() for d in ["bilivideo.com", "bilibili.com", "hdslb.com"]):
+        # 智能防盗链补齐：针对 B站 视频流（含 MCDN/PCDN 节点）强制对齐防盗链头
+        if any(d in url.lower() for d in ["bilivideo.com", "bilivideo.cn", "bilibili.com", "hdslb.com", "mountaintoys.cn", "szbdyd.com", "/upgcxcode/"]):
             if "Referer" not in headers or not headers["Referer"]:
                 headers["Referer"] = ref_url or "https://www.bilibili.com/"
             if "Origin" not in headers:
@@ -1537,6 +1537,9 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             "auto_merge": not segments_only,
             "merge_scope": (item.get("mergeScope") or item.get("merge_scope") or "with_existing").strip(),
             "target_folder": target_folder,
+            "aweme_id": str(item.get("awemeId") or item.get("aweme_id") or "").strip(),
+            "video_url_list": [str(u).strip() for u in (item.get("videoUrlList") or item.get("video_url_list") or []) if isinstance(u, str) and u.strip()][:12],
+            "audio_url_list": [str(u).strip() for u in (item.get("audioUrlList") or item.get("audio_url_list") or []) if isinstance(u, str) and u.strip()][:12],
         }
         # 抖音适配字段：视频 ID + 候选直链列表（嗅探到的若是会话签名链，下载阶段据此自动改用普通直链）
         def _dy_list(v):
