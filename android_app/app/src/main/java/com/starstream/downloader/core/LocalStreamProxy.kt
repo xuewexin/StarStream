@@ -33,7 +33,8 @@ object LocalStreamProxy {
         val url: String,
         val mediaType: String,
         val headers: Map<String, String>,
-        val taskId: String = ""
+        val taskId: String = "",
+        val singleM3u8Override: String? = null
     )
 
     private val sources = ConcurrentHashMap<String, StreamSource>()
@@ -93,6 +94,32 @@ object LocalStreamProxy {
             else -> ".mp4"
         }
         return "http://127.0.0.1:$port/play/$token$ext"
+    }
+
+    fun buildSingleSegmentM3u8Url(
+        segUrl: String,
+        durSec: Double,
+        keyUrl: String = "",
+        ivHex: String = "",
+        mapUrl: String = "",
+        headers: Map<String, String> = emptyMap()
+    ): String {
+        val port = ensureStarted()
+        val token = UUID.randomUUID().toString().replace("-", "").take(12)
+        val td = maxOf(2, kotlin.math.ceil(durSec).toInt() + 1)
+        val body = buildString {
+            append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:$td\n")
+            if (mapUrl.isNotBlank()) append("#EXT-X-MAP:URI=\"$mapUrl\"\n")
+            if (keyUrl.isNotBlank()) {
+                val ivAttr = if (ivHex.isNotBlank()) ",IV=$ivHex" else ""
+                append("#EXT-X-KEY:METHOD=AES-128,URI=\"$keyUrl\"$ivAttr\n")
+            }
+            append("#EXTINF:${String.format("%.3f", maxOf(0.5, durSec))},\n")
+            append(segUrl).append('\n')
+            append("#EXT-X-ENDLIST\n")
+        }
+        sources[token] = StreamSource(token, segUrl, "m3u8", HashMap(headers), "", body)
+        return "http://127.0.0.1:$port/play/$token.m3u8"
     }
 
     fun buildTaskStreamUrl(task: DownloadTask): String {
@@ -185,14 +212,15 @@ object LocalStreamProxy {
     }
 
     private fun serveRewrittenM3u8(out: BufferedOutputStream, src: StreamSource, playlistUrl: String, method: String) {
-        val bytes = fetchUpstreamBytes(playlistUrl, src.headers)
-        if (bytes == null) {
-            sendSimpleError(out, 502, "Failed to fetch M3U8")
-            return
-        }
-        val rawText = String(unwrapPngWrapper(bytes), Charsets.UTF_8)
         var targetUrl = playlistUrl
-        var m3u8Text = rawText
+        var m3u8Text = src.singleM3u8Override ?: run {
+            val bytes = fetchUpstreamBytes(playlistUrl, src.headers)
+            if (bytes == null) {
+                sendSimpleError(out, 502, "Failed to fetch M3U8")
+                return
+            }
+            String(unwrapPngWrapper(bytes), Charsets.UTF_8)
+        }
 
         // 若是 Master 清单，自动展开最佳画质子列表
         if (m3u8Text.contains("#EXT-X-STREAM-INF")) {

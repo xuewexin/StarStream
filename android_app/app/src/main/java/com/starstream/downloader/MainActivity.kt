@@ -43,7 +43,9 @@ import com.starstream.downloader.ui.IconMenuItem
 import com.starstream.downloader.ui.OnboardingDialog
 import com.starstream.downloader.ui.ParserActivity
 import com.starstream.downloader.ui.SettingsActivity
+import com.starstream.downloader.ui.TaskDetailAndPrefsDialogs
 import com.starstream.downloader.ui.ThemeManager
+import com.starstream.downloader.ui.ToolboxActivity
 import com.starstream.downloader.ui.showIconMenuDialog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -70,9 +72,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvToolbarTitle: TextView
     private lateinit var layoutSelectionBar: View
     private lateinit var tvSelectionCount: TextView
+    private var etDownloadSearch: android.widget.EditText? = null
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var filterMode = 0 // 0=全部, 1=队列中, 2=已完成
+    private var searchQuery = ""
 
     companion object {
         private const val REPO_URL = "https://github.com/xuewexin/StarStream"
@@ -218,6 +222,21 @@ class MainActivity : AppCompatActivity() {
         tabActive.setOnClickListener { filterMode = 1; updateFilterTabs(); refreshList() }
         tabDone.setOnClickListener { filterMode = 2; updateFilterTabs(); refreshList() }
 
+        etDownloadSearch = findViewById(R.id.et_download_search)
+        val btnClearSearch = findViewById<TextView>(R.id.btn_clear_download_search)
+        etDownloadSearch?.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                searchQuery = s?.toString()?.trim() ?: ""
+                btnClearSearch?.visibility = if (searchQuery.isEmpty()) View.GONE else View.VISIBLE
+                refreshList()
+            }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+        btnClearSearch?.setOnClickListener {
+            etDownloadSearch?.setText("")
+        }
+
         findViewById<FloatingActionButton>(R.id.fab_add_download).setOnClickListener {
             showAddDownloadDialog()
         }
@@ -230,6 +249,9 @@ class MainActivity : AppCompatActivity() {
                 R.id.drawer_done -> { filterMode = 2; updateFilterTabs(); refreshList() }
                 R.id.drawer_browser -> startActivity(Intent(this, BrowserActivity::class.java))
                 R.id.drawer_parser -> startActivity(Intent(this, ParserActivity::class.java))
+                R.id.drawer_toolbox -> startActivity(Intent(this, ToolboxActivity::class.java).putExtra("initial_tab", 0))
+                R.id.drawer_cache_clean -> startActivity(Intent(this, ToolboxActivity::class.java).putExtra("initial_tab", 2))
+                R.id.drawer_site_prefs -> TaskDetailAndPrefsDialogs.showSiteConfigAndPrefsDialog(this)
                 R.id.drawer_settings -> startActivity(Intent(this, SettingsActivity::class.java))
                 R.id.drawer_guide -> OnboardingDialog.showIfNeeded(this, force = true)
                 R.id.drawer_check_update -> checkForUpdates()
@@ -265,6 +287,12 @@ class MainActivity : AppCompatActivity() {
                 "星流媒体下载器 v${getAppVersionName()}"
         }
         OnboardingDialog.showIfNeeded(this, force = false)
+        mainScope.launch {
+            kotlinx.coroutines.delay(1400L)
+            if (!isFinishing && AppConfig.hasSeenSpotlightGuide) {
+                TaskDetailAndPrefsDialogs.showStarShareDialogIfNeeded(this@MainActivity, force = false)
+            }
+        }
         if (AppConfig.autoCheckUpdate) {
             mainScope.launch {
                 kotlinx.coroutines.delay(1200L)
@@ -328,10 +356,23 @@ class MainActivity : AppCompatActivity() {
         tabActive.text = "队列中 (${active.size})"
         tabDone.text = "已完成 (${done.size})"
 
-        val shown = when (filterMode) {
+        val baseShown = when (filterMode) {
             1 -> active
             2 -> done
             else -> all
+        }
+        val q = searchQuery.lowercase()
+        val shown = if (q.isEmpty()) {
+            baseShown
+        } else {
+            baseShown.filter { t ->
+                t.title.lowercase().contains(q) ||
+                    t.baseTitle.lowercase().contains(q) ||
+                    t.url.lowercase().contains(q) ||
+                    t.pageUrl.lowercase().contains(q) ||
+                    t.outputPath.lowercase().contains(q) ||
+                    t.errorMsg.lowercase().contains(q)
+            }
         }
         adapter.updateData(shown)
         emptyView.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
@@ -748,8 +789,11 @@ class MainActivity : AppCompatActivity() {
             IconMenuItem(R.drawable.ic_download, "全部继续", "恢复所有已暂停或失败任务"),
             IconMenuItem(R.drawable.ic_refresh, "队列巡检清理", "核查已完成任务状态并清理残余临时分片"),
             IconMenuItem(R.drawable.ic_close, "清理已完成记录", "仅移除记录，保留本地文件"),
-            IconMenuItem(R.drawable.ic_guide, "新手引导教程", "查看内置浏览器、嗅探与设置说明"),
+            IconMenuItem(R.drawable.ic_video, "多媒体工具箱 (转码/扫视频/相册)", "支持格式转换、扫描手机视频导出相册、清缓存与多余分片"),
+            IconMenuItem(R.drawable.ic_star_filled, "网站默认配置与偏好记忆", "设置各网站默认文件类型/格式，记忆正确片名与视频位置"),
+            IconMenuItem(R.drawable.ic_guide, "新手引导教程", "逐个按钮高亮教学内置浏览器、嗅探与设置说明"),
             IconMenuItem(R.drawable.ic_settings, "下载与存储设置", "并发任务数、多线程、自定义储存路径"),
+            IconMenuItem(R.drawable.ic_star_outline, "支持作者点 Star / 分享好友", "打开作者项目主页或分享给朋友"),
             IconMenuItem(R.drawable.ic_update, "检查更新与关于", "查看最新版本及作者联系方式")
         )
         showIconMenuDialog(this, "任务与功能管理", items) { which ->
@@ -780,9 +824,12 @@ class MainActivity : AppCompatActivity() {
                     done.forEach { TaskManager.deleteTask(it.id, deleteFile = false, context = this) }
                     Toast.makeText(this, "已清理 ${done.size} 条记录", Toast.LENGTH_SHORT).show()
                 }
-                5 -> OnboardingDialog.showIfNeeded(this, force = true)
-                6 -> startActivity(Intent(this, SettingsActivity::class.java))
-                7 -> checkForUpdates()
+                5 -> startActivity(Intent(this, ToolboxActivity::class.java))
+                6 -> TaskDetailAndPrefsDialogs.showSiteConfigAndPrefsDialog(this)
+                7 -> OnboardingDialog.showIfNeeded(this, force = true)
+                8 -> startActivity(Intent(this, SettingsActivity::class.java))
+                9 -> TaskDetailAndPrefsDialogs.showStarShareDialogIfNeeded(this, force = true)
+                10 -> checkForUpdates()
             }
         }
     }
@@ -926,28 +973,6 @@ class MainActivity : AppCompatActivity() {
         builder.show()
     }
 
-    private fun promptRenameTaskDialog(task: DownloadTask) {
-        val input = EditText(this).apply {
-            setText(task.title)
-            setSelection(text.length)
-            hint = "输入新的任务与文件名称..."
-            setPadding(44, 30, 44, 30)
-        }
-        ThemeManager.dialogBuilder(this)
-            .setTitle("重命名任务 / 本地文件")
-            .setView(input)
-            .setPositiveButton("确定修改") { _, _ ->
-                val newName = input.text.toString().trim()
-                if (newName.isEmpty()) {
-                    Toast.makeText(this, "名称不能为空", Toast.LENGTH_SHORT).show()
-                } else if (TaskManager.renameTask(this, task.id, newName)) {
-                    Toast.makeText(this, "已重命名为：$newName", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
     private fun showTaskMoreMenu(task: DownloadTask) {
         val targets = getActionTargets(task)
         val isMulti = targets.size > 1 || adapter.selectionMode
@@ -955,8 +980,10 @@ class MainActivity : AppCompatActivity() {
 
         val actions = mutableListOf<Pair<IconMenuItem, () -> Unit>>()
         if (targets.size <= 1) {
-            actions += IconMenuItem(R.drawable.ic_info, "重命名任务与文件", "同步修改列表标题与已下载文件名") to {
-                promptRenameTaskDialog(task)
+            actions += IconMenuItem(R.drawable.ic_info, "任务详情与编辑 (改名/代理/格式/补分片)", "查看网址、报错、未下载分片，修改名称/代理/格式，开关令牌刷新或补齐分片") to {
+                TaskDetailAndPrefsDialogs.showTaskDetailDialog(this, mainScope, task) {
+                    refreshList()
+                }
             }
         }
         actions += IconMenuItem(

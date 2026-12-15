@@ -10,7 +10,7 @@ import uuid
 import re
 import urllib.request
 
-APP_VERSION = "v3.3.6"
+APP_VERSION = "v3.4.0"
 
 if getattr(sys, 'frozen', False):
     ROOT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -79,6 +79,13 @@ DEFAULT_CONFIG = {
     "auto_start_tasks": True,
     "auto_check_update": True,
     "update_source_url": "",
+    "auto_token_refresh": True,
+    "auto_filter_m3u8_ads": True,
+    "has_seen_spotlight_guide": False,
+    "star_prompt_period_weeks": 1,
+    "star_prompt_last_shown": 0,
+    "site_configs": {},
+    "site_preferences": [],
 }
 
 
@@ -603,6 +610,460 @@ class Config:
         if self._config.get("active_proxy_id") == pid and proxies:
             self._config["active_proxy_id"] = proxies[0]["id"]
         self.save()
+
+    def get_site_config(self, url_or_domain: str) -> dict:
+        dom = extract_site_domain(url_or_domain)
+        if not dom:
+            return {}
+        cfgs = self._config.get("site_configs") or {}
+        if dom in cfgs:
+            return dict(cfgs[dom])
+        parts = dom.split(".")
+        if len(parts) >= 2:
+            root_dom = ".".join(parts[-2:])
+            if root_dom in cfgs:
+                return dict(cfgs[root_dom])
+        return {}
+
+    def set_site_config(self, url_or_domain: str, cfg: dict):
+        dom = extract_site_domain(url_or_domain)
+        if not dom:
+            return
+        cfgs = dict(self._config.get("site_configs") or {})
+        cfgs[dom] = dict(cfg)
+        self._config["site_configs"] = cfgs
+        self.save()
+
+    def delete_site_config(self, url_or_domain: str):
+        dom = extract_site_domain(url_or_domain)
+        cfgs = dict(self._config.get("site_configs") or {})
+        if dom in cfgs:
+            del cfgs[dom]
+            self._config["site_configs"] = cfgs
+            self.save()
+
+    def get_site_preferences(self, url_or_domain: str = "") -> list:
+        prefs = list(self._config.get("site_preferences") or [])
+        if url_or_domain:
+            dom = extract_site_domain(url_or_domain)
+            if dom:
+                parts = dom.split(".")
+                root_dom = ".".join(parts[-2:]) if len(parts) >= 2 else dom
+                prefs = [
+                    p for p in prefs
+                    if (p.get("domain") or "").lower() in (dom, root_dom)
+                    or dom.endswith("." + (p.get("domain") or "").lower())
+                ]
+        prefs.sort(key=lambda p: (int(p.get("priority") or 0), int(p.get("updated_at") or 0)), reverse=True)
+        return prefs
+
+    def record_site_preference(
+        self,
+        page_url: str,
+        title: str,
+        video_url: str = "",
+        media_type: str = "",
+        target_format: str = "",
+        title_locator: str = "",
+        video_locator: str = "",
+        html_text: str = "",
+        pref_mode: str = "prefer",
+        auto_filter_ads=None,
+        token_refresh=None,
+        pref_id: str = "",
+        priority: int = 0,
+    ):
+        dom = extract_site_domain(page_url)
+        if not dom:
+            return None
+        clean_title = (title or "").strip()
+        clean_video = (video_url or "").strip()
+        t_loc = (title_locator or "").strip()
+        v_loc = (video_locator or "").strip()
+        if html_text and (not t_loc or not v_loc):
+            inf_t, inf_v = infer_page_locators_from_html(html_text, clean_title, clean_video)
+            if not t_loc:
+                t_loc = inf_t
+            if not v_loc:
+                v_loc = inf_v
+        loc_sig = extract_video_location_sig(clean_video)
+        prefs = list(self._config.get("site_preferences") or [])
+        norm_page = _normalize_page_key(page_url)
+        mode_val = "exclude" if str(pref_mode).strip().lower() == "exclude" else "prefer"
+        try:
+            prio_val = int(priority or 0)
+        except Exception:
+            prio_val = 0
+        entry = {
+            "id": (pref_id or "").strip() or str(uuid.uuid4())[:8],
+            "domain": dom,
+            "page_url": (page_url or "").strip(),
+            "page_key": norm_page,
+            "title": clean_title,
+            "video_url": clean_video,
+            "video_host": loc_sig.get("host", ""),
+            "video_path_prefix": loc_sig.get("path_prefix", ""),
+            "video_ext": loc_sig.get("ext", ""),
+            "title_locator": t_loc,
+            "video_locator": v_loc,
+            "pref_mode": mode_val,
+            "priority": prio_val,
+            "auto_filter_ads": auto_filter_ads if isinstance(auto_filter_ads, bool) else None,
+            "token_refresh": token_refresh if isinstance(token_refresh, bool) else None,
+            "media_type": (media_type or "").strip(),
+            "target_format": (target_format or "").strip().lower(),
+            "updated_at": int(time.time()),
+        }
+        replaced = False
+        for i, old in enumerate(prefs):
+            if pref_id and old.get("id") == pref_id:
+                if not entry["title_locator"] and not title_locator:
+                    entry["title_locator"] = old.get("title_locator", "")
+                if not entry["video_locator"] and not video_locator:
+                    entry["video_locator"] = old.get("video_locator", "")
+                prefs[i] = entry
+                replaced = True
+                break
+        if not replaced and not pref_id:
+            for i, old in enumerate(prefs):
+                old_mode = old.get("pref_mode") or "prefer"
+                if old_mode != mode_val:
+                    continue
+                if norm_page and old.get("page_key") == norm_page:
+                    entry["id"] = old.get("id") or entry["id"]
+                    if not entry["title_locator"]:
+                        entry["title_locator"] = old.get("title_locator", "")
+                    if not entry["video_locator"]:
+                        entry["video_locator"] = old.get("video_locator", "")
+                    prefs[i] = entry
+                    replaced = True
+                    break
+                if clean_title and old.get("domain") == dom and old.get("title") == clean_title:
+                    entry["id"] = old.get("id") or entry["id"]
+                    prefs[i] = entry
+                    replaced = True
+                    break
+        if not replaced:
+            prefs.insert(0, entry)
+        prefs.sort(key=lambda p: (int(p.get("priority") or 0), int(p.get("updated_at") or 0)), reverse=True)
+        self._config["site_preferences"] = prefs[:200]
+        self.save()
+        return entry
+
+    def delete_site_preference(self, pref_id: str):
+        prefs = [p for p in (self._config.get("site_preferences") or []) if p.get("id") != pref_id]
+        self._config["site_preferences"] = prefs
+        self.save()
+
+
+def extract_site_domain(url_or_domain: str) -> str:
+    s = (url_or_domain or "").strip()
+    if not s:
+        return ""
+    if "://" not in s and "/" not in s:
+        return s.lower().split(":")[0]
+    try:
+        from urllib.parse import urlparse
+        u = urlparse(s if "://" in s else f"https://{s}")
+        h = (u.hostname or "").lower()
+        if h.startswith("www.") and len(h) > 4:
+            h = h[4:]
+        return h
+    except Exception:
+        return ""
+
+
+def _normalize_page_key(url: str) -> str:
+    s = (url or "").strip()
+    if not s:
+        return ""
+    try:
+        from urllib.parse import urlparse, parse_qs
+        u = urlparse(s)
+        qs = parse_qs(u.query)
+        drop_keys = {
+            "t", "ts", "timestamp", "_", "rand", "nonce", "c", "spm", "from",
+            "ref", "share", "st", "e", "token", "sign", "sig", "expires",
+            "expire", "exp", "auth", "auth_key", "key", "fbclid", "gclid",
+        }
+        kept_parts = []
+        for k in sorted(qs.keys()):
+            kl = k.lower()
+            if kl in drop_keys or kl.startswith("utm_"):
+                continue
+            vals = [v for v in qs[k] if v]
+            if vals:
+                kept_parts.append(f"{k}={vals[0]}")
+        kept = "&".join(kept_parts)
+        path = (u.path or "").rstrip("/")
+        host = (u.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return f"{host}{path}?{kept}" if kept else f"{host}{path}"
+    except Exception:
+        return s.split("#")[0]
+
+
+def extract_video_location_sig(video_url: str) -> dict:
+    s = (video_url or "").strip()
+    if not s or not s.startswith("http"):
+        return {"host": "", "path_prefix": "", "ext": ""}
+    try:
+        from urllib.parse import urlparse
+        u = urlparse(s)
+        host = (u.hostname or "").lower()
+        segs = [p for p in (u.path or "").split("/") if p]
+        prefix = "/" + "/".join(segs[:2]) if len(segs) >= 2 else ("/" + segs[0] if segs else "")
+        ext = os.path.splitext(u.path.lower())[1].lstrip(".")
+        return {"host": host, "path_prefix": prefix, "ext": ext}
+    except Exception:
+        return {"host": "", "path_prefix": "", "ext": ""}
+
+
+def infer_page_locators_from_html(html_text: str, target_title: str = "", target_video_url: str = "") -> tuple:
+    """根据用户填写的正确片名和视频地址，自动分析它们在网页 HTML 中的位置规则 (选择器/JSON键/标签)。"""
+    import html as html_lib
+    t_loc = ""
+    v_loc = ""
+    if not html_text:
+        return t_loc, v_loc
+    clean_t = (target_title or "").strip().strip("《》\"' ")
+    if clean_t and len(clean_t) >= 2:
+        t_esc = re.escape(clean_t[:40])
+        unesc_t = html_lib.unescape(html_text)
+        generic_cls = {"active", "clearfix", "wrap", "wrapper", "container", "content", "main", "box", "row", "col", "item", "inner", "header", "footer"}
+
+        def _self_verify(cand_rule: str) -> bool:
+            if not cand_rule:
+                return False
+            extracted, _ = extract_by_locator_from_html(html_text, cand_rule, "")
+            return any(
+                ex and (clean_t == ex or (clean_t in ex and len(ex) <= len(clean_t) + 12))
+                for ex in extracted
+            )
+
+        ranked_cands = []
+        # 1. 元素自身带 id / class 的标题标签（优先 h1-h6 与最紧凑文本节点，避免外层 #app/#wrapper 误中）
+        for m in re.finditer(rf'<(h[1-6]|span|p|li|div)\b[^>]*?\bid=["\']([a-zA-Z0-9_-]+)["\'][^>]*>(.*?)</\1>', unesc_t, re.I | re.S):
+            tag_l = m.group(1).lower()
+            inner_txt = re.sub(r'<[^>]+>', ' ', m.group(3))
+            inner_txt = re.sub(r'\s+', ' ', inner_txt).strip()
+            if clean_t in inner_txt and len(inner_txt) <= max(len(clean_t) + 40, 120):
+                pri = (0 if tag_l.startswith("h") else (1 if tag_l != "div" else 2), len(inner_txt))
+                ranked_cands.append((pri, f"#{m.group(2)}"))
+        for m in re.finditer(rf'<(h[1-6]|span|p|li|div)\b[^>]*?\bclass=["\']([^"\']+)["\'][^>]*>(.*?)</\1>', unesc_t, re.I | re.S):
+            tag_l = m.group(1).lower()
+            inner_txt = re.sub(r'<[^>]+>', ' ', m.group(3))
+            inner_txt = re.sub(r'\s+', ' ', inner_txt).strip()
+            if clean_t in inner_txt and len(inner_txt) <= max(len(clean_t) + 40, 120):
+                cls_tokens = [c for c in m.group(2).split() if c.lower() not in generic_cls and len(c) >= 2]
+                if cls_tokens:
+                    best_c = next((c for c in cls_tokens if "title" in c.lower() or "name" in c.lower()), cls_tokens[0])
+                    pri = (0 if tag_l.startswith("h") else (1 if tag_l != "div" else 2), len(inner_txt))
+                    ranked_cands.append((pri, f"{tag_l}.{best_c}"))
+        # 2. 父级 id / class -> 子标题标签（容许子标签内嵌套 <a>/<span>）
+        for m in re.finditer(rf'id=["\']([a-zA-Z0-9_-]+)["\'][^>]*>(?:(?!</(?:div|section)>).){{0,600}}?<(h[1-6]|li|span|p)[^>]*>(.*?)</\2>', unesc_t, re.I | re.S):
+            inner_txt = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', m.group(3))).strip()
+            if clean_t in inner_txt and len(inner_txt) <= max(len(clean_t) + 40, 120):
+                ranked_cands.append(((3, len(inner_txt)), f"id:{m.group(1)}>{m.group(2).lower()}"))
+        for m in re.finditer(rf'class=["\']([^"\']+)["\'][^>]*>\s*<(li|h[1-6]|span|a|p)[^>]*>(.*?)</\2>', unesc_t, re.I | re.S):
+            inner_txt = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', m.group(3))).strip()
+            if clean_t in inner_txt and len(inner_txt) <= max(len(clean_t) + 40, 120):
+                cls_tokens = [c for c in m.group(1).split() if c.lower() not in generic_cls and len(c) >= 2]
+                if cls_tokens:
+                    best_c = next((c for c in cls_tokens if "title" in c.lower() or "name" in c.lower()), cls_tokens[0])
+                    ranked_cands.append(((4, len(inner_txt)), f"class:{best_c}>{m.group(2).lower()}"))
+        # 3. JSON / Meta / Heading 标签
+        for pat, rule_fn in (
+            (rf'"(vod_name|video_title|title|name)"\s*:\s*"[^"]*{t_esc}', lambda m: f"json:{m.group(1)}"),
+            (rf'<meta[^>]+(?:property|name)=["\']([^"\']+)["\'][^>]+content=["\'][^"\']*{t_esc}', lambda m: f"meta:{m.group(1)}"),
+            (rf'<(h[1-6])[^>]*>(?:(?!</\1>).)*?{t_esc}.*?</\1>', lambda m: f"tag:{m.group(1).lower()}"),
+        ):
+            m = re.search(pat, unesc_t, re.I | re.S)
+            if m:
+                ranked_cands.append(((5, len(clean_t)), rule_fn(m)))
+
+        ranked_cands.sort(key=lambda x: x[0])
+        for _, cand in ranked_cands:
+            if _self_verify(cand):
+                t_loc = cand
+                break
+
+    clean_v = (target_video_url or "").strip()
+    if clean_v:
+        v_base = clean_v.split("?")[0]
+        v_tok = v_base.rstrip("/").split("/")[-1]
+        v_search = v_tok if len(v_tok) >= 5 else v_base
+        v_esc = re.escape(v_search)
+        if re.search(rf'player_aaaa\s*=\s*\{{[^}}]*{v_esc}', html_text, re.I | re.S):
+            v_loc = "script:player_aaaa"
+        elif "strencode2" in html_text and (".mp4" in clean_v.lower() or "91porn" in clean_v.lower() or "labtcb" in clean_v.lower()):
+            v_loc = "script:strencode2"
+        else:
+            mj = re.search(rf'"(url|video_url|videoUrl|file|play_url|src)"\s*:\s*"[^"]*{v_esc}', html_text, re.I)
+            if mj:
+                v_loc = f"json:{mj.group(1)}"
+            elif re.search(rf'<(?:video|source)[^>]+(?:src|data-src)=["\'][^"\']*{v_esc}', html_text, re.I):
+                v_loc = "tag:video_source"
+            else:
+                sig = extract_video_location_sig(clean_v)
+                if sig.get("path_prefix"):
+                    v_loc = f"path:{sig['path_prefix']}"
+    return t_loc, v_loc
+
+
+def extract_by_locator_from_html(html_text: str, title_locator: str = "", video_locator: str = "") -> tuple:
+    """根据已记录的页面位置规则，从当前网页 HTML 对应位置优先提取片名与视频地址。"""
+    import html as html_lib
+    titles = []
+    streams = []
+    if not html_text:
+        return titles, streams
+    unesc_html = html_lib.unescape(html_text)
+    noise_re = re.compile(r"^(?:首页|登录|注册|播放器|无标题|untitled|index|default|video|loading|请稍候)$", re.I)
+
+    def _clean_txt(s: str) -> str:
+        s = html_lib.unescape(s or "")
+        s = re.sub(r"<[^>]+>", " ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        s = re.sub(r"^(?:正在播放|当前播放|在线播放|高清观看|免费观看)\s*[:：]?\s*", "", s, flags=re.I).strip()
+        return s
+
+    def _match_title(tl_rule: str, src_html: str) -> str:
+        m = None
+        if tl_rule.startswith("id:") and ">" in tl_rule:
+            cid, ctag = tl_rule[3:].split(">", 1)
+            m = re.search(rf'id=["\']{re.escape(cid)}["\'][^>]*>.*?<{re.escape(ctag)}[^>]*>(.*?)</{re.escape(ctag)}>', src_html, re.I | re.S)
+        elif tl_rule.startswith("class:") and ">" in tl_rule:
+            ccls, ctag = tl_rule[6:].split(">", 1)
+            m = re.search(rf'class=["\'][^"\']*\b{re.escape(ccls)}\b[^"\']*["\'][^>]*>.*?<{re.escape(ctag)}[^>]*>(.*?)</{re.escape(ctag)}>', src_html, re.I | re.S)
+        elif tl_rule.startswith("json:"):
+            jk = tl_rule[5:]
+            m = re.search(rf'"{re.escape(jk)}"\s*:\s*"([^"\\]{{2,120}})"', src_html, re.I)
+        elif tl_rule.startswith("meta:"):
+            mk = tl_rule[5:]
+            m = re.search(rf'<meta[^>]+(?:property|name)=["\']{re.escape(mk)}["\'][^>]+content=["\']([^"\']+)["\']', src_html, re.I)
+            if not m:
+                m = re.search(rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(mk)}["\']', src_html, re.I)
+        elif tl_rule.startswith("tag:"):
+            tk = tl_rule[4:].strip()
+            m = re.search(rf'<{re.escape(tk)}\b[^>]*>(.*?)</{re.escape(tk)}>', src_html, re.I | re.S)
+        elif re.match(r'^(h[1-6]|title)$', tl_rule, re.I):
+            m = re.search(rf'<{re.escape(tl_rule)}\b[^>]*>(.*?)</{re.escape(tl_rule)}>', src_html, re.I | re.S)
+        elif re.match(r'^([a-z][a-z0-9]*)\.([a-zA-Z0-9_-]+)$', tl_rule):
+            tname, ccls = tl_rule.split(".", 1)
+            m = re.search(rf'<{re.escape(tname)}\b[^>]*?\bclass=["\'][^"\']*\b{re.escape(ccls)}\b[^"\']*["\'][^>]*>(.*?)</{re.escape(tname)}>', src_html, re.I | re.S)
+        elif tl_rule.startswith(".") and " " in tl_rule:
+            ccls, ctag = tl_rule[1:].split(None, 1)
+            ctag = ctag.lstrip("> ").split()[0]
+            m = re.search(rf'class=["\'][^"\']*\b{re.escape(ccls)}\b[^"\']*["\'][^>]*>.*?<{re.escape(ctag)}\b[^>]*>(.*?)</{re.escape(ctag)}>', src_html, re.I | re.S)
+        elif tl_rule.startswith("#") and " " in tl_rule:
+            cid, ctag = tl_rule[1:].split(None, 1)
+            ctag = ctag.lstrip("> ").split()[0]
+            m = re.search(rf'id=["\']{re.escape(cid)}["\'][^>]*>.*?<{re.escape(ctag)}\b[^>]*>(.*?)</{re.escape(ctag)}>', src_html, re.I | re.S)
+        elif tl_rule.startswith("."):
+            ccls = tl_rule.lstrip(".").split()[0]
+            m = re.search(rf'<([a-z][a-z0-9]*)\b[^>]*?\bclass=["\'][^"\']*\b{re.escape(ccls)}\b[^"\']*["\'][^>]*>(.*?)</\1>', src_html, re.I | re.S)
+            if m:
+                return _clean_txt(m.group(2))
+        elif tl_rule.startswith("#"):
+            cid = tl_rule.lstrip("#").split()[0]
+            m = re.search(rf'<([a-z][a-z0-9]*)\b[^>]*?\bid=["\']{re.escape(cid)}["\'][^>]*>(.*?)</\1>', src_html, re.I | re.S)
+            if m:
+                return _clean_txt(m.group(2))
+        if m:
+            return _clean_txt(m.group(1))
+        return ""
+
+    tl = (title_locator or "").strip()
+    if tl:
+        txt = _match_title(tl, html_text) or _match_title(tl, unesc_html)
+        if txt and len(txt) >= 2 and not noise_re.match(txt):
+            titles.append(txt)
+
+    vl = (video_locator or "").strip()
+    if vl:
+        unesc = html_text.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/").replace("\\u0026", "&")
+        if vl.startswith("json:"):
+            jk = vl[5:]
+            for jm in re.finditer(rf'"{re.escape(jk)}"\s*:\s*"(https?://[^"]+)"', unesc, re.I):
+                streams.append(jm.group(1))
+        elif vl == "tag:video_source":
+            for vm in re.finditer(r'<(?:video|source)[^>]+(?:src|data-src)=["\'](https?://[^"\']+)["\']', unesc, re.I):
+                streams.append(vm.group(1))
+        elif vl.startswith("path:"):
+            pp = vl[5:]
+            for pm in re.finditer(rf'["\'](https?://[^"\'<>\s]*{re.escape(pp)}[^"\'<>\s]+)["\']', unesc, re.I):
+                streams.append(pm.group(1))
+    return titles, streams
+
+
+def is_excluded_by_site_preferences(site_url: str, stream_url: str, title: str = "") -> bool:
+    """判断候选项是否命中当前站点的「排除偏好」(屏蔽广告流或特定标题/资源路径)。"""
+    prefs = config.get_site_preferences(site_url)
+    if not prefs:
+        return False
+    low_stream = (stream_url or "").lower()
+    clean_stream = low_stream.split("?")[0]
+    sig = extract_video_location_sig(stream_url)
+    low_title = (title or "").strip().lower()
+    for p in prefs:
+        if (p.get("pref_mode") or "prefer") != "exclude":
+            continue
+        pv = (p.get("video_url") or "").strip().lower()
+        if pv:
+            pv_base = pv.split("?")[0]
+            if clean_stream == pv_base or (len(pv_base) >= 12 and pv_base in low_stream):
+                return True
+        vloc = (p.get("video_locator") or "").strip()
+        if vloc.startswith("path:") and vloc[5:].lower() in low_stream:
+            return True
+        if p.get("video_host") and sig["host"] == p["video_host"]:
+            if not p.get("video_path_prefix") or sig["path_prefix"].startswith(p["video_path_prefix"]):
+                return True
+        elif p.get("video_path_prefix") and len(p["video_path_prefix"]) >= 4 and p["video_path_prefix"].lower() in low_stream:
+            return True
+        pt = (p.get("title") or "").strip().lower()
+        if pt and len(pt) >= 2 and low_title and pt in low_title:
+            return True
+    return False
+
+
+def score_stream_with_site_preferences(site_url: str, stream_url: str, title: str = "") -> int:
+    """根据已记录的网站下载偏好为候选流打分；排除偏好命中的项直接给极低负分。"""
+    if is_excluded_by_site_preferences(site_url, stream_url, title):
+        return -10000
+    prefs = [p for p in config.get_site_preferences(site_url) if (p.get("pref_mode") or "prefer") != "exclude"]
+    if not prefs:
+        return 0
+    page_key = _normalize_page_key(site_url)
+    sig = extract_video_location_sig(stream_url)
+    best_score = 0
+    for idx, p in enumerate(prefs):
+        recency_bonus = max(0, 20 - idx)
+        prio_bonus = min(500, max(0, int(p.get("priority") or 0)) * 5)
+        sc = 0
+        if page_key and p.get("page_key") == page_key:
+            sc += 100
+        if p.get("video_url") and stream_url and stream_url.split("?")[0] == p["video_url"].split("?")[0]:
+            sc += 200
+        elif sig["host"] and p.get("video_host"):
+            p_host = p["video_host"]
+            p_stem = re.sub(r"\d+", "", p_host.split(".")[0])
+            s_stem = re.sub(r"\d+", "", sig["host"].split(".")[0])
+            if sig["host"] == p_host:
+                sc += 60
+            elif p_stem and p_stem == s_stem:
+                sc += 45
+        if sig["path_prefix"] and p.get("video_path_prefix"):
+            p_pre = p["video_path_prefix"].split("/")[1] if "/" in p["video_path_prefix"].lstrip("/") else p["video_path_prefix"]
+            if sig["path_prefix"].startswith(p["video_path_prefix"]) or (p_pre and f"/{p_pre}/" in (stream_url or "")):
+                sc += 50
+        if title and p.get("title") and (title.strip() == p["title"].strip() or p["title"].strip() in title):
+            sc += 40
+        if sc > 0:
+            best_score = max(best_score, sc + recency_bonus + prio_bonus)
+    return best_score
 
 
 config = Config()

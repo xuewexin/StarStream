@@ -37,7 +37,13 @@ data class DownloadTask(
     var mergeScope: String = "with_existing",
     var targetFolder: String = "",
     var cacheFolderPath: String = "",
-    var missingSegmentsSummary: String = ""
+    var missingSegmentsSummary: String = "",
+    var targetFormat: String = "",
+    var proxyOverride: String = "",
+    var tokenRefreshEnabled: Boolean? = null,
+    var excludedSegments: List<Int> = emptyList(),
+    var keepAllSegments: Boolean = false,
+    var autoFilterAds: Boolean? = null
 )
 
 data class SniffedMedia(
@@ -129,6 +135,26 @@ object AppConfig {
         get() = prefs.getBoolean("has_seen_guide_v327", false)
         set(v) = prefs.edit().putBoolean("has_seen_guide_v327", v).apply()
 
+    var hasSeenSpotlightGuide: Boolean
+        get() = prefs.getBoolean("has_seen_spotlight_v340", false)
+        set(v) = prefs.edit().putBoolean("has_seen_spotlight_v340", v).apply()
+
+    var autoTokenRefresh: Boolean
+        get() = prefs.getBoolean("auto_token_refresh", true)
+        set(v) = prefs.edit().putBoolean("auto_token_refresh", v).apply()
+
+    var autoFilterM3u8Ads: Boolean
+        get() = prefs.getBoolean("auto_filter_m3u8_ads", true)
+        set(v) = prefs.edit().putBoolean("auto_filter_m3u8_ads", v).apply()
+
+    var starPromptPeriodWeeks: Int
+        get() = prefs.getInt("star_prompt_period_weeks", 1).coerceIn(1, 12)
+        set(v) = prefs.edit().putInt("star_prompt_period_weeks", v.coerceIn(1, 12)).apply()
+
+    var starPromptLastShownMs: Long
+        get() = prefs.getLong("star_prompt_last_shown_ms", 0L)
+        set(v) = prefs.edit().putLong("star_prompt_last_shown_ms", v).apply()
+
     var threadCount: Int
         get() = prefs.getInt("thread_count", 8).coerceIn(2, 24)
         set(v) = prefs.edit().putInt("thread_count", v.coerceIn(2, 24)).apply()
@@ -149,9 +175,44 @@ object AppConfig {
         get() = prefs.getBoolean("bookmarks_expanded", true)
         set(v) = prefs.edit().putBoolean("bookmarks_expanded", v).apply()
 
+    var purePlatformsExpanded: Boolean
+        get() = prefs.getBoolean("pure_platforms_expanded", true)
+        set(v) = prefs.edit().putBoolean("pure_platforms_expanded", v).apply()
+
     var historyExpanded: Boolean
         get() = prefs.getBoolean("history_expanded", true)
         set(v) = prefs.edit().putBoolean("history_expanded", v).apply()
+
+    fun getCustomScanPaths(): List<String> {
+        val raw = prefs.getString("custom_scan_paths_json", "[]") ?: "[]"
+        val out = mutableListOf<String>()
+        try {
+            val arr = org.json.JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val p = arr.optString(i).trim()
+                if (p.isNotEmpty() && p !in out) out.add(p)
+            }
+        } catch (_: Throwable) {}
+        return out
+    }
+
+    fun addCustomScanPath(path: String): Boolean {
+        val clean = path.trim().trimEnd('/', '\\').ifBlank { return false }
+        val list = getCustomScanPaths().toMutableList()
+        if (list.any { it.equals(clean, ignoreCase = false) }) return false
+        list.add(0, clean)
+        val arr = org.json.JSONArray()
+        list.take(40).forEach { arr.put(it) }
+        prefs.edit().putString("custom_scan_paths_json", arr.toString()).apply()
+        return true
+    }
+
+    fun removeCustomScanPath(path: String) {
+        val list = getCustomScanPaths().filter { it != path }
+        val arr = org.json.JSONArray()
+        list.forEach { arr.put(it) }
+        prefs.edit().putString("custom_scan_paths_json", arr.toString()).apply()
+    }
 
     var uaBuildSeed: Int
         get() = prefs.getInt("ua_build_seed", 0)
@@ -581,5 +642,553 @@ object AppConfig {
             }
         } catch (_: Exception) {}
         return list
+    }
+
+    // ---------- 网站默认配置与下载偏好记忆 (名称与视频位置优先置顶) ----------
+    data class SiteConfig(
+        val domain: String,
+        val downloadType: String = "auto",
+        val targetFormat: String = "auto",
+        val proxy: String = "",
+        val autoFilterAds: Boolean = true,
+        val tokenRefresh: Boolean? = null
+    )
+
+    data class SitePreference(
+        val id: String,
+        val domain: String,
+        val pageUrl: String,
+        val pageKey: String,
+        val title: String,
+        val videoUrl: String,
+        val videoHost: String,
+        val videoPathPrefix: String,
+        val titleLocator: String = "",
+        val videoLocator: String = "",
+        val prefMode: String = "prefer",
+        val autoFilterAds: Boolean? = null,
+        val tokenRefresh: Boolean? = null,
+        val targetFormat: String = "",
+        val priority: Int = 0,
+        val updatedAt: Long = System.currentTimeMillis()
+    )
+
+    fun inferLocatorsFromHtml(html: String, targetTitle: String, targetVideoUrl: String): Pair<String, String> {
+        var tLoc = ""
+        var vLoc = ""
+        if (html.isBlank()) return tLoc to vLoc
+        val cleanT = targetTitle.trim().trim('"', '\'', '《', '》', '「', '」')
+        if (cleanT.length >= 2) {
+            val tEsc = Regex.escape(cleanT.take(40))
+            val unescHtml = android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+            val genericCls = setOf("active", "clearfix", "wrap", "wrapper", "container", "content", "main", "box", "row", "col", "item", "inner", "header", "footer")
+
+            fun selfVerify(candRule: String): Boolean {
+                if (candRule.isBlank()) return false
+                val (ext, _) = extractByLocatorsFromHtml(html, candRule, "")
+                return ext.any { ex -> ex.isNotBlank() && (cleanT == ex || (ex.contains(cleanT) && ex.length <= cleanT.length + 12)) }
+            }
+
+            val rankedCands = mutableListOf<Pair<Pair<Int, Int>, String>>()
+            Regex("""<(h[1-6]|span|p|li|div)\b[^>]*?\bid=["']([a-zA-Z0-9_-]+)["'][^>]*>(.*?)</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .findAll(html).forEach { m ->
+                    val tagL = m.groupValues[1].lowercase()
+                    val inner = m.groupValues[3].replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                    if (inner.contains(cleanT) && inner.length <= maxOf(cleanT.length + 40, 120)) {
+                        val pri = (if (tagL.startsWith("h")) 0 else if (tagL != "div") 1 else 2) to inner.length
+                        rankedCands.add(pri to "#${m.groupValues[2]}")
+                    }
+                }
+            Regex("""<(h[1-6]|span|p|li|div)\b[^>]*?\bclass=["']([^"']+)["'][^>]*>(.*?)</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .findAll(html).forEach { m ->
+                    val tagL = m.groupValues[1].lowercase()
+                    val inner = m.groupValues[3].replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                    if (inner.contains(cleanT) && inner.length <= maxOf(cleanT.length + 40, 120)) {
+                        val tokens = m.groupValues[2].split(Regex("\\s+")).filter { it.length >= 2 && it.lowercase() !in genericCls }
+                        if (tokens.isNotEmpty()) {
+                            val bestC = tokens.find { it.contains("title", true) || it.contains("name", true) } ?: tokens.first()
+                            val pri = (if (tagL.startsWith("h")) 0 else if (tagL != "div") 1 else 2) to inner.length
+                            rankedCands.add(pri to "$tagL.$bestC")
+                        }
+                    }
+                }
+            Regex("""id=["']([a-zA-Z0-9_-]+)["'][^>]*>(?:(?!</(?:div|section)>).){0,600}?<(h[1-6]|li|span|p)[^>]*>(.*?)</\2>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .findAll(html).forEach { m ->
+                    val inner = m.groupValues[3].replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                    if (inner.contains(cleanT) && inner.length <= maxOf(cleanT.length + 40, 120)) {
+                        rankedCands.add((3 to inner.length) to "id:${m.groupValues[1]}>${m.groupValues[2].lowercase()}")
+                    }
+                }
+            Regex("""class=["']([^"']+)["'][^>]*>\s*<(li|h[1-6]|span|a|p)[^>]*>(.*?)</\2>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .findAll(html).forEach { m ->
+                    val inner = m.groupValues[3].replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
+                    if (inner.contains(cleanT) && inner.length <= maxOf(cleanT.length + 40, 120)) {
+                        val tokens = m.groupValues[1].split(Regex("\\s+")).filter { it.length >= 2 && it.lowercase() !in genericCls }
+                        if (tokens.isNotEmpty()) {
+                            val bestC = tokens.find { it.contains("title", true) || it.contains("name", true) } ?: tokens.first()
+                            rankedCands.add((4 to inner.length) to "class:$bestC>${m.groupValues[2].lowercase()}")
+                        }
+                    }
+                }
+            listOf(
+                Regex("""\"(vod_name|video_title|title|name)\"\s*:\s*\"[^\"]*$tEsc""", RegexOption.IGNORE_CASE) to { m: MatchResult -> "json:${m.groupValues[1]}" },
+                Regex("""<meta[^>]+(?:property|name)=["']([^"']+)["'][^>]+content=["'][^"']*$tEsc""", RegexOption.IGNORE_CASE) to { m: MatchResult -> "meta:${m.groupValues[1]}" },
+                Regex("""<(h[1-6])[^>]*>(?:(?!</\1>).)*?$tEsc.*?</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)) to { m: MatchResult -> "tag:${m.groupValues[1].lowercase()}" }
+            ).forEach { (re, fn) ->
+                (re.find(html) ?: re.find(unescHtml))?.let { rankedCands.add((5 to cleanT.length) to fn(it)) }
+            }
+            rankedCands.sortWith(compareBy({ it.first.first }, { it.first.second }))
+            for ((_, cand) in rankedCands) {
+                if (selfVerify(cand)) {
+                    tLoc = cand
+                    break
+                }
+            }
+        }
+        val cleanV = targetVideoUrl.trim()
+        if (cleanV.isNotEmpty()) {
+            val vBase = cleanV.substringBefore("?")
+            val vTok = vBase.trimEnd('/').substringAfterLast('/')
+            val vSearch = if (vTok.length >= 5) vTok else vBase
+            val vEsc = Regex.escape(vSearch)
+            vLoc = when {
+                Regex("""player_aaaa\s*=\s*\{[^}]*$vEsc""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).containsMatchIn(html) -> "script:player_aaaa"
+                html.contains("strencode2") && (cleanV.contains(".mp4", true) || cleanV.contains("labtcb", true)) -> "script:strencode2"
+                else -> {
+                    val jm = Regex("""\"(url|video_url|videoUrl|file|play_url|src)\"\s*:\s*\"[^\"]*$vEsc""", RegexOption.IGNORE_CASE).find(html)
+                    when {
+                        jm != null -> "json:${jm.groupValues[1]}"
+                        Regex("""<(?:video|source)[^>]+(?:src|data-src)=["'][^"']*$vEsc""", RegexOption.IGNORE_CASE).containsMatchIn(html) -> "tag:video_source"
+                        else -> {
+                            val (_, pre) = extractVideoLocationSig(cleanV)
+                            if (pre.isNotEmpty()) "path:$pre" else ""
+                        }
+                    }
+                }
+            }
+        }
+        return tLoc to vLoc
+    }
+
+    fun extractByLocatorsFromHtml(html: String, titleLocator: String, videoLocator: String): Pair<List<String>, List<String>> {
+        val titles = mutableListOf<String>()
+        val streams = mutableListOf<String>()
+        if (html.isBlank()) return titles to streams
+        val noiseRe = Regex("^(?:首页|登录|注册|播放器|无标题|untitled|index|default|video|loading|请稍候)$", RegexOption.IGNORE_CASE)
+        fun cleanTxt(s: String): String {
+            return android.text.Html.fromHtml(s, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+                .replace(Regex("\\s+"), " ").trim()
+                .replace(Regex("^(?:正在播放|当前播放|在线播放|高清观看|免费观看)\\s*[:：]?\\s*", RegexOption.IGNORE_CASE), "")
+                .trim()
+        }
+        fun matchRule(tl: String, src: String): String {
+            val m = when {
+                tl.startsWith("id:") && tl.contains(">") -> {
+                    val (cid, ctag) = tl.removePrefix("id:").split(">", limit = 2)
+                    Regex("""id=["']${Regex.escape(cid)}["'][^>]*>.*?<${Regex.escape(ctag)}[^>]*>(.*?)</${Regex.escape(ctag)}>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(src)
+                }
+                tl.startsWith("class:") && tl.contains(">") -> {
+                    val (ccls, ctag) = tl.removePrefix("class:").split(">", limit = 2)
+                    Regex("""class=["'][^"']*\b${Regex.escape(ccls)}\b[^"']*["'][^>]*>.*?<${Regex.escape(ctag)}[^>]*>(.*?)</${Regex.escape(ctag)}>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(src)
+                }
+                tl.startsWith("json:") -> {
+                    val jk = tl.removePrefix("json:")
+                    Regex("""\"${Regex.escape(jk)}\"\s*:\s*\"([^"\\]{2,120})\"""").find(src)
+                }
+                tl.startsWith("meta:") -> {
+                    val mk = tl.removePrefix("meta:")
+                    Regex("""<meta[^>]+(?:property|name)=["']${Regex.escape(mk)}["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(src)
+                        ?: Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${Regex.escape(mk)}["']""", RegexOption.IGNORE_CASE).find(src)
+                }
+                tl.startsWith("tag:") -> {
+                    val tk = tl.removePrefix("tag:").trim()
+                    Regex("""<${Regex.escape(tk)}\b[^>]*>(.*?)</${Regex.escape(tk)}>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(src)
+                }
+                Regex("^(h[1-6]|title)$", RegexOption.IGNORE_CASE).matches(tl) -> {
+                    Regex("""<${Regex.escape(tl)}\b[^>]*>(.*?)</${Regex.escape(tl)}>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(src)
+                }
+                Regex("^([a-z][a-z0-9]*)\\.([a-zA-Z0-9_-]+)$").matches(tl) -> {
+                    val tname = tl.substringBefore(".")
+                    val ccls = tl.substringAfter(".")
+                    Regex("""<${Regex.escape(tname)}\b[^>]*?\bclass=["'][^"']*\b${Regex.escape(ccls)}\b[^"']*["'][^>]*>(.*?)</${Regex.escape(tname)}>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(src)
+                }
+                tl.startsWith(".") && tl.contains(" ") -> {
+                    val ccls = tl.removePrefix(".").substringBefore(" ")
+                    val ctag = tl.substringAfter(" ").trimStart('>', ' ').substringBefore(" ")
+                    Regex("""class=["'][^"']*\b${Regex.escape(ccls)}\b[^"']*["'][^>]*>.*?<${Regex.escape(ctag)}\b[^>]*>(.*?)</${Regex.escape(ctag)}>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(src)
+                }
+                tl.startsWith("#") && tl.contains(" ") -> {
+                    val cid = tl.removePrefix("#").substringBefore(" ")
+                    val ctag = tl.substringAfter(" ").trimStart('>', ' ').substringBefore(" ")
+                    Regex("""id=["']${Regex.escape(cid)}["'][^>]*>.*?<${Regex.escape(ctag)}\b[^>]*>(.*?)</${Regex.escape(ctag)}>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(src)
+                }
+                tl.startsWith(".") -> {
+                    val ccls = tl.trimStart('.').substringBefore(" ")
+                    val hit = Regex("""<([a-z][a-z0-9]*)\b[^>]*?\bclass=["'][^"']*\b${Regex.escape(ccls)}\b[^"']*["'][^>]*>(.*?)</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(src)
+                    if (hit != null) return cleanTxt(hit.groupValues[2])
+                    null
+                }
+                tl.startsWith("#") -> {
+                    val cid = tl.trimStart('#').substringBefore(" ")
+                    val hit = Regex("""<([a-z][a-z0-9]*)\b[^>]*?\bid=["']${Regex.escape(cid)}["'][^>]*>(.*?)</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(src)
+                    if (hit != null) return cleanTxt(hit.groupValues[2])
+                    null
+                }
+                else -> null
+            }
+            return if (m != null) cleanTxt(m.groupValues[1]) else ""
+        }
+        val tl = titleLocator.trim()
+        if (tl.isNotEmpty()) {
+            val unesc = android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
+            val txt = matchRule(tl, html).ifBlank { matchRule(tl, unesc) }
+            if (txt.length >= 2 && !noiseRe.matches(txt)) titles.add(txt)
+        }
+        val vl = videoLocator.trim()
+        if (vl.isNotEmpty()) {
+            val unesc = html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/").replace("\\u0026", "&")
+            when {
+                vl.startsWith("json:") -> {
+                    val jk = vl.removePrefix("json:")
+                    Regex("""\"${Regex.escape(jk)}\"\s*:\s*\"(https?://[^\"]+)\"""", RegexOption.IGNORE_CASE).findAll(unesc).forEach { streams.add(it.groupValues[1]) }
+                }
+                vl == "tag:video_source" -> {
+                    Regex("""<(?:video|source)[^>]+(?:src|data-src)=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).findAll(unesc).forEach { streams.add(it.groupValues[1]) }
+                }
+                vl.startsWith("path:") -> {
+                    val pp = vl.removePrefix("path:")
+                    Regex("""["'](https?://[^"'<>\s]*${Regex.escape(pp)}[^"'<>\s]+)["']""", RegexOption.IGNORE_CASE).findAll(unesc).forEach { streams.add(it.groupValues[1]) }
+                }
+            }
+        }
+        return titles to streams
+    }
+
+    fun extractSiteDomain(urlOrDomain: String): String {
+        val s = urlOrDomain.trim()
+        if (s.isEmpty()) return ""
+        if (!s.contains("://") && !s.contains("/")) {
+            return s.lowercase().substringBefore(":").removePrefix("www.")
+        }
+        return try {
+            val u = java.net.URL(if (s.contains("://")) s else "https://$s")
+            u.host.lowercase().removePrefix("www.")
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    fun normalizePageKey(url: String): String {
+        val s = url.trim()
+        if (s.isEmpty()) return ""
+        return try {
+            val u = java.net.URL(s)
+            val host = u.host.lowercase().removePrefix("www.")
+            val path = u.path.trimEnd('/')
+            val dropKeys = setOf(
+                "t", "ts", "timestamp", "_", "rand", "nonce", "c", "spm", "from",
+                "ref", "share", "st", "e", "token", "sign", "sig", "expires",
+                "expire", "exp", "auth", "auth_key", "key", "fbclid", "gclid"
+            )
+            val kept = (u.query ?: "").split("&")
+                .mapNotNull { kv ->
+                    val p = kv.split("=", limit = 2)
+                    if (p.size == 2 && p[0].isNotBlank() && p[1].isNotBlank()) {
+                        val kl = p[0].lowercase()
+                        if (kl !in dropKeys && !kl.startsWith("utm_")) "${p[0]}=${p[1]}" else null
+                    } else null
+                }
+                .sorted()
+                .joinToString("&")
+            if (kept.isNotEmpty()) "$host$path?$kept" else "$host$path"
+        } catch (_: Exception) {
+            s.substringBefore("#")
+        }
+    }
+
+    fun extractVideoLocationSig(videoUrl: String): Pair<String, String> {
+        val s = videoUrl.trim()
+        if (!s.startsWith("http")) return "" to ""
+        return try {
+            val u = java.net.URL(s)
+            val host = u.host.lowercase()
+            val segs = u.path.split("/").filter { it.isNotBlank() }
+            val prefix = when {
+                segs.size >= 2 -> "/${segs[0]}/${segs[1]}"
+                segs.size == 1 -> "/${segs[0]}"
+                else -> ""
+            }
+            host to prefix
+        } catch (_: Exception) {
+            "" to ""
+        }
+    }
+
+    fun getAllSiteConfigs(): List<SiteConfig> {
+        val raw = prefs.getString("site_configs_json", "{}") ?: "{}"
+        val out = mutableListOf<SiteConfig>()
+        try {
+            val obj = org.json.JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val dom = keys.next()
+                val c = obj.optJSONObject(dom) ?: continue
+                val tokVal = if (c.isNull("tokenRefresh")) null else c.optBoolean("tokenRefresh")
+                out.add(
+                    SiteConfig(
+                        domain = dom,
+                        downloadType = c.optString("downloadType", "auto"),
+                        targetFormat = c.optString("targetFormat", "auto"),
+                        proxy = c.optString("proxy", ""),
+                        autoFilterAds = c.optBoolean("autoFilterAds", true),
+                        tokenRefresh = tokVal
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    fun getSiteConfig(urlOrDomain: String): SiteConfig? {
+        val dom = extractSiteDomain(urlOrDomain)
+        if (dom.isEmpty()) return null
+        val all = getAllSiteConfigs()
+        val exact = all.find { it.domain.equals(dom, true) }
+        if (exact != null) return exact
+        val parts = dom.split(".")
+        if (parts.size >= 2) {
+            val root = parts.takeLast(2).joinToString(".")
+            return all.find { it.domain.equals(root, true) }
+        }
+        return null
+    }
+
+    fun saveSiteConfig(cfg: SiteConfig) {
+        val dom = extractSiteDomain(cfg.domain)
+        if (dom.isEmpty()) return
+        val raw = prefs.getString("site_configs_json", "{}") ?: "{}"
+        val obj = try { org.json.JSONObject(raw) } catch (_: Exception) { org.json.JSONObject() }
+        obj.put(dom, org.json.JSONObject().apply {
+            put("downloadType", cfg.downloadType)
+            put("targetFormat", cfg.targetFormat)
+            put("proxy", cfg.proxy)
+            put("autoFilterAds", cfg.autoFilterAds)
+            if (cfg.tokenRefresh == null) put("tokenRefresh", org.json.JSONObject.NULL)
+            else put("tokenRefresh", cfg.tokenRefresh)
+        })
+        prefs.edit().putString("site_configs_json", obj.toString()).apply()
+    }
+
+    fun deleteSiteConfig(domain: String) {
+        val dom = extractSiteDomain(domain)
+        val raw = prefs.getString("site_configs_json", "{}") ?: "{}"
+        val obj = try { org.json.JSONObject(raw) } catch (_: Exception) { return }
+        obj.remove(dom)
+        prefs.edit().putString("site_configs_json", obj.toString()).apply()
+    }
+
+    fun getSitePreferences(urlOrDomain: String = ""): List<SitePreference> {
+        val raw = prefs.getString("site_prefs_json", "[]") ?: "[]"
+        val list = mutableListOf<SitePreference>()
+        try {
+            val arr = org.json.JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                list.add(
+                    SitePreference(
+                        id = o.optString("id"),
+                        domain = o.optString("domain"),
+                        pageUrl = o.optString("pageUrl"),
+                        pageKey = o.optString("pageKey"),
+                        title = o.optString("title"),
+                        videoUrl = o.optString("videoUrl"),
+                        videoHost = o.optString("videoHost"),
+                        videoPathPrefix = o.optString("videoPathPrefix"),
+                        titleLocator = o.optString("titleLocator", ""),
+                        videoLocator = o.optString("videoLocator", ""),
+                        prefMode = o.optString("prefMode", "prefer").ifBlank { "prefer" },
+                        autoFilterAds = if (!o.has("autoFilterAds") || o.isNull("autoFilterAds")) null else o.optBoolean("autoFilterAds"),
+                        tokenRefresh = if (!o.has("tokenRefresh") || o.isNull("tokenRefresh")) null else o.optBoolean("tokenRefresh"),
+                        targetFormat = o.optString("targetFormat", ""),
+                        priority = o.optInt("priority", 0),
+                        updatedAt = o.optLong("updatedAt", 0L)
+                    )
+                )
+            }
+        } catch (_: Exception) {}
+        val sortedAll = list.sortedWith(compareByDescending<SitePreference> { it.priority }.thenByDescending { it.updatedAt })
+        if (urlOrDomain.isBlank()) return sortedAll
+        val dom = extractSiteDomain(urlOrDomain)
+        val parts = dom.split(".")
+        val root = if (parts.size >= 2) parts.takeLast(2).joinToString(".") else dom
+        return sortedAll.filter {
+            it.domain.equals(dom, true) || it.domain.equals(root, true) || dom.endsWith(".${it.domain.lowercase()}")
+        }
+    }
+
+    fun recordSitePreference(
+        pageUrl: String,
+        title: String,
+        videoUrl: String = "",
+        targetFormat: String = "",
+        titleLocator: String = "",
+        videoLocator: String = "",
+        htmlText: String = "",
+        prefMode: String = "prefer",
+        autoFilterAds: Boolean? = null,
+        tokenRefresh: Boolean? = null,
+        prefId: String = "",
+        priority: Int? = null
+    ): SitePreference? {
+        val dom = extractSiteDomain(pageUrl)
+        if (dom.isEmpty()) return null
+        val list = getSitePreferences().toMutableList()
+        val pKey = normalizePageKey(pageUrl)
+        val (vHost, vPrefix) = extractVideoLocationSig(videoUrl)
+        var finalTLoc = titleLocator.trim()
+        var finalVLoc = videoLocator.trim()
+        if (htmlText.isNotBlank() && (finalTLoc.isEmpty() || finalVLoc.isEmpty())) {
+            val (itLoc, ivLoc) = inferLocatorsFromHtml(htmlText, title, videoUrl)
+            if (finalTLoc.isEmpty()) finalTLoc = itLoc
+            if (finalVLoc.isEmpty()) finalVLoc = ivLoc
+        }
+        val modeVal = if (prefMode.equals("exclude", true)) "exclude" else "prefer"
+        val entry = SitePreference(
+            id = prefId.ifBlank { java.util.UUID.randomUUID().toString().take(8) },
+            domain = dom,
+            pageUrl = pageUrl.trim(),
+            pageKey = pKey,
+            title = title.trim(),
+            videoUrl = videoUrl.trim(),
+            videoHost = vHost,
+            videoPathPrefix = vPrefix,
+            titleLocator = finalTLoc,
+            videoLocator = finalVLoc,
+            prefMode = modeVal,
+            autoFilterAds = autoFilterAds,
+            tokenRefresh = tokenRefresh,
+            targetFormat = targetFormat.trim().lowercase(),
+            priority = priority ?: 0,
+            updatedAt = System.currentTimeMillis()
+        )
+        val idx = if (prefId.isNotBlank()) {
+            list.indexOfFirst { it.id == prefId }
+        } else {
+            list.indexOfFirst {
+                it.prefMode == modeVal && (
+                    (pKey.isNotEmpty() && it.pageKey == pKey) ||
+                        (title.isNotBlank() && it.domain == dom && it.title == title.trim())
+                    )
+            }
+        }
+        if (idx >= 0) {
+            val prev = list[idx]
+            list[idx] = entry.copy(
+                id = prev.id,
+                priority = priority ?: prev.priority,
+                titleLocator = entry.titleLocator.ifBlank { prev.titleLocator },
+                videoLocator = entry.videoLocator.ifBlank { prev.videoLocator }
+            )
+        } else list.add(0, entry)
+        saveSitePrefsList(list)
+        return entry
+    }
+
+    private fun saveSitePrefsList(list: List<SitePreference>) {
+        val arr = org.json.JSONArray()
+        list.take(200).forEach { p ->
+            arr.put(org.json.JSONObject().apply {
+                put("id", p.id)
+                put("domain", p.domain)
+                put("pageUrl", p.pageUrl)
+                put("pageKey", p.pageKey)
+                put("title", p.title)
+                put("videoUrl", p.videoUrl)
+                put("videoHost", p.videoHost)
+                put("videoPathPrefix", p.videoPathPrefix)
+                put("titleLocator", p.titleLocator)
+                put("videoLocator", p.videoLocator)
+                put("prefMode", p.prefMode)
+                if (p.autoFilterAds == null) put("autoFilterAds", org.json.JSONObject.NULL) else put("autoFilterAds", p.autoFilterAds)
+                if (p.tokenRefresh == null) put("tokenRefresh", org.json.JSONObject.NULL) else put("tokenRefresh", p.tokenRefresh)
+                put("targetFormat", p.targetFormat)
+                put("priority", p.priority)
+                put("updatedAt", p.updatedAt)
+            })
+        }
+        prefs.edit().putString("site_prefs_json", arr.toString()).apply()
+    }
+
+    fun setSitePreferencePriority(prefId: String, priority: Int) {
+        val list = getSitePreferences().map {
+            if (it.id == prefId) it.copy(priority = priority, updatedAt = System.currentTimeMillis()) else it
+        }
+        saveSitePrefsList(list)
+    }
+
+    fun deleteSitePreference(prefId: String) {
+        saveSitePrefsList(getSitePreferences().filter { it.id != prefId })
+    }
+
+    fun isExcludedBySitePreferences(siteUrl: String, streamUrl: String, title: String = ""): Boolean {
+        val prefsList = getSitePreferences(siteUrl)
+        if (prefsList.isEmpty()) return false
+        val lowStream = streamUrl.lowercase()
+        val cleanStream = lowStream.substringBefore("?")
+        val (sHost, sPrefix) = extractVideoLocationSig(streamUrl)
+        val lowTitle = title.trim().lowercase()
+        for (p in prefsList) {
+            if (p.prefMode != "exclude") continue
+            val pv = p.videoUrl.trim().lowercase()
+            if (pv.isNotEmpty()) {
+                val pvBase = pv.substringBefore("?")
+                if (cleanStream == pvBase || (pvBase.length >= 12 && lowStream.contains(pvBase))) return true
+            }
+            if (p.videoLocator.startsWith("path:", true) && lowStream.contains(p.videoLocator.substring(5).lowercase())) {
+                return true
+            }
+            if (p.videoHost.isNotEmpty() && sHost == p.videoHost) {
+                if (p.videoPathPrefix.isEmpty() || sPrefix.startsWith(p.videoPathPrefix)) return true
+            } else if (p.videoPathPrefix.length >= 4 && lowStream.contains(p.videoPathPrefix.lowercase())) {
+                return true
+            }
+            val pt = p.title.trim().lowercase()
+            if (pt.length >= 2 && lowTitle.isNotEmpty() && lowTitle.contains(pt)) return true
+        }
+        return false
+    }
+
+    fun scoreStreamWithSitePreferences(siteUrl: String, streamUrl: String, title: String = ""): Int {
+        if (isExcludedBySitePreferences(siteUrl, streamUrl, title)) return -10000
+        val prefsList = getSitePreferences(siteUrl).filter { it.prefMode != "exclude" }
+        if (prefsList.isEmpty()) return 0
+        val pKey = normalizePageKey(siteUrl)
+        val (sHost, sPrefix) = extractVideoLocationSig(streamUrl)
+        var best = 0
+        prefsList.forEachIndexed { idx, p ->
+            val recency = (20 - idx).coerceAtLeast(0)
+            val prioBonus = p.priority.coerceIn(0, 500) * 5
+            var sc = 0
+            if (pKey.isNotEmpty() && p.pageKey == pKey) sc += 100
+            if (p.videoUrl.isNotEmpty() && streamUrl.substringBefore("?") == p.videoUrl.substringBefore("?")) {
+                sc += 200
+            } else if (sHost.isNotEmpty() && p.videoHost.isNotEmpty()) {
+                val pStem = p.videoHost.substringBefore(".").replace(Regex("\\d+"), "")
+                val sStem = sHost.substringBefore(".").replace(Regex("\\d+"), "")
+                if (sHost == p.videoHost) sc += 60
+                else if (pStem.isNotEmpty() && pStem == sStem) sc += 45
+            }
+            if (sPrefix.isNotEmpty() && p.videoPathPrefix.isNotEmpty()) {
+                val pPre = p.videoPathPrefix.trimStart('/').substringBefore('/')
+                if (sPrefix.startsWith(p.videoPathPrefix) || (pPre.isNotEmpty() && streamUrl.contains("/$pPre/"))) {
+                    sc += 50
+                }
+            }
+            if (title.isNotBlank() && p.title.isNotBlank() && (title.trim() == p.title || title.contains(p.title))) {
+                sc += 40
+            }
+            if (sc > 0) best = maxOf(best, sc + recency + prioBonus)
+        }
+        return best
     }
 }

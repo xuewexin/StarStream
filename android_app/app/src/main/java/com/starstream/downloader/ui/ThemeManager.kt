@@ -194,6 +194,59 @@ object ThemeManager {
         }
     }
 
+    fun styleCompactButton(
+        btn: Button,
+        fillColor: Int,
+        textColor: Int,
+        strokeColor: Int = 0,
+        radiusDp: Float = 8f,
+        textSizeSp: Float = 12f,
+        hPadDp: Float = 12f,
+        vPadDp: Float = 8f,
+        minHeightDp: Float = 36f
+    ): Button {
+        val ctx = btn.context
+        btn.isAllCaps = false
+        btn.includeFontPadding = false
+        btn.minWidth = 0
+        btn.minimumWidth = 0
+        btn.minHeight = dp(ctx, minHeightDp)
+        btn.minimumHeight = dp(ctx, minHeightDp)
+        btn.textSize = textSizeSp
+        btn.setTextColor(textColor)
+        btn.background = makeRoundedBg(fillColor, radiusDp, strokeColor, if (strokeColor != 0) 1f else 0f, ctx)
+        btn.setPadding(dp(ctx, hPadDp), dp(ctx, vPadDp), dp(ctx, hPadDp), dp(ctx, vPadDp))
+        btn.gravity = android.view.Gravity.CENTER
+        return btn
+    }
+
+    fun makeThemedSpinnerAdapter(
+        ctx: Context,
+        items: List<String>,
+        p: ThemePalette = current()
+    ): android.widget.ArrayAdapter<String> {
+        return object : android.widget.ArrayAdapter<String>(ctx, android.R.layout.simple_spinner_dropdown_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = super.getView(position, convertView, parent) as TextView
+                tv.setTextColor(p.textPrimary)
+                tv.textSize = 12.5f
+                tv.setPadding(24, 18, 24, 18)
+                tv.maxLines = 1
+                tv.ellipsize = android.text.TextUtils.TruncateAt.END
+                return tv
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = super.getDropDownView(position, convertView, parent) as TextView
+                tv.setTextColor(p.textPrimary)
+                tv.setBackgroundColor(p.bgCard)
+                tv.textSize = 13f
+                tv.setPadding(28, 22, 28, 22)
+                return tv
+            }
+        }
+    }
+
     private fun withAlpha(color: Int, alpha01: Float): Int {
         val a = (alpha01.coerceIn(0f, 1f) * 255).toInt()
         return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
@@ -496,25 +549,40 @@ object ThemeManager {
 
         posBtn?.let { b ->
             b.isAllCaps = false
+            b.includeFontPadding = false
+            b.minWidth = 0
+            b.minimumWidth = 0
+            b.textSize = 12.5f
             b.setTextColor(contrastOn(p.accent))
             b.background = makeRoundedBg(p.accent, 8f, 0, 0f, context)
             val padH = dp(context, 14f)
-            val padV = dp(context, 6f)
+            val padV = dp(context, 8f)
             b.setPadding(padH, padV, padH, padV)
         }
         negBtn?.let { b ->
             b.isAllCaps = false
+            b.includeFontPadding = false
+            b.minWidth = 0
+            b.minimumWidth = 0
+            b.textSize = 12.5f
             val isDanger = b.text.toString().contains("连带删除") || b.text.toString().contains("彻底")
             b.setTextColor(if (isDanger) Color.parseColor("#EF4444") else p.textPrimary)
             b.background = makeRoundedBg(p.bgInput, 8f, p.border, 1f, context)
             val padH = dp(context, 12f)
-            val padV = dp(context, 6f)
+            val padV = dp(context, 8f)
             b.setPadding(padH, padV, padH, padV)
         }
         neuBtn?.let { b ->
             b.isAllCaps = false
+            b.includeFontPadding = false
+            b.minWidth = 0
+            b.minimumWidth = 0
+            b.textSize = 12.5f
             b.setTextColor(p.textSecondary)
             b.background = makeRoundedBg(Color.TRANSPARENT, 8f, 0, 0f, context)
+            val padH = dp(context, 10f)
+            val padV = dp(context, 8f)
+            b.setPadding(padH, padV, padH, padV)
         }
     }
 

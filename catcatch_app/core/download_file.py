@@ -4,12 +4,14 @@ CatCatch Downloader - Multi-Threaded Range Chunk Downloader (IDM Style)
 """
 import os
 import re
+import ssl
 import time
 import threading
 from urllib.parse import urlparse, unquote
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import requests
+from urllib3.util.ssl_ import create_urllib3_context
 
 from .config import config, is_proxy_alive, detect_local_active_proxies, detect_system_proxy, normalize_proxy_url, should_bypass_proxy, get_temp_segments_dir
 from .ffmpeg_engine import get_ffmpeg_path
@@ -37,6 +39,27 @@ def _normalize_requests_proxy(proxy):
     return p
 
 
+class _TolerantSSLAdapter(requests.adapters.HTTPAdapter):
+    """兼容非标准 TLS close_notify 断流站点（解决 Python 3.13 / OpenSSL 3.x 下 SSLEOFError）。"""
+    def init_poolmanager(self, *args, **kwargs):
+        ctx = create_urllib3_context()
+        if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+            ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        kwargs["ssl_context"] = ctx
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        ctx = create_urllib3_context()
+        if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+            ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        kwargs["ssl_context"] = ctx
+        return super().proxy_manager_for(proxy, **kwargs)
+
+
 def get_requests_session(proxy=None, pool_size=128):
     s = requests.Session()
     p_norm = _normalize_requests_proxy(proxy)
@@ -45,10 +68,69 @@ def get_requests_session(proxy=None, pool_size=128):
     else:
         s.trust_env = False
     psz = max(64, int(pool_size or 128))
-    adapter = requests.adapters.HTTPAdapter(pool_connections=psz, pool_maxsize=psz)
+    adapter = _TolerantSSLAdapter(pool_connections=psz, pool_maxsize=psz)
     s.mount("http://", adapter)
     s.mount("https://", adapter)
     return s
+
+
+def convert_output_to_target_format(file_path, target_format="", on_log=None, del_src=None):
+    """按任务或网站偏好将下载文件转换为指定目标格式（如 mp4/mkv/mov/ts/mp3/m4a）。"""
+    if not file_path or not os.path.exists(file_path):
+        return file_path
+    fmt = (target_format or "").strip().lower().lstrip(".")
+    if not fmt or fmt in ("auto", "original", "keep"):
+        return check_auto_convert_mp4(file_path, on_log=on_log)
+    cur_ext = os.path.splitext(file_path)[1].lower().lstrip(".")
+    if cur_ext == fmt:
+        return file_path
+    ff_exe = get_ffmpeg_path()
+    if not ff_exe:
+        return file_path
+    out_path = os.path.splitext(file_path)[0] + f".{fmt}"
+    if on_log:
+        on_log(f"[格式转换] 正在调用内置 FFmpeg 将 {cur_ext.upper()} 转为 {fmt.upper()}...")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        if fmt in ("mp3", "m4a", "aac", "flac", "wav"):
+            cmd = [ff_exe, "-y", "-i", file_path, "-vn"]
+            if fmt == "mp3":
+                cmd.extend(["-c:a", "libmp3lame", "-b:a", "192k"])
+            elif fmt in ("m4a", "aac"):
+                cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+            elif fmt == "flac":
+                cmd.extend(["-c:a", "flac"])
+            cmd.append(out_path)
+        elif fmt in ("mp4", "mkv", "mov", "ts", "flv"):
+            cmd = [ff_exe, "-y", "-i", file_path, "-c", "copy"]
+            if fmt == "mp4":
+                cmd.extend(["-movflags", "+faststart"])
+            cmd.append(out_path)
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=180)
+            if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+                cmd = [ff_exe, "-y", "-i", file_path, "-c:v", "libx264", "-preset", "fast", "-c:a", "aac", out_path]
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=300)
+        else:
+            cmd = [ff_exe, "-y", "-i", file_path, out_path]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=300)
+
+        if fmt in ("mp3", "m4a", "aac", "flac", "wav"):
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=240)
+
+        if res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            should_del = config.get("del_tmp_files", True) if del_src is None else bool(del_src)
+            if should_del:
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
+            if on_log:
+                on_log(f"[格式转换] 转换完成: {os.path.basename(out_path)}")
+            return out_path
+    except Exception as e:
+        if on_log:
+            on_log(f"[格式转换提示] {e}")
+    return file_path
 
 
 def check_auto_convert_mp4(file_path, on_log=None):
@@ -530,7 +612,12 @@ class FileDownloadTask:
                     except Exception:
                         pass
 
-        final_out = check_auto_convert_mp4(self.output_file, self.on_log)
+        final_out = convert_output_to_target_format(
+            self.output_file,
+            self.task_data.get("target_format", ""),
+            on_log=self.on_log,
+            del_src=self.task_data.get("del_after_done")
+        )
         if self.on_progress:
             self.on_progress(100.0, "完成", "", total_size, total_size)
         if self.on_finished:
@@ -641,7 +728,12 @@ class FileDownloadTask:
                 pass
         os.rename(tmp_out, self.output_file)
 
-        final_out = check_auto_convert_mp4(self.output_file, self.on_log)
+        final_out = convert_output_to_target_format(
+            self.output_file,
+            self.task_data.get("target_format", ""),
+            on_log=self.on_log,
+            del_src=self.task_data.get("del_after_done")
+        )
         if self.on_progress:
             self.on_progress(100.0, "完成", "", cur_dl, cur_dl)
         if self.on_finished:

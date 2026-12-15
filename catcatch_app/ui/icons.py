@@ -159,6 +159,10 @@ SVG_ICONS = {
         <circle cx="12" cy="12" r="10"></circle>
         <line x1="12" y1="16" x2="12" y2="12"></line>
         <line x1="12" y1="8" x2="12.01" y2="8"></line>
+    </svg>""",
+
+    "star": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="{color}" stroke="{color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
     </svg>"""
 }
 
@@ -194,6 +198,42 @@ def get_app_icon():
 
     _APP_ICON_CACHE = get_icon("download", "#3875f6", 32)
     return _APP_ICON_CACHE
+
+
+def get_app_logo_pixmap(size=40):
+    """获取用于圆形头像框/弹窗的高清圆形裁剪版软件 Logo QPixmap"""
+    from PyQt5.QtGui import QPainterPath
+    from PyQt5.QtCore import Qt, QRectF
+    candidates = [
+        os.path.join(_APP_DIR, "resources", "starstream_logo.png"),
+        os.path.join(_APP_DIR, "resources", "starstream.ico"),
+    ]
+    if _MEI:
+        candidates.insert(0, os.path.join(_MEI, "catcatch_app", "resources", "starstream_logo.png"))
+        candidates.insert(1, os.path.join(_MEI, "catcatch_app", "resources", "starstream.ico"))
+
+    src_pm = None
+    for p in candidates:
+        if p and os.path.exists(p):
+            pm = QPixmap(p)
+            if not pm.isNull():
+                src_pm = pm
+                break
+    if src_pm is None:
+        return get_app_icon().pixmap(size, size)
+
+    scaled = src_pm.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    out = QPixmap(size, size)
+    out.fill(QColor("transparent"))
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    clip = QPainterPath()
+    clip.addEllipse(QRectF(0, 0, size, size))
+    painter.setClipPath(clip)
+    painter.drawPixmap((size - scaled.width()) // 2, (size - scaled.height()) // 2, scaled)
+    painter.end()
+    return out
 
 
 def get_icon(name, color="#a1a1aa", size=20):

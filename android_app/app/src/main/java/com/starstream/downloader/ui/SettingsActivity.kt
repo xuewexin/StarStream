@@ -250,6 +250,11 @@ class SettingsActivity : AppCompatActivity() {
 
         val swAutoMp4 = findViewById<Switch>(R.id.sw_auto_mp4)
         val swGallery = findViewById<Switch>(R.id.sw_save_gallery)
+        val swTokenRefresh = findViewById<Switch>(R.id.sw_auto_token_refresh)
+        val swFilterAds = findViewById<Switch>(R.id.sw_auto_filter_ads)
+        findViewById<Button>(R.id.btn_open_site_prefs).setOnClickListener {
+            TaskDetailAndPrefsDialogs.showSiteConfigAndPrefsDialog(this)
+        }
         tvStoragePath = findViewById(R.id.tv_storage_path)
         val tvConcurrent = findViewById<TextView>(R.id.tv_concurrent_label)
         val sbConcurrent = findViewById<SeekBar>(R.id.sb_concurrent)
@@ -310,6 +315,8 @@ class SettingsActivity : AppCompatActivity() {
         swAdBlock.isChecked = AppConfig.adBlockEnabled
         swAutoMp4.isChecked = AppConfig.autoConvertMp4
         swGallery.isChecked = AppConfig.saveToGallery
+        swTokenRefresh.isChecked = AppConfig.autoTokenRefresh
+        swFilterAds.isChecked = AppConfig.autoFilterM3u8Ads
 
         sbConcurrent.progress = (AppConfig.maxConcurrentTasks - 1).coerceIn(0, 5)
         tvConcurrent.text = "同时下载任务数上限: ${AppConfig.maxConcurrentTasks}"
@@ -345,6 +352,8 @@ class SettingsActivity : AppCompatActivity() {
             AppConfig.adBlockEnabled = swAdBlock.isChecked
             AppConfig.autoConvertMp4 = swAutoMp4.isChecked
             AppConfig.saveToGallery = swGallery.isChecked
+            AppConfig.autoTokenRefresh = swTokenRefresh.isChecked
+            AppConfig.autoFilterM3u8Ads = swFilterAds.isChecked
             AppConfig.maxConcurrentTasks = sbConcurrent.progress + 1
             AppConfig.threadCount = sbThreads.progress + 2
             AppConfig.useProxy = swProxy.isChecked

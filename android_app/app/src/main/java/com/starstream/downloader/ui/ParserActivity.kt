@@ -105,10 +105,69 @@ class ParserActivity : AppCompatActivity() {
                 mediaType = r.mediaType,
                 resolution = r.resolution,
                 durationSec = r.durationSec,
-                headers = HashMap(r.headers)
+                headers = HashMap(r.headers),
+                targetFormat = r.format
             )
             TaskManager.addTask(this, task, autoStart = true)
             Toast.makeText(this, "已加入后台下载队列（停留在当前页面）: ${task.title}", Toast.LENGTH_SHORT).show()
+        }
+
+        // 在单条解析卡片上添加「删减 M3U8 广告片段」与「记住网站偏好」按钮
+        (cardSingle as? LinearLayout)?.let { csLayout ->
+            val extraRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 16 }
+            }
+            val pal = ThemeManager.current()
+            val btnAdFilter = Button(this).apply {
+                text = "删减广告片段"
+                ThemeManager.styleCompactButton(this, pal.bgInput, getColor(R.color.accent_purple), pal.border, 8f, 12f, 10f, 9f, 38f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 10 }
+                setOnClickListener {
+                    val r = currentResult ?: return@setOnClickListener
+                    if (r.mediaType != "m3u8" && !r.url.contains(".m3u8", true)) {
+                        Toast.makeText(this@ParserActivity, "当前为直链文件，无 M3U8 片段", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    TaskDetailAndPrefsDialogs.showM3u8SegmentAdEditorDialog(
+                        this@ParserActivity, scope, r.url, r.headers
+                    ) { excl, keepAll ->
+                        val chosenTitle = etResTitle.text.toString().trim().ifBlank { r.title.ifBlank { "video" } }
+                        val task = DownloadTask(
+                            id = UUID.randomUUID().toString().take(8),
+                            title = chosenTitle,
+                            url = r.url,
+                            audioUrl = r.audioUrl,
+                            pageUrl = lastParsedUrl,
+                            mediaType = "m3u8",
+                            resolution = r.resolution,
+                            durationSec = r.durationSec,
+                            headers = HashMap(r.headers),
+                            excludedSegments = excl,
+                            keepAllSegments = keepAll
+                        )
+                        TaskManager.addTask(this@ParserActivity, task, autoStart = true)
+                        Toast.makeText(this@ParserActivity, "已按删片配置启动下载: ${task.title}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            val btnPref = Button(this).apply {
+                text = "记住网站偏好"
+                ThemeManager.styleCompactButton(this, pal.bgInput, getColor(R.color.accent_cyan), pal.border, 8f, 12f, 10f, 9f, 38f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    val r = currentResult
+                    TaskDetailAndPrefsDialogs.showSiteConfigAndPrefsDialog(
+                        this@ParserActivity,
+                        initialPageUrl = lastParsedUrl.ifBlank { etInput.text.toString().trim() },
+                        initialTitle = etResTitle.text.toString().trim(),
+                        initialVideoUrl = r?.url.orEmpty()
+                    )
+                }
+            }
+            extraRow.addView(btnAdFilter)
+            extraRow.addView(btnPref)
+            csLayout.addView(extraRow)
         }
 
         btnDownloadSegments.setOnClickListener {

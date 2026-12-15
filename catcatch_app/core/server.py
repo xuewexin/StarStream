@@ -386,6 +386,17 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             self._send_status_json()
             return
 
+        elif path == "/api/site-prefs":
+            qs_sp = parse_qs(parsed.query)
+            q_url = (qs_sp.get("url", [""])[0] or "").strip()
+            self._send_json_response(200, {
+                "success": True,
+                "site_configs": config.get("site_configs") or {},
+                "site_config": config.get_site_config(q_url) if q_url else (config.get("site_configs") or {}),
+                "preferences": config.get_site_preferences(q_url),
+            })
+            return
+
         elif path == "/api/fragments":
             from .download_stream import inspect_segment_folder_gaps, compute_video_key
             qs_f = parse_qs(parsed.query)
@@ -703,6 +714,74 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 data = json.loads(body.decode("utf-8"))
             except Exception:
                 pass
+
+        if path == "/api/site-prefs":
+            from catcatch_app.core.config import extract_site_domain
+            op = (data.get("op") or "").strip().lower()
+            if op == "save_rule":
+                dom = extract_site_domain(data.get("domain") or data.get("page_url") or "")
+                if not dom:
+                    self._send_json_response(400, {"success": False, "error": "缺少有效域名"})
+                    return
+                config.set_site_config(dom, {
+                    "download_type": str(data.get("download_type") or "auto"),
+                    "target_format": str(data.get("target_format") or "auto"),
+                    "proxy": str(data.get("proxy") or ""),
+                    "auto_filter_ads": bool(data.get("auto_filter_ads", True)),
+                    "token_refresh": data.get("token_refresh"),
+                })
+            elif op == "delete_rule":
+                dom = extract_site_domain(data.get("domain") or "")
+                if dom:
+                    config.delete_site_config(dom)
+            elif op == "delete_pref":
+                pid = str(data.get("pref_id") or data.get("id") or "").strip()
+                if pid:
+                    config.delete_site_preference(pid)
+            elif op == "delete_domain":
+                dom = extract_site_domain(data.get("domain") or "")
+                if dom:
+                    config.delete_site_config(dom)
+                    for p in list(config.get_site_preferences(dom)):
+                        config.delete_site_preference(p.get("id", ""))
+            elif op == "save_pref" or "page_url" in data or "domain" in data:
+                pu = str(data.get("page_url") or data.get("domain") or "").strip()
+                html_txt = str(data.get("html_text") or "").strip()
+                if not html_txt and pu.startswith(("http://", "https://")) and not data.get("title_locator"):
+                    try:
+                        from catcatch_app.core.video_parser import _build_session, _fetch_with_proxy_fallback
+                        r_p, _ = _fetch_with_proxy_fallback(_build_session(pu), pu, timeout=5)
+                        if r_p is not None and r_p.status_code == 200:
+                            html_txt = r_p.text or ""
+                    except Exception:
+                        pass
+                saved = config.record_site_preference(
+                    page_url=pu,
+                    title=str(data.get("title") or "").strip(),
+                    video_url=str(data.get("video_url") or "").strip(),
+                    target_format=str(data.get("target_format") or "").strip(),
+                    title_locator=str(data.get("title_locator") or "").strip(),
+                    video_locator=str(data.get("video_locator") or "").strip(),
+                    html_text=html_txt,
+                    pref_mode=str(data.get("pref_mode") or "prefer").strip(),
+                    auto_filter_ads=data.get("auto_filter_ads"),
+                    token_refresh=data.get("token_refresh"),
+                    pref_id=str(data.get("pref_id") or data.get("id") or "").strip(),
+                    priority=int(data.get("priority") or 0),
+                )
+                self._send_json_response(200, {
+                    "success": True,
+                    "saved": saved,
+                    "site_configs": config.get("site_configs") or {},
+                    "preferences": config.get_site_preferences(),
+                })
+                return
+            self._send_json_response(200, {
+                "success": True,
+                "site_configs": config.get("site_configs") or {},
+                "preferences": config.get_site_preferences(),
+            })
+            return
 
         if path == "/api/tasks":
             try:
@@ -1465,6 +1544,15 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             task_info["del_after_done"] = not bool(item.get("keepSegments") or item.get("keep_segments"))
         elif "delAfterDone" in item or "del_after_done" in item:
             task_info["del_after_done"] = bool(item.get("delAfterDone", item.get("del_after_done")))
+
+        site_cfg = config.get_site_config(page_url or ref_url or url)
+        if site_cfg:
+            if site_cfg.get("target_format") and site_cfg["target_format"] not in ("auto", "") and not item.get("target_format") and not item.get("targetFormat"):
+                task_info["target_format"] = site_cfg["target_format"]
+            if "auto_filter_ads" in site_cfg and site_cfg["auto_filter_ads"] is not None and "auto_filter_ads" not in item and "autoFilterAds" not in item:
+                task_info["auto_filter_ads"] = bool(site_cfg["auto_filter_ads"])
+            if "token_refresh" in site_cfg and site_cfg["token_refresh"] is not None and "token_refresh_enabled" not in item:
+                task_info["token_refresh_enabled"] = bool(site_cfg["token_refresh"])
 
         auto_start = bool(item.get("auto_start")) if "auto_start" in item else bool(config.get("auto_start_tasks", True))
         task_id = task_manager.add_task(task_info, auto_start=auto_start)

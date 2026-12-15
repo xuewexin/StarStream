@@ -91,7 +91,17 @@ object TaskManager {
                     mergeScope = o.optString("mergeScope", "with_existing").ifBlank { "with_existing" },
                     targetFolder = o.optString("targetFolder", ""),
                     cacheFolderPath = o.optString("cacheFolderPath", ""),
-                    missingSegmentsSummary = o.optString("missingSegmentsSummary", "")
+                    missingSegmentsSummary = o.optString("missingSegmentsSummary", ""),
+                    targetFormat = o.optString("targetFormat", ""),
+                    proxyOverride = o.optString("proxyOverride", ""),
+                    tokenRefreshEnabled = if (o.isNull("tokenRefreshEnabled")) null else o.optBoolean("tokenRefreshEnabled"),
+                    excludedSegments = buildList {
+                        o.optJSONArray("excludedSegments")?.let { ex ->
+                            for (j in 0 until ex.length()) add(ex.optInt(j))
+                        }
+                    },
+                    keepAllSegments = o.optBoolean("keepAllSegments", false),
+                    autoFilterAds = if (!o.has("autoFilterAds") || o.isNull("autoFilterAds")) null else o.optBoolean("autoFilterAds")
                 )
 
                 // 启动自愈核查：若历史任务已达 98%+ 或本地已存在有效输出文件，直接标为已完成
@@ -310,6 +320,13 @@ object TaskManager {
                 put("targetFolder", t.targetFolder)
                 put("cacheFolderPath", t.cacheFolderPath)
                 put("missingSegmentsSummary", t.missingSegmentsSummary)
+                put("targetFormat", t.targetFormat)
+                put("proxyOverride", t.proxyOverride)
+                if (t.tokenRefreshEnabled == null) put("tokenRefreshEnabled", JSONObject.NULL)
+                else put("tokenRefreshEnabled", t.tokenRefreshEnabled)
+                put("excludedSegments", JSONArray(t.excludedSegments))
+                put("keepAllSegments", t.keepAllSegments)
+                if (t.autoFilterAds == null) put("autoFilterAds", org.json.JSONObject.NULL) else put("autoFilterAds", t.autoFilterAds)
             })
         }
         return arr
@@ -371,7 +388,17 @@ object TaskManager {
                     mergeScope = o.optString("mergeScope", "with_existing").ifBlank { "with_existing" },
                     targetFolder = o.optString("targetFolder", ""),
                     cacheFolderPath = o.optString("cacheFolderPath", ""),
-                    missingSegmentsSummary = o.optString("missingSegmentsSummary", "")
+                    missingSegmentsSummary = o.optString("missingSegmentsSummary", ""),
+                    targetFormat = o.optString("targetFormat", ""),
+                    proxyOverride = o.optString("proxyOverride", ""),
+                    tokenRefreshEnabled = if (o.isNull("tokenRefreshEnabled")) null else o.optBoolean("tokenRefreshEnabled"),
+                    excludedSegments = buildList {
+                        o.optJSONArray("excludedSegments")?.let { ex ->
+                            for (j in 0 until ex.length()) add(ex.optInt(j))
+                        }
+                    },
+                    keepAllSegments = o.optBoolean("keepAllSegments", false),
+                    autoFilterAds = if (!o.has("autoFilterAds") || o.isNull("autoFilterAds")) null else o.optBoolean("autoFilterAds")
                 )
             )
             existingIds.add(id)
@@ -409,9 +436,33 @@ object TaskManager {
 
     fun getAllTasks(): List<DownloadTask> = tasks.toList()
 
+    fun isTokenRefreshEnabled(task: DownloadTask): Boolean {
+        return task.tokenRefreshEnabled ?: AppConfig.autoTokenRefresh
+    }
+
+    fun isAdFilterEnabled(task: DownloadTask): Boolean {
+        if (task.keepAllSegments) return false
+        return task.autoFilterAds ?: AppConfig.autoFilterM3u8Ads
+    }
+
     @Synchronized
     fun addTask(context: Context, task: DownloadTask, autoStart: Boolean = true): DownloadTask {
         ensureInit(context)
+        val siteCfg = AppConfig.getSiteConfig(task.pageUrl.ifBlank { task.url })
+        if (siteCfg != null) {
+            if (task.targetFormat.isBlank() && siteCfg.targetFormat !in setOf("", "auto")) {
+                task.targetFormat = siteCfg.targetFormat
+            }
+            if (task.proxyOverride.isBlank() && siteCfg.proxy.isNotBlank()) {
+                task.proxyOverride = siteCfg.proxy
+            }
+            if (task.tokenRefreshEnabled == null && siteCfg.tokenRefresh != null) {
+                task.tokenRefreshEnabled = siteCfg.tokenRefresh
+            }
+            if (task.autoFilterAds == null) {
+                task.autoFilterAds = siteCfg.autoFilterAds
+            }
+        }
         val activeDup = tasks.find {
             it.url == task.url &&
                 it.audioUrl == task.audioUrl &&
@@ -599,7 +650,9 @@ object TaskManager {
         val appCtx = context.applicationContext
         scope.launch(Dispatchers.IO) {
             try {
-                CredentialRefresher.refreshTaskCredentials(task, rotateUa = true)
+                if (isTokenRefreshEnabled(task)) {
+                    CredentialRefresher.refreshTaskCredentials(task, rotateUa = true)
+                }
             } finally {
                 synchronized(this@TaskManager) {
                     val stillActive = retryingIds.remove(taskId)
@@ -651,7 +704,7 @@ object TaskManager {
      */
     suspend fun refreshAllTaskTokens(context: Context): Int = withContext(Dispatchers.IO) {
         ensureInit(context)
-        val targets = tasks.filter { it.status != TaskStatus.COMPLETED && it.url.startsWith("http") }
+        val targets = tasks.filter { it.status != TaskStatus.COMPLETED && it.url.startsWith("http") && isTokenRefreshEnabled(it) }
         var count = 0
         for (t in targets) {
             try {
@@ -675,7 +728,7 @@ object TaskManager {
         ensureInit(context)
         val task = tasks.find { it.id == taskId } ?: return
         scope.launch(Dispatchers.IO) {
-            val ok = CredentialRefresher.refreshTaskCredentials(task, rotateUa = true)
+            val ok = CredentialRefresher.refreshTaskCredentials(task, rotateUa = true, force = true)
             runners[taskId]?.requestTokenBoost()
             notifyChanged()
             withContext(Dispatchers.Main) {
@@ -685,6 +738,291 @@ object TaskManager {
                 onDone(ok)
             }
         }
+    }
+
+    @Synchronized
+    fun updateTaskDetails(
+        context: Context,
+        taskId: String,
+        newTitle: String,
+        newUrl: String,
+        newProxy: String,
+        newTargetFormat: String,
+        newTokenRefresh: Boolean?,
+        excludedSegments: List<Int>,
+        keepAllSegments: Boolean,
+        newAutoFilterAds: Boolean? = null
+    ) {
+        ensureInit(context)
+        val task = tasks.find { it.id == taskId } ?: return
+        if (newTitle.isNotBlank() && newTitle.trim() != task.title) {
+            renameTask(context, taskId, newTitle.trim())
+        }
+        if (newUrl.isNotBlank()) task.url = newUrl.trim()
+        task.proxyOverride = newProxy.trim()
+        task.targetFormat = newTargetFormat.trim().lowercase()
+        task.tokenRefreshEnabled = newTokenRefresh
+        task.autoFilterAds = newAutoFilterAds
+        task.excludedSegments = excludedSegments.filter { it > 0 }.distinct().sorted()
+        task.keepAllSegments = keepAllSegments
+        notifyChanged()
+    }
+
+    /**
+     * 对已完成任务在修改格式或删减广告片段后，重新导出一份新文件（支持保留或删除原源文件）。
+     * 返回 Pair(status, message):
+     *   status = "exported" -> 已导出完成
+     *   status = "redownload" -> 缓存分片已清理且需要按新规则重新下载导出
+     *   status = "failed" -> 失败
+     */
+    fun reexportCompletedTask(
+        context: Context,
+        taskId: String,
+        newTargetFormat: String,
+        keepSource: Boolean,
+        exclusionsChanged: Boolean
+    ): Pair<String, String> {
+        ensureInit(context)
+        val ctx = context.applicationContext
+        val task = tasks.find { it.id == taskId } ?: return "failed" to "未找到对应任务"
+        val oldOut = task.outputPath.trim()
+        val oldFile = if (oldOut.isNotBlank()) File(oldOut) else null
+        val fmt = newTargetFormat.trim().lowercase().trimStart('.')
+        val safeBase = SegmentCacheHelper.sanitizeFileName(task.baseTitle.ifBlank { SegmentCacheHelper.stripSegmentSuffix(task.title) })
+        val outDir = oldFile?.parentFile?.takeIf { it.exists() }
+            ?: File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MOVIES), "StarStream").apply { mkdirs() }
+
+        val folder = if (task.cacheFolderPath.isNotBlank() && File(task.cacheFolderPath).exists()) {
+            File(task.cacheFolderPath)
+        } else {
+            SegmentCacheHelper.resolveVideoSegmentFolder(ctx, task.url, safeBase, task.targetFolder)
+        }
+        val gaps = SegmentCacheHelper.inspectFolderGaps(folder)
+        val hasCache = folder.exists() && gaps.presentCount > 0
+
+        if (exclusionsChanged && hasCache) {
+            val excl = task.excludedSegments.toMutableSet()
+            val hasZero = folder.listFiles()?.any { it.name.contains("segment_00000") } == true
+            val segFiles = folder.listFiles()
+                ?.filter { f ->
+                    val low = f.name.lowercase()
+                    f.isFile && (low.endsWith(".ts") || low.endsWith(".m4s")) && !low.startsWith("combined") && !low.startsWith("_") && f.length() > 0
+                }
+                ?.mapNotNull { f ->
+                    val num = Regex("\\d+").findAll(f.name).lastOrNull()?.value?.toIntOrNull() ?: return@mapNotNull null
+                    val idx1 = if (hasZero || f.name.contains("segment_00000")) num + 1 else num
+                    if (idx1 in excl) null else (idx1 to f)
+                }
+                ?.sortedBy { it.first }
+                ?.map { it.second }
+                ?: emptyList()
+            if (segFiles.isNotEmpty()) {
+                val tsFile = File(ctx.cacheDir, "reexport_${System.currentTimeMillis()}.mp4")
+                val tmpMux = AndroidMediaMuxer.mergeSegmentsToMp4(
+                    tmpDir = folder,
+                    segFiles = segFiles,
+                    outputMp4 = tsFile,
+                    transcodeMp4 = task.transcodeMp4
+                )
+                if (tmpMux && tsFile.exists() && tsFile.length() > 64) {
+                    val finalExt = if (fmt.isNotBlank() && fmt !in setOf("auto", "original")) fmt else "mp4"
+                    var finalFile = File(outDir, "${safeBase}_去广告_${System.currentTimeMillis() % 10000}.$finalExt")
+                    var seq = 1
+                    while (finalFile.exists() || (oldFile != null && finalFile.absolutePath == oldFile.absolutePath)) {
+                        finalFile = File(outDir, "${safeBase}_去广告_${System.currentTimeMillis() % 10000}_$seq.$finalExt")
+                        seq++
+                    }
+                    val convOk = if (finalExt == "mp4") {
+                        tsFile.copyTo(finalFile, overwrite = true)
+                        finalFile.exists() && finalFile.length() > 64
+                    } else {
+                        AndroidMediaMuxer.convertFileFormat(tsFile, finalExt, finalFile, reencode = false)
+                    }
+                    tsFile.delete()
+                    if (convOk && finalFile.exists() && finalFile.length() > 64) {
+                        if (AppConfig.saveToGallery) {
+                            AndroidMediaMuxer.exportVideoToSystemGallery(ctx, finalFile, finalFile.nameWithoutExtension)
+                        }
+                        if (!keepSource && oldFile != null && oldFile.exists() && oldFile.absolutePath != finalFile.absolutePath) {
+                            oldFile.delete()
+                        }
+                        synchronized(this) {
+                            task.outputPath = finalFile.absolutePath
+                            task.totalBytes = finalFile.length()
+                            task.downloadedBytes = finalFile.length()
+                            notifyChanged()
+                        }
+                        return "exported" to finalFile.name
+                    }
+                }
+                tsFile.delete()
+            }
+        }
+
+        if (exclusionsChanged && (task.mediaType == "m3u8" || task.url.contains(".m3u8", true))) {
+            if (!keepSource && oldFile != null && oldFile.exists()) oldFile.delete()
+            retryTask(ctx, taskId)
+            return "redownload" to "本地分片已清理，已按新广告删片规则重新下载导出"
+        }
+
+        if (oldFile != null && oldFile.exists() && fmt.isNotBlank() && fmt !in setOf("auto", "original")) {
+            var destFile = File(outDir, "${safeBase}_export_${System.currentTimeMillis() % 10000}.$fmt")
+            var seq = 1
+            while (destFile.exists() || destFile.absolutePath == oldFile.absolutePath) {
+                destFile = File(outDir, "${safeBase}_export_${System.currentTimeMillis() % 10000}_$seq.$fmt")
+                seq++
+            }
+            val ok = AndroidMediaMuxer.convertFileFormat(oldFile, fmt, destFile, reencode = false)
+                || AndroidMediaMuxer.convertFileFormat(oldFile, fmt, destFile, reencode = true)
+            if (ok && destFile.exists() && destFile.length() > 64) {
+                if (fmt in setOf("mp4", "mkv", "mov") && AppConfig.saveToGallery) {
+                    AndroidMediaMuxer.exportVideoToSystemGallery(ctx, destFile, destFile.nameWithoutExtension)
+                }
+                if (!keepSource && oldFile.absolutePath != destFile.absolutePath) {
+                    oldFile.delete()
+                }
+                synchronized(this) {
+                    task.outputPath = destFile.absolutePath
+                    task.totalBytes = destFile.length()
+                    task.downloadedBytes = destFile.length()
+                    notifyChanged()
+                }
+                return "exported" to destFile.name
+            }
+            return "failed" to "格式转换失败，请检查文件编码"
+        }
+
+        return "failed" to "未找到可供重新导出的源文件"
+    }
+
+    @Synchronized
+    fun completeMissingSegments(context: Context, taskId: String) {
+        ensureInit(context)
+        val task = tasks.find { it.id == taskId } ?: return
+        runners.remove(taskId)?.cancel(supersededByNew = true)
+        task.segmentsOnly = false
+        task.mergeScope = "with_existing"
+        task.errorMsg = ""
+        task.status = TaskStatus.WAITING
+        task.speedText = "准备补齐缺失分片..."
+        notifyChanged()
+        schedulePendingTasks(context.applicationContext)
+    }
+
+    data class CacheScanReport(
+        val appCacheBytes: Long,
+        val appCacheFiles: Int,
+        val redundantSegDirs: Int,
+        val redundantSegBytes: Long,
+        val totalSegDirs: Int,
+        val totalSegBytes: Long
+    )
+
+    fun scanAppCacheAndSegments(context: Context): CacheScanReport {
+        val ctx = context.applicationContext
+        var appBytes = 0L
+        var appFiles = 0
+        var redSegDirs = 0
+        var redSegBytes = 0L
+        var totSegDirs = 0
+        var totSegBytes = 0L
+
+        val activeTaskIds = tasks.filter { it.status in listOf(TaskStatus.DOWNLOADING, TaskStatus.WAITING, TaskStatus.MUXING, TaskStatus.PAUSED) }
+            .map { it.id }.toSet()
+
+        ctx.cacheDir.listFiles()?.forEach { f ->
+            if (f.name == "Temp_Segments" && f.isDirectory) {
+                f.listFiles()?.forEach { sub ->
+                    if (sub.isDirectory) {
+                        val sz = sub.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                        totSegDirs++
+                        totSegBytes += sz
+                        val info = SegmentCacheHelper.inspectFolderGaps(sub)
+                        val isUsedByActive = tasks.any {
+                            it.status != TaskStatus.COMPLETED &&
+                                (it.cacheFolderPath == sub.absolutePath ||
+                                    (info.videoKey.isNotEmpty() && SegmentCacheHelper.computeVideoKey(it.url) == info.videoKey))
+                        }
+                        if (!isUsedByActive) {
+                            redSegDirs++
+                            redSegBytes += sz
+                        }
+                    }
+                }
+            } else if (f.isDirectory && (f.name.startsWith("seg_") || f.name.startsWith("dash_"))) {
+                val sz = f.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                totSegDirs++
+                totSegBytes += sz
+                val tid = f.name.substringAfter('_')
+                if (tid !in activeTaskIds) {
+                    redSegDirs++
+                    redSegBytes += sz
+                }
+            } else {
+                f.walkTopDown().filter { it.isFile }.forEach { leaf ->
+                    appFiles++
+                    appBytes += leaf.length()
+                }
+            }
+        }
+        return CacheScanReport(appBytes, appFiles, redSegDirs, redSegBytes, totSegDirs, totSegBytes)
+    }
+
+    data class CacheCleanResult(val deletedFiles: Int, val deletedDirs: Int, val freedBytes: Long)
+
+    fun cleanAppCacheAndSegments(
+        context: Context,
+        cleanAppCache: Boolean,
+        cleanRedundantSegments: Boolean,
+        cleanAllSegments: Boolean = false
+    ): CacheCleanResult {
+        val ctx = context.applicationContext
+        var delFiles = 0
+        var delDirs = 0
+        var freed = 0L
+        val activeTaskIds = tasks.filter { it.status in listOf(TaskStatus.DOWNLOADING, TaskStatus.WAITING, TaskStatus.MUXING, TaskStatus.PAUSED) }
+            .map { it.id }.toSet()
+
+        ctx.cacheDir.listFiles()?.forEach { f ->
+            if (f.name == "Temp_Segments" && f.isDirectory) {
+                if (cleanAllSegments || cleanRedundantSegments) {
+                    f.listFiles()?.forEach { sub ->
+                        if (sub.isDirectory) {
+                            val info = SegmentCacheHelper.inspectFolderGaps(sub)
+                            val isUsedByActive = tasks.any {
+                                it.status != TaskStatus.COMPLETED &&
+                                    (it.cacheFolderPath == sub.absolutePath ||
+                                        (info.videoKey.isNotEmpty() && SegmentCacheHelper.computeVideoKey(it.url) == info.videoKey))
+                            }
+                            if (cleanAllSegments || !isUsedByActive) {
+                                val sz = sub.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                                if (sub.deleteRecursively()) {
+                                    delDirs++
+                                    freed += sz
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (f.isDirectory && (f.name.startsWith("seg_") || f.name.startsWith("dash_"))) {
+                val tid = f.name.substringAfter('_')
+                if (cleanAllSegments || (cleanRedundantSegments && tid !in activeTaskIds)) {
+                    val sz = f.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                    if (f.deleteRecursively()) {
+                        delDirs++
+                        freed += sz
+                    }
+                }
+            } else if (cleanAppCache) {
+                val sz = f.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                val cnt = f.walkTopDown().filter { it.isFile }.count()
+                if (f.deleteRecursively()) {
+                    delFiles += cnt
+                    freed += sz
+                }
+            }
+        }
+        return CacheCleanResult(delFiles, delDirs, freed)
     }
 
     @Synchronized

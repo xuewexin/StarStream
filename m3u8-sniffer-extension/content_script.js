@@ -146,13 +146,256 @@
     }, true);
   } catch (e) {}
 
+  // ==================== 网站视频偏好记忆 & 实时 DOM 定位提取 ====================
+  let extSitePrefs = [];
+  function loadExtSitePrefs() {
+    try {
+      chrome.storage.local.get(['sitePreferences'], (res) => {
+        if (res && Array.isArray(res.sitePreferences)) {
+          extSitePrefs = res.sitePreferences;
+        }
+      });
+    } catch (e) {}
+  }
+  loadExtSitePrefs();
+
+  function extNormalizeHost(u) {
+    try {
+      const h = new URL(u.includes('://') ? u : `https://${u}`).hostname.toLowerCase();
+      return h.startsWith('www.') && h.length > 4 ? h.slice(4) : h;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function extDomainMatches(pageHost, prefDom) {
+    if (!pageHost || !prefDom) return false;
+    const d = prefDom.toLowerCase().replace(/^www\./, '');
+    if (pageHost === d || pageHost.endsWith('.' + d)) return true;
+    const hp = pageHost.split('.');
+    const dp = d.split('.');
+    if (hp.length >= 2 && dp.length >= 2) {
+      return hp.slice(-2).join('.') === dp.slice(-2).join('.');
+    }
+    return false;
+  }
+
+  function extNormalizePageKey(u) {
+    try {
+      const urlObj = new URL(u);
+      const drop = new Set(['t', 'ts', 'timestamp', '_', 'rand', 'nonce', 'c', 'spm', 'from', 'ref', 'share', 'st', 'e', 'token', 'sign', 'sig', 'expires', 'expire', 'exp', 'auth', 'auth_key', 'key', 'fbclid', 'gclid']);
+      const kept = [];
+      Array.from(urlObj.searchParams.keys()).sort().forEach((k) => {
+        const kl = k.toLowerCase();
+        if (drop.has(kl) || kl.startsWith('utm_')) return;
+        const v = urlObj.searchParams.get(k);
+        if (v) kept.push(`${k}=${v}`);
+      });
+      const host = urlObj.hostname.toLowerCase().replace(/^www\./, '');
+      const path = (urlObj.pathname || '').replace(/\/+$/, '');
+      return kept.length ? `${host}${path}?${kept.join('&')}` : `${host}${path}`;
+    } catch (e) {
+      return String(u || '').split('#')[0];
+    }
+  }
+
+  function getSortedDomainPreferRules(pageUrl) {
+    const pageHost = extNormalizeHost(pageUrl || window.location.href);
+    if (!pageHost || !Array.isArray(extSitePrefs)) return [];
+    return extSitePrefs
+      .filter((p) => (p.pref_mode || 'prefer') !== 'exclude' && extDomainMatches(pageHost, p.domain || ''))
+      .slice()
+      .sort((a, b) => {
+        const pa = Number(a.priority) || 0;
+        const pb = Number(b.priority) || 0;
+        if (pa !== pb) return pb - pa;
+        return (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0);
+      });
+  }
+
+  function extractTitleByLocatorFromDom(rule) {
+    const r = String(rule || '').trim();
+    if (!r) return '';
+    const noiseRe = /^(?:首页|登录|注册|播放器|无标题|untitled|index|default|video|loading|请稍候)$/i;
+    const cleanTxt = (s) => String(s || '')
+      .replace(/\s+/g, ' ')
+      .replace(/^(?:正在播放|当前播放|在线播放|高清观看|免费观看)\s*[:：]?\s*/i, '')
+      .trim();
+    try {
+      let el = null;
+      if (r.startsWith('meta:')) {
+        const mk = r.slice(5).trim();
+        const m = document.querySelector(`meta[property="${CSS.escape(mk)}"], meta[name="${CSS.escape(mk)}"]`);
+        if (m && m.getAttribute('content')) {
+          const val = cleanTxt(m.getAttribute('content'));
+          return val.length >= 2 && !noiseRe.test(val) ? val : '';
+        }
+        return '';
+      }
+      if (r.startsWith('json:')) {
+        const jk = r.slice(5).trim();
+        const re = new RegExp(`"${jk.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s*:\\s*"([^"\\\\]{2,120})"`, 'i');
+        const scripts = document.querySelectorAll('script');
+        for (const sc of scripts) {
+          const mm = (sc.textContent || '').match(re);
+          if (mm && mm[1]) {
+            const val = cleanTxt(mm[1]);
+            if (val.length >= 2 && !noiseRe.test(val)) return val;
+          }
+        }
+        return '';
+      }
+      if (r.startsWith('id:') && r.includes('>')) {
+        const [cid, ctag] = r.slice(3).split('>', 2);
+        el = document.querySelector(`#${CSS.escape(cid.trim())} ${ctag.trim()}`);
+      } else if (r.startsWith('class:') && r.includes('>')) {
+        const [ccls, ctag] = r.slice(6).split('>', 2);
+        el = document.querySelector(`.${CSS.escape(ccls.trim())} ${ctag.trim()}`);
+      } else if (r.startsWith('tag:')) {
+        el = document.querySelector(r.slice(4).trim());
+      } else {
+        el = document.querySelector(r);
+      }
+      if (el && el.textContent) {
+        const val = cleanTxt(el.textContent);
+        if (val.length >= 2 && !noiseRe.test(val)) return val;
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function inferLocatorsFromLiveDom(targetTitle, targetVideoUrl) {
+    let tLoc = '';
+    let vLoc = '';
+    const rawT = String(targetTitle || '').trim();
+    const cleanT = rawT.replace(/^[《「【"'\s]+|[》」】"'\s]+$/g, '').trim();
+    const genericCls = new Set(['active', 'clearfix', 'wrap', 'wrapper', 'container', 'content', 'main', 'box', 'row', 'col', 'item', 'inner', 'header', 'footer']);
+
+    if (cleanT.length >= 2) {
+      const cands = [];
+      try {
+        const nodes = document.querySelectorAll('h1,h2,h3,h4,h5,h6,span,p,li,a,div');
+        nodes.forEach((el) => {
+          const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!txt || (!txt.includes(cleanT) && (!rawT || !txt.includes(rawT)))) return;
+          if (txt.length > Math.max(cleanT.length + 50, 140)) return;
+          const tagL = el.tagName.toLowerCase();
+          const priBase = tagL.startsWith('h') ? 0 : (tagL !== 'div' ? 1 : 2);
+          if (el.id && /^[a-zA-Z0-9_-]+$/.test(el.id)) {
+            cands.push({ pri: priBase, len: txt.length, rule: `#${el.id}` });
+          }
+          if (el.classList && el.classList.length > 0) {
+            const clsList = Array.from(el.classList).filter((c) => c.length >= 2 && !genericCls.has(c.toLowerCase()));
+            if (clsList.length > 0) {
+              const bestC = clsList.find((c) => /title|name/i.test(c)) || clsList[0];
+              if (/^[a-zA-Z0-9_-]+$/.test(bestC)) {
+                cands.push({ pri: priBase, len: txt.length, rule: `${tagL}.${bestC}` });
+              }
+            }
+          }
+          const parent = el.parentElement;
+          if (parent) {
+            if (parent.id && /^[a-zA-Z0-9_-]+$/.test(parent.id)) {
+              cands.push({ pri: 3, len: txt.length, rule: `id:${parent.id}>${tagL}` });
+            } else if (parent.classList && parent.classList.length > 0) {
+              const pCls = Array.from(parent.classList).filter((c) => c.length >= 2 && !genericCls.has(c.toLowerCase()));
+              if (pCls.length > 0 && /^[a-zA-Z0-9_-]+$/.test(pCls[0])) {
+                cands.push({ pri: 4, len: txt.length, rule: `class:${pCls[0]}>${tagL}` });
+              }
+            }
+          }
+          if (tagL.startsWith('h')) {
+            cands.push({ pri: 5, len: txt.length, rule: `tag:${tagL}` });
+          }
+        });
+      } catch (e) {}
+
+      try {
+        document.querySelectorAll('meta[property], meta[name]').forEach((m) => {
+          const content = (m.getAttribute('content') || '').trim();
+          const key = m.getAttribute('property') || m.getAttribute('name') || '';
+          if (key && content.includes(cleanT)) {
+            cands.push({ pri: 5, len: content.length, rule: `meta:${key}` });
+          }
+        });
+      } catch (e) {}
+
+      cands.sort((a, b) => (a.pri - b.pri) || (a.len - b.len));
+      for (const c of cands) {
+        const ext = extractTitleByLocatorFromDom(c.rule);
+        if (ext && (ext === cleanT || ext === rawT || (ext.includes(cleanT) && ext.length <= cleanT.length + 16))) {
+          tLoc = c.rule;
+          break;
+        }
+      }
+    }
+
+    const cleanV = String(targetVideoUrl || '').trim();
+    if (cleanV) {
+      const vBase = cleanV.split('?')[0];
+      const vTok = vBase.replace(/\/+$/, '').split('/').pop() || vBase;
+      const vSearch = vTok.length >= 5 ? vTok : vBase;
+      try {
+        const htmlTxt = document.documentElement ? document.documentElement.innerHTML : '';
+        if (htmlTxt.includes('player_aaaa') && htmlTxt.includes(vSearch)) {
+          vLoc = 'script:player_aaaa';
+        } else {
+          const esc = vSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const jm = htmlTxt.match(new RegExp(`"(url|video_url|videoUrl|file|play_url|src)"\\s*:\\s*"[^"]*${esc}`, 'i'));
+          if (jm && jm[1]) {
+            vLoc = `json:${jm[1]}`;
+          } else if (document.querySelector(`video[src*="${vSearch}"], video source[src*="${vSearch}"]`)) {
+            vLoc = 'tag:video_source';
+          } else {
+            try {
+              const uo = new URL(cleanV);
+              const segs = uo.pathname.split('/').filter(Boolean);
+              if (segs.length >= 2) vLoc = `path:/${segs[0]}/${segs[1]}`;
+              else if (segs.length === 1) vLoc = `path:/${segs[0]}`;
+            } catch (e) {}
+          }
+        }
+      } catch (e) {}
+    }
+    return { title_locator: tLoc, video_locator: vLoc };
+  }
+
+  function extractPrefTitlesFromDom(pageUrl) {
+    const rules = getSortedDomainPreferRules(pageUrl || window.location.href);
+    const out = [];
+    const seen = new Set();
+    const curKey = extNormalizePageKey(pageUrl || window.location.href);
+    for (const r of rules) {
+      if (curKey && r.page_key && r.page_key === curKey && r.title) {
+        const t0 = String(r.title).trim();
+        if (t0 && !seen.has(t0.toLowerCase())) {
+          seen.add(t0.toLowerCase());
+          out.push(t0);
+        }
+      }
+      if (r.title_locator) {
+        const ext = extractTitleByLocatorFromDom(r.title_locator);
+        if (ext && !seen.has(ext.toLowerCase())) {
+          seen.add(ext.toLowerCase());
+          out.push(ext);
+        }
+      }
+    }
+    return out;
+  }
+
   if (typeof ExtI18n !== 'undefined') {
     ExtI18n.initLang();
   }
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'local' && changes.extension_language && typeof ExtI18n !== 'undefined') {
-        ExtI18n.setLang(changes.extension_language.newValue);
+      if (area === 'local') {
+        if (changes.extension_language && typeof ExtI18n !== 'undefined') {
+          ExtI18n.setLang(changes.extension_language.newValue);
+        }
+        if (changes.sitePreferences) {
+          extSitePrefs = Array.isArray(changes.sitePreferences.newValue) ? changes.sitePreferences.newValue : [];
+        }
       }
     });
   } catch (e) {}
@@ -276,7 +519,9 @@
         title = '';
       }
     }
-    // 移除末尾播放器标识与站点噪声后缀（含 91Porn / Chinese homemade video / 常见影视站）
+    // 移除前缀与末尾播放器标识与站点噪声后缀（含 91Porn / MacCMS 影视站）
+    title = title.replace(/^(?:正在播放|当前播放|在线播放|高清观看)\s*[:：]?\s*/i, '');
+    title = title.replace(/\s*[-_—|]?\s*(?:第\s*\d+\s*[集话期]|高清观看|完整版在线|免费在线).*$/i, '');
     title = title.replace(/\s*[-_—|]\s*(DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\s*$/i, '');
     title = title.replace(/\s*[-_—|]\s*(?:Chinese\s+homemade\s+video|91\s*Porn|91视频|国产自拍).*$/i, '');
     title = title.replace(/\s*[-_—|]\s*(在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$/i, '');
@@ -733,6 +978,7 @@
     const list = [];
     const seen = new Set();
     let matchedSpecific = false;
+    let prefMatched = false;
 
     function pushCand(raw, cleanSuffix = true, isSpecific = false) {
       if (!raw || typeof raw !== 'string') return;
@@ -766,6 +1012,15 @@
         list.push(s);
       }
     }
+
+    // -1. 最高优先级：按网站偏好定位规则（支持全站域名生效 + 自定义优先级/时间排序）实时抓取当前页片名
+    try {
+      const prefTitles = extractPrefTitlesFromDom(window.location.href);
+      if (prefTitles.length > 0) {
+        prefMatched = true;
+        prefTitles.forEach((pt) => pushCand(pt, false, true));
+      }
+    } catch (e) {}
 
     // 0. 若传入 streamUrl，优先精准定位该流所属的 DOM 节点 / 卡片容器 / 内联 JSON，实现多视频页面一视频一标题！
     let resolvedEl = (mediaEl && mediaEl.nodeType === 1) ? mediaEl : null;
@@ -843,7 +1098,7 @@
     pushCand(document.title, false);
     if (extraTabTitle) pushCand(extraTabTitle, true);
 
-    return { candidates: list.slice(0, 12), matchedSpecific };
+    return { candidates: list.slice(0, 12), matchedSpecific, prefMatched };
   }
 
   function collectTitleCandidates(mediaEl, extraTabTitle = '', streamUrl = '') {
@@ -851,6 +1106,16 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message && message.action === 'FIND_PREF_LOCATORS') {
+      try {
+        const loc = inferLocatorsFromLiveDom(message.title || '', message.videoUrl || '');
+        sendResponse({ success: true, ...loc });
+      } catch (e) {
+        sendResponse({ success: false, title_locator: '', video_locator: '' });
+      }
+      return true;
+    }
+
     if (message && message.action === 'GET_ACTIVE_VIDEO_TITLE') {
       try {
         const ctx = collectTitleContext(null, '', message.streamUrl || '');
@@ -858,10 +1123,11 @@
           success: true,
           title: ctx.candidates[0] || cleanVideoTitle(document.title),
           candidates: ctx.candidates,
-          matchedSpecific: ctx.matchedSpecific
+          matchedSpecific: ctx.matchedSpecific,
+          prefMatched: ctx.prefMatched
         });
       } catch (e) {
-        sendResponse({ success: false, title: cleanVideoTitle(document.title), candidates: [], matchedSpecific: false });
+        sendResponse({ success: false, title: cleanVideoTitle(document.title), candidates: [], matchedSpecific: false, prefMatched: false });
       }
       return true;
     }

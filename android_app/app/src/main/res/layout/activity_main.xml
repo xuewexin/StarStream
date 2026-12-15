@@ -175,6 +175,49 @@
                 android:layout_height="1dp"
                 android:background="@color/border_subtle" />
 
+            <!-- 下载列表搜索栏 -->
+            <LinearLayout
+                android:id="@+id/layout_download_search"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:background="@color/bg_panel"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="4dp">
+
+                <EditText
+                    android:id="@+id/et_download_search"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:background="@null"
+                    android:hint="搜索任务名称、网址或错误信息..."
+                    android:imeOptions="actionSearch"
+                    android:inputType="text"
+                    android:maxLines="1"
+                    android:paddingHorizontal="6dp"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_muted"
+                    android:textSize="12.5sp" />
+
+                <TextView
+                    android:id="@+id/btn_clear_download_search"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center"
+                    android:paddingHorizontal="8dp"
+                    android:text="清除"
+                    android:textColor="@color/accent_blue"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/border_subtle" />
+
             <!-- 多选操作栏（统一常规深灰底，仅在多选模式下显示；操作任一已选任务同样作用于整体） -->
             <LinearLayout
                 android:id="@+id/layout_selection_bar"

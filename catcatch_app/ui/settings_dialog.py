@@ -364,6 +364,22 @@ class SettingsDialog(QDialog):
         c_row2.addWidget(self.auto_check_update_cb)
         c_row2.addStretch()
         p_layout.addLayout(c_row2)
+
+        c_row3 = QHBoxLayout()
+        self.auto_token_refresh_cb = QCheckBox("自动令牌刷新 (防限速与Cookie续期，默认开启)")
+        self.auto_filter_ads_cb = QCheckBox("自动识别并过滤 M3U8 插播广告片段")
+        c_row3.addWidget(self.auto_token_refresh_cb)
+        c_row3.addWidget(self.auto_filter_ads_cb)
+        c_row3.addStretch()
+        p_layout.addLayout(c_row3)
+
+        c_row4 = QHBoxLayout()
+        btn_site_prefs = QPushButton("管理网站默认配置与下载偏好...")
+        btn_site_prefs.setIcon(get_icon("star", "#f5c518", 15))
+        btn_site_prefs.clicked.connect(self._open_site_prefs)
+        c_row4.addWidget(btn_site_prefs)
+        c_row4.addStretch()
+        p_layout.addLayout(c_row4)
         perf_layout.addWidget(perf_group)
 
         ext_group = QGroupBox(t("st_group_cache"))
@@ -519,6 +535,8 @@ class SettingsDialog(QDialog):
         self.auto_start_cb.setChecked(config.get("auto_start_tasks", True))
         self.notify_cb.setChecked(config.get("notify_on_complete", True))
         self.auto_check_update_cb.setChecked(config.get("auto_check_update", True))
+        self.auto_token_refresh_cb.setChecked(config.get("auto_token_refresh", True))
+        self.auto_filter_ads_cb.setChecked(config.get("auto_filter_m3u8_ads", True))
         self.auto_convert_mp4_cb.setChecked(config.get("auto_convert_mp4", True))
         self.attach_metadata_cb.setChecked(config.get("attach_metadata", True))
         enh_on = bool(config.get("auto_enhance_video", False))
@@ -800,6 +818,8 @@ class SettingsDialog(QDialog):
             "del_tmp_files": self.del_tmp_cb.isChecked(),
             "auto_start_tasks": self.auto_start_cb.isChecked(),
             "auto_check_update": self.auto_check_update_cb.isChecked(),
+            "auto_token_refresh": self.auto_token_refresh_cb.isChecked(),
+            "auto_filter_m3u8_ads": self.auto_filter_ads_cb.isChecked(),
             "notify_on_complete": self.notify_cb.isChecked(),
             "notify_on_error": self.notify_cb.isChecked(),
             "auto_convert_mp4": self.auto_convert_mp4_cb.isChecked(),
@@ -837,4 +857,9 @@ class SettingsDialog(QDialog):
 
     def _open_extension_tutorial(self):
         dlg = ExtensionTutorialDialog(self)
+        dlg.exec_()
+
+    def _open_site_prefs(self):
+        from catcatch_app.ui.site_prefs_dialog import SiteConfigAndPrefsDialog
+        dlg = SiteConfigAndPrefsDialog(self)
         dlg.exec_()

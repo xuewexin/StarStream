@@ -1,13 +1,20 @@
 package com.starstream.downloader.ui
 
+import android.app.Activity
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -30,7 +37,23 @@ object OnboardingDialog {
         val body: String
     )
 
+    private data class SpotlightTarget(
+        val viewId: Int,
+        val title: String,
+        val body: String
+    )
+
     fun showIfNeeded(context: Context, force: Boolean = false) {
+        if (!force && AppConfig.hasSeenSpotlightGuide && AppConfig.hasSeenGuide) return
+        val act = context as? Activity
+        if (act != null && act.findViewById<View>(R.id.btn_toolbar_browser) != null) {
+            act.window?.decorView?.post {
+                if (!act.isFinishing && !act.isDestroyed) {
+                    showSpotlightOverlay(act)
+                }
+            }
+            return
+        }
         if (!force && AppConfig.hasSeenGuide) return
 
         val steps = listOf(
@@ -153,17 +176,13 @@ object OnboardingDialog {
         }
         val btnSkip = Button(context).apply {
             text = "跳过"
-            textSize = 13f
-            setTextColor(pal.textPrimary)
-            background = ThemeManager.makeRoundedBg(pal.bgInput, 8f, pal.border, 1f, context)
-            layoutParams = LinearLayout.LayoutParams(0, 108, 1f).apply { marginEnd = 16 }
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.textPrimary, pal.border, 8f, 12.5f, 14f, 10f, 40f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 16 }
         }
         val btnNext = Button(context).apply {
-            textSize = 13.5f
+            ThemeManager.styleCompactButton(this, pal.accent, ThemeManager.contrastOn(pal.accent), 0, 8f, 13f, 16f, 10f, 40f)
             setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            background = ThemeManager.makeRoundedBg(pal.accent, 8f, 0, 0f, context)
-            layoutParams = LinearLayout.LayoutParams(0, 108, 1.6f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.6f)
         }
         btnRow.addView(btnSkip)
         btnRow.addView(btnNext)
@@ -221,6 +240,219 @@ object OnboardingDialog {
 
         renderStep()
         dialog.show()
+    }
+
+    private fun showSpotlightOverlay(activity: Activity) {
+        val decor = activity.window?.decorView as? ViewGroup ?: return
+        val existing = decor.findViewWithTag<View>("starstream_spotlight_overlay")
+        if (existing != null) decor.removeView(existing)
+
+        val steps = listOf(
+            SpotlightTarget(
+                R.id.btn_toolbar_browser,
+                "1. 内置嗅探浏览器",
+                "点击此处进入内置多内核浏览器，支持访问网页播放视频时自动嗅探 M3U8/MP4/音频/图片，并自动置顶你记录的网站偏好。"
+            ),
+            SpotlightTarget(
+                R.id.btn_toolbar_parser,
+                "2. 全网视频 / 同系列解析",
+                "粘贴网页或分享链接即可提取直链、抓取多集选集并支持编辑删减 M3U8 广告片段。"
+            ),
+            SpotlightTarget(
+                R.id.btn_toolbar_select,
+                "3. 多选批量管理",
+                "开启多选后点选任务卡片，操作任意一项即可批量暂停、继续、改参数或删除。"
+            ),
+            SpotlightTarget(
+                R.id.btn_toolbar_more,
+                "4. 工具箱与功能菜单",
+                "内置手机端多媒体工具箱（格式转换、全机视频扫描导出相册、清理缓存与多余分片）、巡检清理及全部暂停/继续。"
+            ),
+            SpotlightTarget(
+                R.id.btn_open_drawer,
+                "5. 侧边栏导航与网站偏好",
+                "从左侧滑出菜单可快速进入多媒体工具箱、网站默认配置与偏好记忆、设置中心、主题壁纸与分享支持。"
+            ),
+            SpotlightTarget(
+                R.id.tab_all,
+                "6. 队列分类与下拉刷新",
+                "在此切换「全部 / 队列中 / 已完成」视图，列表区域下拉即可刷新全部未关闭令牌刷新任务的凭证。"
+            ),
+            SpotlightTarget(
+                R.id.fab_add_download,
+                "7. 新建直链 / 解析任务",
+                "点击右下角 + 按钮，随时粘贴直链下载或跳转深度解析。"
+            ),
+            SpotlightTarget(
+                R.id.rv_downloads,
+                "8. 任务详情、补齐分片与去广告",
+                "点击任务右侧「更多 -> 任务详情与编辑」可查看网址、报错、未下载分片，并直接改名/改代理/改格式/关令牌刷新或补齐缺失分片。"
+            )
+        )
+
+        val pal = ThemeManager.current()
+        val overlay = object : FrameLayout(activity) {
+            private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(190, 6, 10, 20)
+            }
+            private val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+            }
+            private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 6f
+                color = pal.accent
+            }
+            var holeRect: RectF = RectF()
+            var isCircle: Boolean = false
+
+            init {
+                tag = "starstream_spotlight_overlay"
+                setLayerType(LAYER_TYPE_SOFTWARE, null)
+                setWillNotDraw(false)
+                isClickable = true
+                isFocusable = true
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
+                if (!holeRect.isEmpty) {
+                    if (isCircle) {
+                        val r = maxOf(holeRect.width(), holeRect.height()) / 2f + 10f
+                        canvas.drawCircle(holeRect.centerX(), holeRect.centerY(), r, clearPaint)
+                        canvas.drawCircle(holeRect.centerX(), holeRect.centerY(), r, ringPaint)
+                    } else {
+                        canvas.drawRoundRect(holeRect, 24f, 24f, clearPaint)
+                        canvas.drawRoundRect(holeRect, 24f, 24f, ringPaint)
+                    }
+                }
+            }
+        }
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ThemeManager.makeRoundedBg(pal.bgPanel, 14f, pal.accent, 2f, activity)
+            setPadding(36, 30, 36, 26)
+        }
+        val tvBadge = TextView(activity).apply {
+            textSize = 11.5f
+            setTextColor(pal.accent)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+        }
+        val tvTitle = TextView(activity).apply {
+            textSize = 16f
+            setTextColor(pal.textPrimary)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 8, 0, 10)
+        }
+        val tvBody = TextView(activity).apply {
+            textSize = 13f
+            setTextColor(pal.textSecondary)
+            setLineSpacing(6f, 1.15f)
+        }
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 22, 0, 0)
+        }
+        val btnSkip = Button(activity).apply {
+            text = "跳过"
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.textSecondary, pal.border, 8f, 12f, 12f, 8f, 38f)
+        }
+        val btnPrev = Button(activity).apply {
+            text = "上一步"
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.textPrimary, pal.border, 8f, 12f, 12f, 8f, 38f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = 10 }
+        }
+        val btnNext = Button(activity).apply {
+            text = "下一步"
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            ThemeManager.styleCompactButton(this, pal.accent, ThemeManager.contrastOn(pal.accent), pal.accent, 8f, 12.5f, 14f, 8f, 38f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        btnRow.addView(btnSkip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        btnRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+        btnRow.addView(btnPrev)
+        btnRow.addView(btnNext)
+
+        card.addView(tvBadge)
+        card.addView(tvTitle)
+        card.addView(tvBody)
+        card.addView(btnRow)
+
+        val cardLp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = 44
+            marginEnd = 44
+        }
+        overlay.addView(card, cardLp)
+
+        var stepIdx = 0
+        fun finishGuide() {
+            AppConfig.hasSeenGuide = true
+            AppConfig.hasSeenSpotlightGuide = true
+            decor.removeView(overlay)
+        }
+
+        fun renderSpotlightStep() {
+            val st = steps[stepIdx]
+            tvBadge.text = "按键引导 ${stepIdx + 1} / ${steps.size}"
+            tvTitle.text = st.title
+            tvBody.text = st.body
+            btnPrev.visibility = if (stepIdx > 0) View.VISIBLE else View.GONE
+            btnNext.text = if (stepIdx == steps.lastIndex) "完成教程" else "下一步"
+
+            val target = activity.findViewById<View>(st.viewId)
+            val loc = IntArray(2)
+            val ovLoc = IntArray(2)
+            overlay.getLocationOnScreen(ovLoc)
+            if (target != null && target.width > 0 && target.height > 0) {
+                target.getLocationOnScreen(loc)
+                val left = (loc[0] - ovLoc[0]).toFloat() - 10f
+                val top = (loc[1] - ovLoc[1]).toFloat() - 10f
+                val w = target.width.toFloat() + 20f
+                val h = (if (st.viewId == R.id.rv_downloads && target.height > 320) 260f else target.height.toFloat()) + 20f
+                overlay.holeRect = RectF(left, top, left + w, top + h)
+                overlay.isCircle = maxOf(w, h) < 180f
+            } else {
+                overlay.holeRect = RectF(overlay.width / 2f - 100f, 120f, overlay.width / 2f + 100f, 220f)
+                overlay.isCircle = false
+            }
+
+            // 根据高亮框位置自动把提示卡片置于上方或下方
+            val lp = card.layoutParams as FrameLayout.LayoutParams
+            val holeCenterY = overlay.holeRect.centerY()
+            if (holeCenterY < overlay.height * 0.48f) {
+                lp.gravity = Gravity.TOP
+                lp.topMargin = (overlay.holeRect.bottom + 36f).toInt().coerceAtMost((overlay.height - 520).coerceAtLeast(180))
+                lp.bottomMargin = 0
+            } else {
+                lp.gravity = Gravity.BOTTOM
+                lp.bottomMargin = (overlay.height - overlay.holeRect.top + 36f).toInt().coerceAtLeast(120)
+                lp.topMargin = 0
+            }
+            card.layoutParams = lp
+            overlay.invalidate()
+        }
+
+        btnSkip.setOnClickListener { finishGuide() }
+        btnPrev.setOnClickListener {
+            if (stepIdx > 0) {
+                stepIdx--
+                renderSpotlightStep()
+            }
+        }
+        btnNext.setOnClickListener {
+            if (stepIdx < steps.lastIndex) {
+                stepIdx++
+                renderSpotlightStep()
+            } else {
+                finishGuide()
+            }
+        }
+
+        decor.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        overlay.post { renderSpotlightStep() }
     }
 }
 

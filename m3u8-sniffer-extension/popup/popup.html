@@ -43,6 +43,11 @@
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
           </svg>
         </button>
+        <button id="btnSitePrefs" class="btn-icon" title="网站规则与视频偏好管理">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+          </svg>
+        </button>
         <button id="btnSettings" class="btn-icon" title="设置">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"></circle>
@@ -286,8 +291,19 @@
               <button id="btnSegLast25" class="btn-mini">后 25%</button>
               <button id="btnSegFirst50" class="btn-mini">前 50 片</button>
               <button id="btnSegLast50" class="btn-mini">后 50 片</button>
+              <button id="btnSegExcludeAds" class="btn-mini" title="一键剔除疑似插入广告分片">🧹 剔除广告</button>
+              <button id="btnSegRestoreAll" class="btn-mini" title="不操作：保留全部分片">恢复全部</button>
               <button id="btnSegToggleList" class="btn-mini seg-list-toggle">展开列表</button>
             </div>
+            <div id="segAdTipBar" class="seg-ad-banner hidden"></div>
+          </div>
+
+          <div id="segSinglePreviewBox" class="seg-single-preview hidden">
+            <div class="seg-single-preview-hdr">
+              <span id="segSinglePreviewLabel">单分片试看</span>
+              <button id="btnCloseSegPreview" class="btn-mini">关闭试看</button>
+            </div>
+            <video id="segSingleVideo" controls autoplay playsinline class="seg-single-video"></video>
           </div>
 
           <div id="segListContainer" class="seg-list-box hidden"></div>
@@ -389,6 +405,111 @@
           <div class="series-footer">
             <button id="btnSeriesDownload" class="btn-primary btn-block" disabled>一键爬取选中 (0 集)</button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 网站规则（唯一）与视频偏好（多条·优先级排序）管理弹窗 -->
+    <div id="prefsModal" class="modal-overlay hidden">
+      <div class="modal-content prefs-modal-card">
+        <div class="modal-header">
+          <span class="modal-title">网站规则与视频偏好管理</span>
+          <button id="closePrefsBtn" class="btn-icon">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+        <div class="prefs-modal-body">
+          <div class="prefs-section-box">
+            <div class="prefs-row">
+              <label class="prefs-lbl">网址/域名</label>
+              <input id="prefUrlInput" type="text" class="config-input prefs-ctrl" placeholder="https://example.com/watch/123">
+              <button id="btnPrefFillCurrent" type="button" class="btn-mini">当前页</button>
+            </div>
+          </div>
+
+          <!-- 1. 网站规则（每站唯一 1 条） -->
+          <div class="prefs-section-box">
+            <div class="prefs-sec-hdr">
+              <span>网站规则（本域名唯一 1 条策略）</span>
+              <button id="btnSaveExtRule" type="button" class="btn-mini prefs-btn-accent">保存网站规则</button>
+            </div>
+            <div class="prefs-grid-2">
+              <div class="prefs-mini-field">
+                <label>文件类型</label>
+                <select id="prefRuleType" class="config-select">
+                  <option value="auto">自动识别</option>
+                  <option value="m3u8">优先 M3U8</option>
+                  <option value="video">优先视频</option>
+                  <option value="audio">优先音频</option>
+                </select>
+              </div>
+              <div class="prefs-mini-field">
+                <label>输出格式</label>
+                <select id="prefRuleFormat" class="config-select">
+                  <option value="auto">自动(MP4)</option>
+                  <option value="mp4">MP4</option>
+                  <option value="mkv">MKV</option>
+                  <option value="mov">MOV</option>
+                  <option value="ts">TS</option>
+                  <option value="mp3">MP3</option>
+                  <option value="original">原格式</option>
+                </select>
+              </div>
+              <div class="prefs-mini-field">
+                <label>去广告</label>
+                <select id="prefRuleAds" class="config-select">
+                  <option value="true">开启 (默认)</option>
+                  <option value="false">关闭</option>
+                </select>
+              </div>
+              <div class="prefs-mini-field">
+                <label>自动刷新令牌</label>
+                <select id="prefRuleToken" class="config-select">
+                  <option value="global">跟随全局</option>
+                  <option value="true">开启</option>
+                  <option value="false">关闭</option>
+                </select>
+              </div>
+            </div>
+            <div class="prefs-row" style="margin-top:5px;">
+              <label class="prefs-lbl">站点代理</label>
+              <input id="prefRuleProxy" type="text" class="config-input prefs-ctrl" placeholder="留空跟随全局 / direct / http://127.0.0.1:7890">
+            </div>
+          </div>
+
+          <!-- 2. 视频偏好（同网站可添加多条 · 支持手动设置优先级或按时间顺序） -->
+          <div class="prefs-section-box">
+            <div class="prefs-sec-hdr">
+              <span id="prefEditModeTitle">视频偏好（可添加多条 · 优先级越高越先抓取）</span>
+              <div style="display:flex;gap:4px;">
+                <button id="btnCancelEditExtPref" type="button" class="btn-mini hidden">取消编辑</button>
+                <button id="btnAutoProbeDom" type="button" class="btn-mini">探测网页位置</button>
+                <button id="btnSaveExtPref" type="button" class="btn-mini prefs-btn-primary">保存偏好</button>
+              </div>
+            </div>
+            <div class="prefs-row">
+              <select id="prefModeSelect" class="config-select" style="width:128px;">
+                <option value="prefer">优先保留偏好</option>
+                <option value="exclude">排除屏蔽偏好</option>
+              </select>
+              <input id="prefPriorityInput" type="number" min="0" max="999" value="0" class="config-input" style="width:74px;" title="优先级数字越大越优先；0表示按时间顺序">
+              <input id="prefTitleInput" type="text" class="config-input prefs-ctrl" placeholder="正确片名 或 排除关键词">
+            </div>
+            <div class="prefs-row">
+              <label class="prefs-lbl">视频位置</label>
+              <input id="prefVideoInput" type="text" class="config-input prefs-ctrl" placeholder="https://cdn.example.com/media/... 或路径特征">
+            </div>
+            <div class="prefs-grid-2">
+              <input id="prefTLocInput" type="text" class="config-input" placeholder="标题定位 (自动探测 如 h1.title)">
+              <input id="prefVLocInput" type="text" class="config-input" placeholder="视频定位 (自动探测 如 path:/vod/)">
+            </div>
+          </div>
+
+          <!-- 已存规则与偏好（按域名分组折叠展示） -->
+          <div id="prefsTreeContainer" class="prefs-tree-box"></div>
         </div>
       </div>
     </div>

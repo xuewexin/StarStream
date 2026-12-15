@@ -33,28 +33,28 @@
 <br>
 
 <p align="center">
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream_v3.3.4_Portable.zip">
-    <img src="https://img.shields.io/badge/Portable%20Suite-StarStream_v3.3.4_Portable.zip-2563eb?style=for-the-badge" alt="Download Portable Package">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream_v3.4.0_Portable.zip">
+    <img src="https://img.shields.io/badge/Portable%20Suite-StarStream_v3.4.0_Portable.zip-2563eb?style=for-the-badge" alt="Download Portable Package">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream.exe">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream.exe">
     <img src="https://img.shields.io/badge/Standalone%20Client-StarStream.exe-059669?style=for-the-badge" alt="Download Standalone Executable">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream_Browser_Extension_v3.3.4.zip">
-    <img src="https://img.shields.io/badge/Sniffer%20Extension-Extension_v3.3.4.zip-7c3aed?style=for-the-badge" alt="Download Browser Extension">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream_Browser_Extension_v3.4.0.zip">
+    <img src="https://img.shields.io/badge/Sniffer%20Extension-Extension_v3.4.0.zip-7c3aed?style=for-the-badge" alt="Download Browser Extension">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream-Android-v3.3.4.apk">
-    <img src="https://img.shields.io/badge/Android%20APK-StarStream--Android--v3.3.4.apk-0284c7?style=for-the-badge" alt="Download Android APK">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream-Android-v3.4.0.apk">
+    <img src="https://img.shields.io/badge/Android%20APK-StarStream--Android--v3.4.0.apk-0284c7?style=for-the-badge" alt="Download Android APK">
   </a>
 </p>
 
 > [!IMPORTANT]
-> ### Unified Desktop, Browser Extension & Mobile Ecosystem
-> - **Browser Sniffer Extension (MV3)**: Automatically intercepts HLS (`M3U8`), DASH (`MPD`/`M4S`), MP4, audio, and batch episode playlists while browsing, displaying resolution, bitrate, and duration on a clean floating capsule.
-> - **Desktop Client (PyQt5 + N_m3u8DL-RE + FFmpeg)**: Multi-threaded chunked downloading, lossless audio-video muxing, AES-128 decryption, batch format converter, and optional offline local video clarity enhancement.
-> - **Android Client (Native Kotlin + FFmpegKit)**: Built-in minimalist multi-kernel sniffer browser, multi-type file crawling, watch-while-downloading, external player streaming preview, collapsible bookmark folders, and persistent tabs/history.
+> ### Unified Desktop, Browser Extension & Mobile Ecosystem (`v3.4.0` Major Release)
+> - **Browser Sniffer Extension (MV3)**: Automatically intercepts HLS (`M3U8`), DASH (`MPD`/`M4S`), MP4, audio, and batch episode playlists; hosts an integrated **Site Rules & Multi-Preference Priority Manager** (live DOM position learning across entire domains, top-priority title/stream boosting, exclusion filtering, and two-way desktop sync) plus interactive M3U8 ad-slice inspection.
+> - **Desktop Client (PyQt5 + N_m3u8DL-RE + FFmpeg)**: Multi-threaded chunked downloading, lossless audio-video muxing, AES-128 decryption, per-task detail editing (rename, proxy, format, missing segment completion, per-task token-refresh & ad-filter overrides), batch converter, and spotlight interactive onboarding.
+> - **Android Client (Native Kotlin + FFmpegKit)**: Minimalist incognito/multi-kernel sniffer browser, real-time download list search, **All-in-One Mobile Media Toolbox** (format conversion with custom rename, 27-format phone/cache video scanner with sort & metadata inspector, shared custom scan-path & folder-scoped filter, local M3U8 & AES-128 decrypt-then-merge with format conversion & rename), and watch-while-downloading proxy.
 
 </div>
 
@@ -64,7 +64,7 @@
 
 | Common Pain Point | How StarStream Pro Solves It |
 |---|---|
-| Split audio/video streams play with no sound or fail to mux | Auto-pairs audio & video streams across Bilibili, Douyin, and all split-track sites, losslessly muxing with **FFmpeg / FFmpegKit** into standard MP4 |
+| Split audio/video streams play with no sound or fail to mux | Auto-pairs audio & video tracks across split-track streaming platforms, losslessly muxing with **FFmpeg / FFmpegKit** into standard MP4 |
 | Tedious manual downloads & messy episode names | Batch series crawler automatically names files as **Series Title + Episode Suffix** |
 | Strict anti-hotlink 403/412 errors & CDN throttling | Syncs browser `Cookie`, `Referer`, `User-Agent`, and refreshes tokens automatically to break CDN speed caps |
 | Fixed extension toggles & waiting to preview large videos | IDM-style editable capture extension list, instant watch-while-downloading, and external player streaming proxy |
@@ -120,18 +120,28 @@
 
 ## 📱 Android Client Highlights
 
-- **Built-in Clean Multi-Kernel Browser**: Minimalist start page, switchable UA presets, one-tap **Identity Refresh** (rotates browser version & clears session cookies/cache), and pull-to-refresh.
-- **Persistent Tabs, Bookmarks & History**: Automatically preserves browsing history, all open tabs, and the active webpage across app restarts; supports **collapsible bookmarks/history** and **custom named bookmark folders**.
-- **Watch While Downloading & External Preview**: Built-in local anti-hotlink streaming proxy supports instant buffering playback during downloads and external media player online preview.
-- **Customizable Concurrency & Storage**: Configure max simultaneous tasks (1–6), concurrent threads (2–24), sniffable file filters (Video/Audio/Docs/APK), and custom storage folders via SAF.
+- **Built-in Incognito & Multi-Kernel Browser**: Minimalist start page, incognito browsing toggle, switchable UA presets, one-tap **Identity Refresh**, collapsible bookmark folders, and persistent tabs/history.
+- **Mobile Media Toolbox (`ToolboxActivity`)**: Format converter with custom output renaming, all-format (27 video containers + browser caches) scanner with sorting, metadata properties & online preview, shared custom scan-path manager & folder-scoped scanning, and local `.m3u8` / fragment AES-128 decrypt-then-merge with one-click format conversion and rename.
+- **Task Search, Ad-Segment Editor & Site Preferences**: Real-time download list search, editable task details (rename/proxy/format/missing segments/token-refresh toggle), single-segment ad preview/removal, separated Site Rule + prioritized Video Preferences, and spotlight interactive onboarding.
+- **Watch While Downloading & Custom Storage**: Built-in local anti-hotlink proxy for instant buffering playback during downloads, configurable task/thread concurrency, and SAF custom folder saving.
 
 ---
 
 ## 📦 Releases & Source Build
 
-- Grab prebuilt releases directly from [GitHub Releases v3.3.4](https://github.com/xuewexin/StarStream/releases/tag/v3.3.4).
+- Grab prebuilt releases directly from [GitHub Releases v3.4.0](https://github.com/xuewexin/StarStream/releases/tag/v3.4.0).
 - **Desktop Source**: `pip install -r requirements.txt && python run_app.py`
 - **Android Source**: `cd android_app && gradle assembleDebug --no-daemon`
+
+---
+
+## ☕ Support the Author (Donate)
+
+If **StarStream Pro** helps your workflow, please consider giving us a ⭐ **Star** or buying the author a coffee via WeChat Pay:
+
+<p align="center">
+  <img src="docs/images/donate_wechat.jpg" width="220" alt="WeChat Sponsor QR">
+</p>
 
 ---
 

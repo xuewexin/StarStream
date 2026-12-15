@@ -618,6 +618,147 @@ object AndroidMediaMuxer {
         } catch (_: Exception) {}
     }
 
+    /**
+     * 使用内置 FFmpegKit 进行任意音视频格式转换（支持极速无损转封装与兼容重编码）
+     */
+    fun convertFileFormat(
+        inputFile: File,
+        targetFormat: String,
+        outputFile: File,
+        reencode: Boolean = false,
+        onLog: ((String) -> Unit)? = null
+    ): Boolean {
+        if (!inputFile.exists() || inputFile.length() < 64) return false
+        val fmt = targetFormat.trim().lowercase().trimStart('.')
+        if (fmt.isBlank() || fmt == "auto" || fmt == "original") {
+            inputFile.copyTo(outputFile, overwrite = true)
+            return outputFile.exists() && outputFile.length() > 0
+        }
+        val curExt = inputFile.extension.lowercase()
+        if (curExt == fmt && !reencode) {
+            if (inputFile.absolutePath != outputFile.absolutePath) {
+                inputFile.copyTo(outputFile, overwrite = true)
+            }
+            return outputFile.exists() && outputFile.length() > 0
+        }
+        outputFile.parentFile?.mkdirs()
+        if (outputFile.exists()) outputFile.delete()
+
+        val cmd: Array<String> = when (fmt) {
+            "mp3" -> arrayOf("-y", "-i", inputFile.absolutePath, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", outputFile.absolutePath)
+            "m4a", "aac" -> arrayOf("-y", "-i", inputFile.absolutePath, "-vn", "-c:a", "aac", "-b:a", "192k", outputFile.absolutePath)
+            "flac" -> arrayOf("-y", "-i", inputFile.absolutePath, "-vn", "-c:a", "flac", outputFile.absolutePath)
+            "wav" -> arrayOf("-y", "-i", inputFile.absolutePath, "-vn", outputFile.absolutePath)
+            "gif" -> arrayOf("-y", "-i", inputFile.absolutePath, "-vf", "fps=12,scale=480:-1:flags=lanczos", outputFile.absolutePath)
+            "mp4", "mkv", "mov", "ts", "flv", "avi", "webm" -> {
+                if (!reencode && fmt in setOf("mp4", "mkv", "mov", "ts", "flv")) {
+                    val baseArgs = mutableListOf("-y", "-fflags", "+genpts", "-i", inputFile.absolutePath, "-c", "copy")
+                    if (fmt == "mp4") baseArgs.addAll(listOf("-movflags", "+faststart"))
+                    baseArgs.add(outputFile.absolutePath)
+                    baseArgs.toTypedArray()
+                } else if (fmt == "webm") {
+                    arrayOf("-y", "-i", inputFile.absolutePath, "-c:v", "libvpx", "-b:v", "1.5M", "-c:a", "libvorbis", outputFile.absolutePath)
+                } else {
+                    val encArgs = mutableListOf("-y", "-i", inputFile.absolutePath, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "160k")
+                    if (fmt == "mp4") encArgs.addAll(listOf("-movflags", "+faststart"))
+                    encArgs.add(outputFile.absolutePath)
+                    encArgs.toTypedArray()
+                }
+            }
+            else -> arrayOf("-y", "-i", inputFile.absolutePath, outputFile.absolutePath)
+        }
+
+        onLog?.invoke("FFmpeg 执行: ${cmd.joinToString(" ")}")
+        var ok = runFfmpeg(cmd)
+        if ((!ok || !outputFile.exists() || outputFile.length() < 64) && !reencode && fmt in setOf("mp4", "mkv", "mov", "ts", "flv")) {
+            onLog?.invoke("无损封装不兼容，自动回退兼容转码 (H.264 + AAC)...")
+            if (outputFile.exists()) outputFile.delete()
+            val fbArgs = mutableListOf("-y", "-i", inputFile.absolutePath, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "160k")
+            if (fmt == "mp4") fbArgs.addAll(listOf("-movflags", "+faststart"))
+            fbArgs.add(outputFile.absolutePath)
+            ok = runFfmpeg(fbArgs.toTypedArray())
+        }
+        return ok && outputFile.exists() && outputFile.length() > 64
+    }
+
+    /**
+     * 将任意本地视频文件（可选转换格式）直接导出至手机系统相册 (Movies/StarStream)
+     */
+    fun exportVideoToSystemGallery(
+        context: Context,
+        sourceFile: File,
+        targetFormat: String = "",
+        reencode: Boolean = false
+    ): Pair<Boolean, String> {
+        if (!sourceFile.exists() || sourceFile.length() < 64) return false to "源文件不存在"
+        val fmt = targetFormat.trim().lowercase().trimStart('.')
+        var fileToExport = sourceFile
+        var tempConverted: File? = null
+        if (fmt.isNotEmpty() && fmt != "original" && fmt != "auto" && sourceFile.extension.lowercase() != fmt) {
+            val tmp = File(context.cacheDir, "export_${System.currentTimeMillis()}_${sourceFile.nameWithoutExtension}.$fmt")
+            if (!convertFileFormat(sourceFile, fmt, tmp, reencode = reencode)) {
+                tmp.delete()
+                return false to "FFmpeg 格式转换失败"
+            }
+            fileToExport = tmp
+            tempConverted = tmp
+        }
+
+        val ext = fileToExport.extension.lowercase().ifBlank { "mp4" }
+        val isAudio = ext in setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus")
+        val mime = when (ext) {
+            "mp4" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
+            "ts" -> "video/mp2t"
+            "flv" -> "video/x-flv"
+            "webm" -> "video/webm"
+            "avi" -> "video/x-msvideo"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            else -> if (isAudio) "audio/*" else "video/mp4"
+        }
+
+        return try {
+            val savedPath: String
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val baseDir = if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileToExport.name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$baseDir/StarStream")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val collection = if (isAudio) MediaStore.Audio.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                val uri = context.contentResolver.insert(collection, values)
+                    ?: return false to "系统相册 MediaStore 创建条目失败"
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(fileToExport).use { inp -> inp.copyTo(out) }
+                }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+                savedPath = "$baseDir/StarStream/${fileToExport.name}"
+            } else {
+                val pubDir = Environment.getExternalStoragePublicDirectory(
+                    if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+                )
+                val destDir = File(pubDir, "StarStream").apply { mkdirs() }
+                val destFile = File(destDir, fileToExport.name)
+                fileToExport.copyTo(destFile, overwrite = true)
+                android.media.MediaScannerConnection.scanFile(context, arrayOf(destFile.absolutePath), arrayOf(mime), null)
+                savedPath = destFile.absolutePath
+            }
+            true to savedPath
+        } catch (e: Exception) {
+            false to (e.message ?: "导出相册失败")
+        } finally {
+            tempConverted?.delete()
+        }
+    }
+
     fun renameExportedFile(context: Context, exportedUriOrPath: String, newFileNameWithExt: String): String {
         if (exportedUriOrPath.isBlank()) return ""
         try {

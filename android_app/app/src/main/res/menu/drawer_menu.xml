@@ -25,6 +25,18 @@
                 android:icon="@drawable/ic_bolt"
                 android:title="全网视频 / 同系列解析" />
             <item
+                android:id="@+id/drawer_toolbox"
+                android:icon="@drawable/ic_video"
+                android:title="多媒体工具箱 (转码/扫视频/相册)" />
+            <item
+                android:id="@+id/drawer_cache_clean"
+                android:icon="@drawable/ic_close"
+                android:title="清理缓存与多余分片" />
+            <item
+                android:id="@+id/drawer_site_prefs"
+                android:icon="@drawable/ic_star_filled"
+                android:title="网站默认配置与偏好记忆" />
+            <item
                 android:id="@+id/drawer_settings"
                 android:icon="@drawable/ic_settings"
                 android:title="下载与存储设置" />

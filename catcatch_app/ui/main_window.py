@@ -356,10 +356,47 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._async_init_status)
         # 启动后异步检查软件版本更新
         QTimer.singleShot(1500, self._check_update_on_startup)
+        # 启动后按需展示聚光灯按键新手引导，或按周周期弹出 Star & 分享提示
+        QTimer.singleShot(650, self._maybe_show_startup_guide_or_star)
 
         self.speed_timer = QTimer(self)
         self.speed_timer.timeout.connect(self._update_status_stats)
         self.speed_timer.start(1000)
+
+    def _maybe_show_startup_guide_or_star(self):
+        if self.isHidden():
+            return
+        if not config.get("has_seen_spotlight_guide", False):
+            self._action_spotlight_tutorial()
+            return
+        try:
+            from catcatch_app.ui.star_share_dialog import should_show_star_prompt, StarShareDialog
+            if should_show_star_prompt():
+                dlg = StarShareDialog(self)
+                dlg.exec_()
+        except Exception:
+            pass
+
+    def _action_spotlight_tutorial(self):
+        from catcatch_app.ui.spotlight_tutorial import SpotlightTutorialOverlay
+        if hasattr(self, "_spotlight_overlay") and self._spotlight_overlay:
+            try:
+                self._spotlight_overlay.close()
+                self._spotlight_overlay.deleteLater()
+            except Exception:
+                pass
+        self._spotlight_overlay = SpotlightTutorialOverlay(self)
+
+    def _action_site_prefs(self, initial_url="", initial_title="", initial_video_url="", initial_tab=0):
+        from catcatch_app.ui.site_prefs_dialog import SiteConfigAndPrefsDialog
+        dlg = SiteConfigAndPrefsDialog(
+            self,
+            initial_url=initial_url,
+            initial_title=initial_title,
+            initial_video_url=initial_video_url,
+            initial_tab=initial_tab,
+        )
+        dlg.exec_()
 
     def _check_update_on_startup(self):
         if not config.get("auto_check_update", True):
@@ -586,6 +623,14 @@ class MainWindow(QMainWindow):
 
         self.act_fragments = tools_menu.addAction(get_icon("stream", "#38bdf8", 16), t("fragments_mgr"))
         self.act_fragments.triggered.connect(self._action_manage_fragments)
+
+        self.act_site_prefs = tools_menu.addAction(get_icon("star", "#f5c518", 16), "网站默认配置与偏好记忆")
+        self.act_site_prefs.triggered.connect(lambda: self._action_site_prefs())
+
+        tools_menu.addSeparator()
+
+        self.act_spotlight = tools_menu.addAction(get_icon("info", "#38bdf8", 16), "按钮引导教程 (逐键聚光灯教学)")
+        self.act_spotlight.triggered.connect(self._action_spotlight_tutorial)
 
         tools_menu.addSeparator()
 
@@ -1605,11 +1650,22 @@ class MainWindow(QMainWindow):
         act_verify.triggered.connect(self._action_open_browser_verification_for_selected)
 
         if len(ids) == 1:
+            act_detail = menu.addAction(get_icon("info", "#38bdf8", 14), "任务详情与编辑 (名称/代理/格式/补分片/去广告)")
+            act_detail.triggered.connect(self._action_open_task_detail)
+
             act_series = menu.addAction(get_icon("zap", "#a855f7", 14), t("mw_ctx_series"))
             act_series.triggered.connect(self._action_crawl_series_for_selected)
 
             act_rename = menu.addAction(get_icon("edit", "#38bdf8", 14), t("ctx_rename", default=t("mw_ctx_rename")))
             act_rename.triggered.connect(self._action_rename_selected)
+
+        act_tok_menu = menu.addMenu(get_icon("zap", "#f59e0b", 14), "令牌刷新开关 (当前任务)")
+        act_tok_glob = act_tok_menu.addAction("跟随全局设置 (默认开启)")
+        act_tok_glob.triggered.connect(lambda: self._set_token_refresh_for_selected(ids, None))
+        act_tok_on = act_tok_menu.addAction("强制开启此任务令牌刷新")
+        act_tok_on.triggered.connect(lambda: self._set_token_refresh_for_selected(ids, True))
+        act_tok_off = act_tok_menu.addAction("关闭此任务令牌刷新")
+        act_tok_off.triggered.connect(lambda: self._set_token_refresh_for_selected(ids, False))
 
         menu.addSeparator()
         act_sel_all = menu.addAction(get_icon("check", "#d4d4d8", 14), t("mw_ctx_sel_all"))
@@ -1695,6 +1751,24 @@ class MainWindow(QMainWindow):
 
         menu.exec_(self.table.mapToGlobal(pos))
 
+    def _action_open_task_detail(self):
+        ids = self._get_selected_task_ids()
+        if not ids:
+            return
+        task = task_manager.get_task(ids[0])
+        if not task:
+            return
+        from catcatch_app.ui.task_detail_dialog import TaskDetailDialog
+        dlg = TaskDetailDialog(task, self)
+        dlg.exec_()
+        self.refresh_table()
+
+    def _set_token_refresh_for_selected(self, ids, val):
+        for tid in ids:
+            task_manager.update_task(tid, {"token_refresh_enabled": val})
+        desc = "跟随全局" if val is None else ("开启" if val else "关闭")
+        self.statusBar().showMessage(f"已将选中 {len(ids)} 个任务的令牌刷新设置为: {desc}", 3000)
+
     def _action_rename_selected(self):
         ids = self._get_selected_task_ids()
         if not ids:
@@ -1760,7 +1834,10 @@ class MainWindow(QMainWindow):
                     if not ok:
                         self._show_task_log(task)
                 else:
-                    self._show_task_log(task)
+                    from catcatch_app.ui.task_detail_dialog import TaskDetailDialog
+                    dlg = TaskDetailDialog(task, self)
+                    dlg.exec_()
+                    self.refresh_table()
 
     def _restore_from_floating(self):
         self.showNormal()

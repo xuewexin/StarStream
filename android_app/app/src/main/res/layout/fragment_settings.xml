@@ -94,11 +94,13 @@
                 <Button
                     android:id="@+id/btn_reset_bg"
                     android:layout_width="wrap_content"
-                    android:layout_height="40dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="40dp"
                     android:layout_marginStart="8dp"
                     android:background="@drawable/bg_input"
                     android:minWidth="56dp"
                     android:paddingHorizontal="12dp"
+                    android:paddingVertical="8dp"
                     android:text="清除"
                     android:textColor="@color/text_primary"
                     android:textSize="12sp" />
@@ -281,8 +283,12 @@
 
                 <Button
                     android:id="@+id/btn_add_ext"
-                    android:layout_width="68dp"
-                    android:layout_height="38dp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:minWidth="72dp"
+                    android:minHeight="40dp"
+                    android:paddingHorizontal="14dp"
+                    android:paddingVertical="8dp"
                     android:background="@drawable/bg_btn_primary"
                     android:text="添加"
                     android:textColor="#FFFFFF"
@@ -336,6 +342,35 @@
                 android:layout_marginTop="8dp"
                 android:text="导出至手机相册 Movies 或系统 Downloads 目录"
                 android:textColor="@color/text_primary" />
+
+            <Switch
+                android:id="@+id/sw_auto_token_refresh"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="全局自动令牌刷新 (防限速与Cookie续期，默认开启)"
+                android:textColor="@color/text_primary" />
+
+            <Switch
+                android:id="@+id/sw_auto_filter_ads"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="自动识别并过滤 M3U8 插播广告片段"
+                android:textColor="@color/text_primary" />
+
+            <Button
+                android:id="@+id/btn_open_site_prefs"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="42dp"
+                android:layout_marginTop="10dp"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="10dp"
+                android:background="@drawable/bg_input"
+                android:text="管理网站默认配置与下载偏好记忆"
+                android:textColor="@color/accent_cyan"
+                android:textSize="12.5sp" />
 
             <LinearLayout
                 android:id="@+id/row_pick_storage"
@@ -475,8 +510,11 @@
             <Button
                 android:id="@+id/btn_save_settings"
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
+                android:layout_height="wrap_content"
+                android:minHeight="44dp"
                 android:layout_marginTop="14dp"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="10dp"
                 android:background="@drawable/bg_btn_primary"
                 android:text="保存全部设置"
                 android:textColor="#FFFFFF"
@@ -486,8 +524,11 @@
             <Button
                 android:id="@+id/btn_replay_guide"
                 android:layout_width="match_parent"
-                android:layout_height="38dp"
+                android:layout_height="wrap_content"
+                android:minHeight="42dp"
                 android:layout_marginTop="10dp"
+                android:paddingHorizontal="12dp"
+                android:paddingVertical="10dp"
                 android:background="@drawable/bg_input"
                 android:text="重新查看新手引导教程"
                 android:textColor="@color/accent_cyan"
@@ -541,9 +582,12 @@
                 <Button
                     android:id="@+id/btn_backup_data"
                     android:layout_width="0dp"
-                    android:layout_height="38dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="42dp"
                     android:layout_marginEnd="8dp"
                     android:layout_weight="1"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="10dp"
                     android:background="@drawable/bg_input"
                     android:text="备份设置与任务"
                     android:textColor="@color/accent_cyan"
@@ -552,8 +596,11 @@
                 <Button
                     android:id="@+id/btn_restore_data"
                     android:layout_width="0dp"
-                    android:layout_height="38dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="42dp"
                     android:layout_weight="1"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="10dp"
                     android:background="@drawable/bg_input"
                     android:text="从备份文件恢复"
                     android:textColor="@color/text_primary"

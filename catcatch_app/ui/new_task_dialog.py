@@ -8,7 +8,7 @@ import re
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QFileDialog, QSpinBox, QGroupBox,
-    QApplication, QMessageBox
+    QApplication, QMessageBox, QCheckBox
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 
@@ -50,6 +50,9 @@ class NewTaskDialog(QDialog):
 
         self._parse_worker = None
         self._parsed_audio_url = ""
+        self._parsed_page_url = ""
+        self._excluded_segments = []
+        self._keep_all_segments = False
         self._init_ui(initial_url, initial_title)
         self._check_clipboard(initial_url)
 
@@ -154,6 +157,10 @@ class NewTaskDialog(QDialog):
         cookie_layout.addWidget(self.cookie_edit)
         adv_layout.addLayout(cookie_layout)
 
+        self.cb_auto_filter_ads = QCheckBox("自动过滤 M3U8 广告切片 (默认开启，也可仅对此任务单独关闭)")
+        self.cb_auto_filter_ads.setChecked(bool(config.get("auto_filter_m3u8_ads", True)))
+        adv_layout.addWidget(self.cb_auto_filter_ads)
+
         layout.addWidget(self.adv_group)
 
         # 免责声明小贴士
@@ -163,6 +170,11 @@ class NewTaskDialog(QDialog):
 
         # 5. 底部按钮
         btn_layout = QHBoxLayout()
+        self.btn_edit_ads = QPushButton("片段编辑 / 去广告")
+        self.btn_edit_ads.setIcon(get_icon("stream", get_current_theme()["accent"], 15))
+        self.btn_edit_ads.clicked.connect(self._open_segment_editor)
+        btn_layout.addWidget(self.btn_edit_ads)
+
         btn_layout.addStretch()
         self.cancel_btn = QPushButton(t("nt_cancel_btn"))
         self.cancel_btn.clicked.connect(self.reject)
@@ -212,6 +224,7 @@ class NewTaskDialog(QDialog):
         self.parse_status_lbl.setText(t("nt_parsing"))
         self.parse_status_lbl.setStyleSheet(f"color: {get_current_theme()['accent']}; font-size: 11px;")
 
+        self._parsed_page_url = self.url_edit.text().strip()
         self._parse_worker = VideoParseWorker(raw_text, proxy=eff_p)
         self._parse_worker.finished.connect(self._on_parse_success)
         self._parse_worker.failed.connect(self._on_parse_failed)
@@ -265,6 +278,28 @@ class NewTaskDialog(QDialog):
         self.parse_btn.setEnabled(True)
         self.parse_status_lbl.setText(t("nt_parse_warn", err=err_msg))
         self.parse_status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px;")
+
+    def _open_segment_editor(self):
+        u = self.url_edit.text().strip()
+        if not u or ".m3u8" not in u.lower():
+            QMessageBox.information(self, t("notice"), "请先输入或解析出 M3U8 地址后再编辑片段与去广告。")
+            return
+        from catcatch_app.ui.m3u8_segment_editor_dialog import M3u8SegmentEditorDialog
+        hdrs = {}
+        if self.ref_edit.text().strip():
+            hdrs["Referer"] = self.ref_edit.text().strip()
+        if self.cookie_edit.text().strip():
+            hdrs["Cookie"] = self.cookie_edit.text().strip()
+        dlg = M3u8SegmentEditorDialog(
+            m3u8_url=u,
+            headers=hdrs,
+            excluded_segments=self._excluded_segments,
+            keep_all=self._keep_all_segments,
+            parent=self,
+        )
+        if dlg.exec_() == QDialog.Accepted:
+            self._excluded_segments = list(dlg.excluded_segments)
+            self._keep_all_segments = bool(dlg.keep_all_segments)
 
     def _on_url_changed(self, text):
         text = text.strip()
@@ -336,6 +371,11 @@ class NewTaskDialog(QDialog):
                 "save_dir": save_dir,
                 "media_type": "bili_dash" if self._parsed_audio_url else media_type,
                 "headers": headers,
+                "pageUrl": self._parsed_page_url or headers.get("Referer", ""),
+                "referer": headers.get("Referer", "") or self._parsed_page_url,
+                "excluded_segments": self._excluded_segments,
+                "keep_all_segments": self._keep_all_segments,
+                "auto_filter_ads": self.cb_auto_filter_ads.isChecked(),
                 "thread_count": self.thread_spin.value(),
                 "proxy": final_proxy
             }

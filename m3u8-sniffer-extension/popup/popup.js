@@ -45,6 +45,10 @@
   let clientEffectiveProxy = '';
   let clientTempDir = 'Temp_Segments';
   let activeTabTitleCandidates = [];
+  let extSiteRules = {};
+  let extSitePrefs = [];
+  let editingExtPrefId = '';
+  const expandedPrefDomains = new Set();
 
   function toBase64(str) {
     if (!str) return '';
@@ -244,6 +248,10 @@
           updateProxyTips();
         }
       });
+    } catch (e) {}
+
+    try {
+      await loadExtSiteRulesAndPrefs();
     } catch (e) {}
 
     // 立即渲染已捕获的媒体记录，不阻塞等待网络响应
@@ -598,6 +606,24 @@
       });
     }
 
+    const btnSitePrefs = document.getElementById('btnSitePrefs');
+    const prefsModal = document.getElementById('prefsModal');
+    if (btnSitePrefs && prefsModal) {
+      btnSitePrefs.addEventListener('click', () => openPrefsModal());
+      document.getElementById('closePrefsBtn')?.addEventListener('click', () => prefsModal.classList.add('hidden'));
+      prefsModal.addEventListener('click', (e) => { if (e.target === prefsModal) prefsModal.classList.add('hidden'); });
+      document.getElementById('btnPrefFillCurrent')?.addEventListener('click', () => {
+        if (currentActiveTabUrl) {
+          document.getElementById('prefUrlInput').value = currentActiveTabUrl;
+          loadDomainRuleIntoForm(extractPrefDomain(currentActiveTabUrl));
+        }
+      });
+      document.getElementById('btnSaveExtRule')?.addEventListener('click', saveExtSiteRule);
+      document.getElementById('btnSaveExtPref')?.addEventListener('click', saveExtSitePreference);
+      document.getElementById('btnCancelEditExtPref')?.addEventListener('click', clearExtPrefEdit);
+      document.getElementById('btnAutoProbeDom')?.addEventListener('click', () => autoProbePrefLocators(true));
+    }
+
     bindPlaybackControls();
 
     document.getElementById('btnSettings').addEventListener('click', () => {
@@ -634,6 +660,468 @@
     }
   }
 
+  function extractPrefDomain(u) {
+    const s = String(u || '').trim();
+    if (!s) return '';
+    if (!s.includes('://') && !s.includes('/')) {
+      const h = s.toLowerCase().split(':')[0];
+      return h.startsWith('www.') && h.length > 4 ? h.slice(4) : h;
+    }
+    try {
+      const h = new URL(s.includes('://') ? s : `https://${s}`).hostname.toLowerCase();
+      return h.startsWith('www.') && h.length > 4 ? h.slice(4) : h;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function domainMatchesPref(pageDom, prefDom) {
+    if (!pageDom || !prefDom) return false;
+    const p = String(prefDom).toLowerCase().replace(/^www\./, '');
+    if (pageDom === p || pageDom.endsWith('.' + p)) return true;
+    const pa = pageDom.split('.');
+    const pb = p.split('.');
+    return pa.length >= 2 && pb.length >= 2 && pa.slice(-2).join('.') === pb.slice(-2).join('.');
+  }
+
+  function extractVideoLocSig(videoUrl) {
+    try {
+      const u = new URL(videoUrl);
+      const segs = u.pathname.split('/').filter(Boolean);
+      const pre = segs.length >= 2 ? `/${segs[0]}/${segs[1]}` : (segs.length === 1 ? `/${segs[0]}` : '');
+      return { host: u.hostname.toLowerCase(), prefix: pre };
+    } catch (e) {
+      return { host: '', prefix: '' };
+    }
+  }
+
+  function sortExtPrefsList(list) {
+    return (list || []).slice().sort((a, b) => {
+      const pa = Number(a.priority) || 0;
+      const pb = Number(b.priority) || 0;
+      if (pa !== pb) return pb - pa;
+      return (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0);
+    });
+  }
+
+  function getExtSiteRule(pageUrl) {
+    const dom = extractPrefDomain(pageUrl);
+    if (!dom || !extSiteRules) return null;
+    if (extSiteRules[dom]) return extSiteRules[dom];
+    const root = dom.split('.').slice(-2).join('.');
+    return extSiteRules[root] || null;
+  }
+
+  function isExcludedByExtPrefs(item) {
+    if (!item || !extSitePrefs.length) return false;
+    const dom = extractPrefDomain(item.pageUrl || item.url);
+    if (!dom) return false;
+    const lowS = String(item.url || '').toLowerCase();
+    const cleanS = lowS.split('?')[0];
+    const sig = extractVideoLocSig(item.url);
+    const lowT = String(item.pageTitle || '').toLowerCase().trim();
+    for (const p of extSitePrefs) {
+      if ((p.pref_mode || 'prefer') !== 'exclude') continue;
+      if (!domainMatchesPref(dom, p.domain || '')) continue;
+      const pv = String(p.video_url || '').toLowerCase().trim();
+      if (pv) {
+        const pvBase = pv.split('?')[0];
+        if (cleanS === pvBase || (pvBase.length >= 12 && lowS.includes(pvBase))) return true;
+      }
+      const vloc = String(p.video_locator || '').toLowerCase().trim();
+      if (vloc.startsWith('path:') && lowS.includes(vloc.slice(5))) return true;
+      if (p.video_host && sig.host === p.video_host && (!p.video_path_prefix || sig.prefix.startsWith(p.video_path_prefix))) return true;
+      if (p.video_path_prefix && p.video_path_prefix.length >= 4 && lowS.includes(p.video_path_prefix.toLowerCase())) return true;
+      const pt = String(p.title || '').toLowerCase().trim();
+      if (pt.length >= 2 && lowT && lowT.includes(pt)) return true;
+    }
+    return false;
+  }
+
+  function scoreItemWithExtPrefs(item) {
+    if (!item || !extSitePrefs.length) return 0;
+    const dom = extractPrefDomain(item.pageUrl || item.url);
+    if (!dom) return 0;
+    const activePrefs = sortExtPrefsList(extSitePrefs.filter((p) => (p.pref_mode || 'prefer') !== 'exclude' && domainMatchesPref(dom, p.domain || '')));
+    if (!activePrefs.length) return 0;
+    const sig = extractVideoLocSig(item.url);
+    let best = 0;
+    activePrefs.forEach((p, idx) => {
+      const recency = Math.max(0, 20 - idx);
+      const prioBonus = Math.min(500, Math.max(0, Number(p.priority) || 0) * 5);
+      let sc = 0;
+      if (p.video_url && item.url && item.url.split('?')[0] === p.video_url.split('?')[0]) {
+        sc += 200;
+      } else if (sig.host && p.video_host) {
+        const pStem = p.video_host.split('.')[0].replace(/\d+/g, '');
+        const sStem = sig.host.split('.')[0].replace(/\d+/g, '');
+        if (sig.host === p.video_host) sc += 60;
+        else if (pStem && pStem === sStem) sc += 45;
+      }
+      if (sig.prefix && p.video_path_prefix) {
+        const pPre = p.video_path_prefix.replace(/^\/+/, '').split('/')[0];
+        if (sig.prefix.startsWith(p.video_path_prefix) || (pPre && String(item.url || '').includes(`/${pPre}/`))) {
+          sc += 50;
+        }
+      }
+      const vloc = String(p.video_locator || '');
+      if (vloc.startsWith('path:') && String(item.url || '').includes(vloc.slice(5))) {
+        sc += 55;
+      }
+      if (item.prefMatched) sc += 30;
+      if (sc > 0) best = Math.max(best, sc + recency + prioBonus);
+    });
+    return best;
+  }
+
+  async function loadExtSiteRulesAndPrefs() {
+    const res = await chrome.storage.local.get(['siteRules', 'sitePreferences']);
+    extSiteRules = (res && res.siteRules && typeof res.siteRules === 'object') ? res.siteRules : {};
+    extSitePrefs = sortExtPrefsList((res && Array.isArray(res.sitePreferences)) ? res.sitePreferences : []);
+    syncSitePrefsWithClient().catch(() => {});
+  }
+
+  async function persistExtSiteRulesAndPrefs() {
+    extSitePrefs = sortExtPrefsList(extSitePrefs);
+    await chrome.storage.local.set({ siteRules: extSiteRules, sitePreferences: extSitePrefs });
+  }
+
+  async function syncSitePrefsWithClient() {
+    if (!clientOnline && !clientPort) return;
+    try {
+      const resp = await fetch(`http://127.0.0.1:${clientPort}/api/site-prefs`, { method: 'GET', cache: 'no-store' });
+      if (!resp || !resp.ok) return;
+      const data = await resp.json();
+      if (!data || !data.success) return;
+      const srvRules = data.site_configs || {};
+      const srvPrefs = Array.isArray(data.preferences) ? data.preferences : [];
+      let changed = false;
+      Object.keys(srvRules).forEach((dom) => {
+        if (!extSiteRules[dom]) {
+          extSiteRules[dom] = srvRules[dom];
+          changed = true;
+        }
+      });
+      const localMap = new Map(extSitePrefs.map((p) => [p.id, p]));
+      srvPrefs.forEach((sp) => {
+        if (sp && sp.id) {
+          const cur = localMap.get(sp.id);
+          if (!cur || (Number(sp.updated_at) || 0) > (Number(cur.updated_at) || 0)) {
+            localMap.set(sp.id, sp);
+            changed = true;
+          }
+        }
+      });
+      if (changed) {
+        extSitePrefs = sortExtPrefsList(Array.from(localMap.values()));
+        await persistExtSiteRulesAndPrefs();
+        if (!document.getElementById('prefsModal')?.classList.contains('hidden')) {
+          renderPrefsTree();
+        }
+      }
+    } catch (e) {}
+  }
+
+  function loadDomainRuleIntoForm(dom) {
+    const r = (dom && extSiteRules[dom]) || {};
+    document.getElementById('prefRuleType').value = r.download_type || 'auto';
+    document.getElementById('prefRuleFormat').value = r.target_format || 'auto';
+    document.getElementById('prefRuleAds').value = r.auto_filter_ads === false ? 'false' : 'true';
+    document.getElementById('prefRuleToken').value = r.token_refresh === true ? 'true' : (r.token_refresh === false ? 'false' : 'global');
+    document.getElementById('prefRuleProxy').value = r.proxy || '';
+  }
+
+  function clearExtPrefEdit() {
+    editingExtPrefId = '';
+    const titleEl = document.getElementById('prefEditModeTitle');
+    if (titleEl) titleEl.textContent = '视频偏好（可添加多条 · 优先级越高越先抓取）';
+    const saveBtn = document.getElementById('btnSaveExtPref');
+    if (saveBtn) saveBtn.textContent = '保存偏好';
+    document.getElementById('btnCancelEditExtPref')?.classList.add('hidden');
+    document.getElementById('prefPriorityInput').value = 0;
+  }
+
+  async function autoProbePrefLocators(showTip = true) {
+    const tVal = (document.getElementById('prefTitleInput')?.value || '').trim();
+    const vVal = (document.getElementById('prefVideoInput')?.value || '').trim();
+    if (currentActiveTabId < 0) return { title_locator: '', video_locator: '' };
+    return new Promise((resolve) => {
+      chrome.tabs.sendMessage(currentActiveTabId, { action: 'FIND_PREF_LOCATORS', title: tVal, videoUrl: vVal }, (res) => {
+        if (chrome.runtime.lastError || !res) {
+          if (showTip) showToast('无法探测当前标签页 DOM，可手动填写定位特征');
+          resolve({ title_locator: '', video_locator: '' });
+          return;
+        }
+        const tlInp = document.getElementById('prefTLocInput');
+        const vlInp = document.getElementById('prefVLocInput');
+        if (res.title_locator && tlInp && !tlInp.value.trim()) tlInp.value = res.title_locator;
+        if (res.video_locator && vlInp && !vlInp.value.trim()) vlInp.value = res.video_locator;
+        if (showTip) {
+          showToast(res.title_locator || res.video_locator
+            ? `已自动定位网页特征：${res.title_locator || '--'} / ${res.video_locator || '--'}`
+            : '当前页未匹配到精确 DOM 节点，仍将按名称与链接记录');
+        }
+        resolve(res);
+      });
+    });
+  }
+
+  async function openPrefsModal(prefill = null) {
+    const modal = document.getElementById('prefsModal');
+    if (!modal) return;
+    await loadExtSiteRulesAndPrefs();
+    clearExtPrefEdit();
+    const targetUrl = (prefill && prefill.pageUrl) || currentActiveTabUrl || '';
+    const dom = extractPrefDomain(targetUrl);
+    if (dom) expandedPrefDomains.add(dom);
+    document.getElementById('prefUrlInput').value = targetUrl;
+    loadDomainRuleIntoForm(dom);
+    document.getElementById('prefModeSelect').value = 'prefer';
+    document.getElementById('prefPriorityInput').value = 0;
+    document.getElementById('prefTitleInput').value = (prefill && prefill.title) || '';
+    document.getElementById('prefVideoInput').value = (prefill && prefill.videoUrl) || '';
+    document.getElementById('prefTLocInput').value = '';
+    document.getElementById('prefVLocInput').value = '';
+    renderPrefsTree();
+    modal.classList.remove('hidden');
+    if (prefill && (prefill.title || prefill.videoUrl)) {
+      await autoProbePrefLocators(false);
+    }
+  }
+
+  async function saveExtSiteRule() {
+    const pu = (document.getElementById('prefUrlInput').value || '').trim();
+    const dom = extractPrefDomain(pu);
+    if (!dom) {
+      showToast('请输入有效的网站域名或网页地址');
+      return;
+    }
+    const tokRaw = document.getElementById('prefRuleToken').value;
+    const ruleObj = {
+      download_type: document.getElementById('prefRuleType').value || 'auto',
+      target_format: document.getElementById('prefRuleFormat').value || 'auto',
+      proxy: (document.getElementById('prefRuleProxy').value || '').trim(),
+      auto_filter_ads: document.getElementById('prefRuleAds').value !== 'false',
+      token_refresh: tokRaw === 'true' ? true : (tokRaw === 'false' ? false : null)
+    };
+    extSiteRules[dom] = ruleObj;
+    expandedPrefDomains.add(dom);
+    await persistExtSiteRulesAndPrefs();
+    fetch(`http://127.0.0.1:${clientPort}/api/site-prefs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op: 'save_rule', domain: dom, ...ruleObj })
+    }).catch(() => {});
+    renderPrefsTree();
+    showToast(`✅ 已保存 [${dom}] 的唯一网站规则`);
+  }
+
+  async function saveExtSitePreference() {
+    const pu = (document.getElementById('prefUrlInput').value || '').trim();
+    const dom = extractPrefDomain(pu);
+    const modeVal = document.getElementById('prefModeSelect').value || 'prefer';
+    const prioVal = parseInt(document.getElementById('prefPriorityInput').value, 10) || 0;
+    const titleVal = (document.getElementById('prefTitleInput').value || '').trim();
+    const videoVal = (document.getElementById('prefVideoInput').value || '').trim();
+    let tLocVal = (document.getElementById('prefTLocInput').value || '').trim();
+    let vLocVal = (document.getElementById('prefVLocInput').value || '').trim();
+    if (!dom || (!titleVal && !videoVal && !tLocVal && !vLocVal)) {
+      showToast('请填写网址域名，以及片名、视频地址或网页位置之一');
+      return;
+    }
+    if (modeVal === 'prefer' && (!tLocVal || !vLocVal)) {
+      const probed = await autoProbePrefLocators(false);
+      if (!tLocVal && probed.title_locator) tLocVal = probed.title_locator;
+      if (!vLocVal && probed.video_locator) vLocVal = probed.video_locator;
+    }
+    const sig = extractVideoLocSig(videoVal);
+    const pKey = (() => {
+      try {
+        const u = new URL(pu.includes('://') ? pu : `https://${pu}`);
+        return `${u.hostname.toLowerCase().replace(/^www\./, '')}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+      } catch (e) { return pu; }
+    })();
+    const id = editingExtPrefId || ('ep_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5));
+    const entry = {
+      id,
+      domain: dom,
+      page_url: pu,
+      page_key: pKey,
+      title: titleVal,
+      video_url: videoVal,
+      video_host: sig.host || '',
+      video_path_prefix: sig.prefix || '',
+      title_locator: tLocVal,
+      video_locator: vLocVal,
+      pref_mode: modeVal,
+      priority: prioVal,
+      updated_at: Math.floor(Date.now() / 1000)
+    };
+    const idx = extSitePrefs.findIndex((x) => x.id === id);
+    if (idx >= 0) extSitePrefs[idx] = entry;
+    else extSitePrefs.unshift(entry);
+    expandedPrefDomains.add(dom);
+    await persistExtSiteRulesAndPrefs();
+
+    fetch(`http://127.0.0.1:${clientPort}/api/site-prefs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op: 'save_pref', ...entry })
+    }).catch(() => {});
+
+    clearExtPrefEdit();
+    renderPrefsTree();
+    await probeActiveTabTitleCandidates();
+    renderList();
+    showToast(`✅ 已保存 [${dom}] 视频偏好（全站生效）`);
+  }
+
+  function renderPrefsTree() {
+    const box = document.getElementById('prefsTreeContainer');
+    if (!box) return;
+    const domSet = new Set(Object.keys(extSiteRules || {}));
+    (extSitePrefs || []).forEach((p) => { if (p.domain) domSet.add(p.domain.toLowerCase()); });
+    if (domSet.size === 0) {
+      box.innerHTML = '<div style="text-align:center;color:#64748b;font-size:11.5px;padding:12px;">暂无已记录的网站规则或视频偏好</div>';
+      return;
+    }
+    box.innerHTML = '';
+    Array.from(domSet).sort().forEach((dom) => {
+      const rule = extSiteRules[dom] || null;
+      const domPrefs = sortExtPrefsList((extSitePrefs || []).filter((p) => (p.domain || '').toLowerCase() === dom));
+      const isExp = expandedPrefDomains.has(dom);
+      const card = document.createElement('div');
+      card.className = 'prefs-dom-card';
+      card.innerHTML = `
+        <div class="prefs-dom-hdr">
+          <span>${isExp ? '▾' : '▸'} ${escapeHtml(dom)} · ${rule ? '1条规则' : '默认规则'} / ${domPrefs.length}条偏好</span>
+          <button type="button" class="btn-mini" style="color:#f87171;">删整站</button>
+        </div>
+        <div class="prefs-dom-body ${isExp ? '' : 'hidden'}"></div>
+      `;
+      const hdr = card.querySelector('.prefs-dom-hdr');
+      const body = card.querySelector('.prefs-dom-body');
+      hdr.querySelector('span').addEventListener('click', () => {
+        if (expandedPrefDomains.has(dom)) expandedPrefDomains.delete(dom);
+        else expandedPrefDomains.add(dom);
+        renderPrefsTree();
+      });
+      hdr.querySelector('button').addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        delete extSiteRules[dom];
+        extSitePrefs = extSitePrefs.filter((p) => (p.domain || '').toLowerCase() !== dom);
+        await persistExtSiteRulesAndPrefs();
+        fetch(`http://127.0.0.1:${clientPort}/api/site-prefs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ op: 'delete_domain', domain: dom })
+        }).catch(() => {});
+        clearExtPrefEdit();
+        renderPrefsTree();
+      });
+
+      // 1. 网站规则（唯一 1 条）
+      const rDiv = document.createElement('div');
+      rDiv.className = 'prefs-rule-item';
+      const rSummary = rule
+        ? `唯一规则 · 类型:${rule.download_type || 'auto'} · 格式:${rule.target_format || 'auto'} · 广告:${rule.auto_filter_ads === false ? '关' : '开'} · 令牌:${rule.token_refresh === true ? '开' : (rule.token_refresh === false ? '关' : '全局')}`
+        : '唯一规则 · 尚未单独自定义（全部跟随全局）';
+      rDiv.innerHTML = `
+        <span style="flex:1;color:#fde68a;">${escapeHtml(rSummary)}</span>
+        <div style="display:flex;gap:4px;flex-shrink:0;">
+          <button type="button" class="btn-mini js-edit-rule">编辑</button>
+          ${rule ? '<button type="button" class="btn-mini js-del-rule" style="color:#f87171;">重置</button>' : ''}
+        </div>
+      `;
+      rDiv.querySelector('.js-edit-rule').addEventListener('click', () => {
+        document.getElementById('prefUrlInput').value = dom;
+        loadDomainRuleIntoForm(dom);
+        clearExtPrefEdit();
+      });
+      const delRuleBtn = rDiv.querySelector('.js-del-rule');
+      if (delRuleBtn) {
+        delRuleBtn.addEventListener('click', async () => {
+          delete extSiteRules[dom];
+          await persistExtSiteRulesAndPrefs();
+          fetch(`http://127.0.0.1:${clientPort}/api/site-prefs`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ op: 'delete_rule', domain: dom })
+          }).catch(() => {});
+          renderPrefsTree();
+        });
+      }
+      body.appendChild(rDiv);
+
+      // 2. 视频偏好（多条 · 按优先级 -> 时间）
+      domPrefs.forEach((p, idxP) => {
+        const isExcl = (p.pref_mode || 'prefer') === 'exclude';
+        const prio = Number(p.priority) || 0;
+        const prioTxt = prio > 0 ? `P${prio}` : `#${idxP + 1}(时间)`;
+        const locTxt = [p.title_locator ? `标:${p.title_locator}` : '', p.video_locator ? `流:${p.video_locator}` : ''].filter(Boolean).join(' ') || `${p.video_host || ''}${p.video_path_prefix || ''}` || '--';
+        const pDiv = document.createElement('div');
+        pDiv.className = `prefs-pref-item ${isExcl ? 'excluded' : ''}`;
+        pDiv.innerHTML = `
+          <div style="flex:1;min-width:0;">
+            <div>
+              <span class="prefs-badge-prio ${isExcl ? 'prefs-badge-excl' : ''}">${isExcl ? `排除|${prioTxt}` : `偏好|${prioTxt}`}</span>
+              <span style="color:#e2e8f0;font-weight:600;">${escapeHtml(p.title || p.video_url || '(位置匹配)')}</span>
+            </div>
+            <div style="color:#94a3b8;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">位置: ${escapeHtml(locTxt)}</div>
+          </div>
+          <div style="display:flex;gap:3px;flex-shrink:0;">
+            <button type="button" class="btn-mini js-top-pref" title="设为高优先级">置顶</button>
+            <button type="button" class="btn-mini js-edit-pref">改</button>
+            <button type="button" class="btn-mini js-del-pref" style="color:#f87171;">删</button>
+          </div>
+        `;
+        pDiv.querySelector('.js-top-pref').addEventListener('click', async () => {
+          const maxPrio = domPrefs.reduce((mx, x) => Math.max(mx, Number(x.priority) || 0), 0);
+          p.priority = maxPrio + 10;
+          p.updated_at = Math.floor(Date.now() / 1000);
+          await persistExtSiteRulesAndPrefs();
+          fetch(`http://127.0.0.1:${clientPort}/api/site-prefs`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ op: 'save_pref', ...p })
+          }).catch(() => {});
+          await probeActiveTabTitleCandidates();
+          renderPrefsTree();
+          renderList();
+        });
+        pDiv.querySelector('.js-edit-pref').addEventListener('click', () => {
+          editingExtPrefId = p.id;
+          document.getElementById('prefUrlInput').value = p.page_url || p.domain || '';
+          loadDomainRuleIntoForm(p.domain || dom);
+          document.getElementById('prefModeSelect').value = p.pref_mode || 'prefer';
+          document.getElementById('prefPriorityInput').value = Number(p.priority) || 0;
+          document.getElementById('prefTitleInput').value = p.title || '';
+          document.getElementById('prefVideoInput').value = p.video_url || '';
+          document.getElementById('prefTLocInput').value = p.title_locator || '';
+          document.getElementById('prefVLocInput').value = p.video_locator || '';
+          document.getElementById('prefEditModeTitle').textContent = `正在修改 [${p.domain}] 已有偏好`;
+          document.getElementById('btnSaveExtPref').textContent = '更新此偏好';
+          document.getElementById('btnCancelEditExtPref')?.classList.remove('hidden');
+        });
+        pDiv.querySelector('.js-del-pref').addEventListener('click', async () => {
+          extSitePrefs = extSitePrefs.filter((x) => x.id !== p.id);
+          if (editingExtPrefId === p.id) clearExtPrefEdit();
+          await persistExtSiteRulesAndPrefs();
+          fetch(`http://127.0.0.1:${clientPort}/api/site-prefs`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ op: 'delete_pref', pref_id: p.id })
+          }).catch(() => {});
+          renderPrefsTree();
+          renderList();
+        });
+        body.appendChild(pDiv);
+      });
+
+      box.appendChild(card);
+    });
+  }
+
   let currentDetectedSeries = null;
 
   async function probeActiveTabTitleCandidates() {
@@ -653,6 +1141,18 @@
         const cands = Array.isArray(pageRes.candidates) ? pageRes.candidates.filter(Boolean) : [];
         if (pageRes.title && !cands.includes(pageRes.title)) cands.unshift(pageRes.title);
         if (cands.length > 0) activeTabTitleCandidates = cands;
+        if (pageRes.prefMatched && pageRes.title) {
+          mediaList.forEach((it) => {
+            if (it.tabId === activeTab.id || it.pageUrl === activeTab.url) {
+              const pfxMatch = String(it.pageTitle || '').match(/^(【.*?】)\s*/);
+              it.pageTitle = pfxMatch ? `${pfxMatch[1]}${pageRes.title}` : pageRes.title;
+              it.titleMatched = true;
+              it.prefMatched = true;
+              const mergedP = [pageRes.title, ...(it.titleCandidates || []).filter((c) => c && c !== pageRes.title)];
+              it.titleCandidates = mergedP.slice(0, 12);
+            }
+          });
+        }
       }
 
       // 针对多视频网页：对尚未精确绑定专属标题的条目，按各自 streamUrl 单独向页面请求专属标题，避免全部变成同一个标题
@@ -1367,6 +1867,7 @@
   function getFilteredMedia() {
     const isFilterAds = document.getElementById('filterAdsCheckbox').checked;
     const filtered = mediaList.filter((item) => {
+      if (isExcludedByExtPrefs(item)) return false;
       if (isFilterAds && item.isAd && !item.isMaster) {
         return false;
       }
@@ -1396,8 +1897,12 @@
       return true;
     });
 
-    // 排序规则：当前正在播放视频优先置顶 → 时长降序 → 画面分辨率降序 → 体积降序 → 最新嗅探时间
+    // 排序规则：偏好最高优先级匹配 → 当前正在播放视频 → 时长降序 → 画面分辨率降序 → 体积降序 → 最新嗅探时间
     filtered.sort((a, b) => {
+      const aPref = scoreItemWithExtPrefs(a);
+      const bPref = scoreItemWithExtPrefs(b);
+      if (aPref !== bPref) return bPref - aPref;
+
       const aAct = a.isActive ? 1 : 0;
       const bAct = b.isActive ? 1 : 0;
       if (aAct !== bAct) return bAct - aAct;
@@ -1485,6 +1990,9 @@
     let tagsHtml = '';
     if (item.isActive) {
       tagsHtml += `<span class="tag-badge tag-active-playing">${t('tag_active_playing', '正在播放')}</span>`;
+    }
+    if (scoreItemWithExtPrefs(item) > 0) {
+      tagsHtml += `<span class="tag-badge" style="background:rgba(56,189,248,0.2);border:1px solid rgba(56,189,248,0.45);color:#38bdf8;font-weight:600;">★ 偏好推荐</span>`;
     }
     tagsHtml += `<span class="tag-badge tag-type" style="${isDualMux ? 'background: linear-gradient(135deg, rgba(236,72,153,0.22), rgba(139,92,246,0.24)); border: 1px solid rgba(236,72,153,0.45); color: #f472b6; font-weight: 600;' : ''}">${isDualMux ? t('tag_dual_mux') : (item.mediaType || 'media').toUpperCase()}</span>`;
     if (isDualMux) {
@@ -1676,6 +2184,7 @@
       <div class="card-actions">
         <button class="btn-sm btn-primary action-push">${isDualMux ? '一键合并下载' : t('btn_push')}</button>
         ${segBtnHtml}
+        <button class="btn-sm btn-secondary action-pref" title="设为当前网站视频偏好（全站生效）">★ 设为偏好</button>
         <button class="btn-sm btn-secondary action-config" title="${t('btn_config')}">${t('btn_config')}</button>
         <button class="btn-sm btn-secondary action-copy-cmd" title="${t('btn_copy_cmd')}">${t('btn_copy_cmd')}</button>
         <button class="btn-sm btn-secondary action-preview">${t('btn_preview')}</button>
@@ -1885,6 +2394,7 @@
       const isEdge = /Edg\//i.test(ua);
       const browserName = isEdge ? "Edge" : (/Firefox\//i.test(ua) ? "Firefox" : "Chrome");
 
+      const siteRule = getExtSiteRule(item.pageUrl || ref || item.url);
       const taskData = {
         url: item.url,
         audioUrl: item.audioUrl || '',
@@ -1906,8 +2416,13 @@
         baseUrl: item.baseUrl || '',
         saveDir: cfg.saveDir,
         threadCount: cfg.threadCount,
-        proxy: cfg.proxy
+        proxy: cfg.proxy || (siteRule && siteRule.proxy) || 'auto'
       };
+      if (siteRule) {
+        if (siteRule.target_format && siteRule.target_format !== 'auto') taskData.targetFormat = siteRule.target_format;
+        if (typeof siteRule.auto_filter_ads === 'boolean') taskData.autoFilterAds = siteRule.auto_filter_ads;
+        if (typeof siteRule.token_refresh === 'boolean') taskData.token_refresh_enabled = siteRule.token_refresh;
+      }
       Object.keys(taskData.headers).forEach((k) => {
         if (!taskData.headers[k]) delete taskData.headers[k];
       });
@@ -1974,6 +2489,17 @@
     if (segBtn) {
       segBtn.addEventListener('click', () => {
         openSegmentsModal(item);
+      });
+    }
+
+    const prefBtn = card.querySelector('.action-pref');
+    if (prefBtn) {
+      prefBtn.addEventListener('click', () => {
+        openPrefsModal({
+          pageUrl: item.pageUrl || currentActiveTabUrl || '',
+          title: (titleInput.value || item.pageTitle || '').replace(/^【.*?】\s*/, '').trim(),
+          videoUrl: item.url
+        });
       });
     }
 
@@ -2531,6 +3057,10 @@
   let currentSegVariants = [];
   let currentSegList = [];
   let currentSegMapUrl = '';
+  let currentSegExcludedSet = new Set();
+  let currentSegSuspectedAds = new Set();
+  let singleSegHls = null;
+  let singleSegBlobUrl = '';
   let segDownloadAborted = false;
   let segDownloading = false;
 
@@ -2654,6 +3184,7 @@
     if (!modal) return;
 
     document.getElementById('closeSegmentsBtn')?.addEventListener('click', () => {
+      stopSingleSegmentPreview();
       modal.classList.add('hidden');
       if (!segDownloading) {
         clearPreviewHeaders();
@@ -2672,6 +3203,20 @@
     document.getElementById('btnSegLast25')?.addEventListener('click', () => setSegRange(Math.max(1, Math.floor(currentSegList.length * 0.75) + 1), currentSegList.length));
     document.getElementById('btnSegFirst50')?.addEventListener('click', () => setSegRange(1, Math.min(50, currentSegList.length)));
     document.getElementById('btnSegLast50')?.addEventListener('click', () => setSegRange(Math.max(1, currentSegList.length - 49), currentSegList.length));
+    document.getElementById('btnSegExcludeAds')?.addEventListener('click', () => {
+      if (!currentSegSuspectedAds.size) {
+        showToast('当前清单未检测到明显插播广告分片');
+        return;
+      }
+      currentSegSuspectedAds.forEach((idx) => currentSegExcludedSet.add(idx));
+      syncSegmentRangeUI();
+      showToast(`已标记剔除 ${currentSegExcludedSet.size} 个疑似广告分片`);
+    });
+    document.getElementById('btnSegRestoreAll')?.addEventListener('click', () => {
+      currentSegExcludedSet.clear();
+      syncSegmentRangeUI();
+      showToast('已恢复保留全部分片（不操作）');
+    });
 
     document.getElementById('btnSegToggleList')?.addEventListener('click', () => {
       const box = document.getElementById('segListContainer');
@@ -2693,6 +3238,7 @@
       segDownloadAborted = true;
       chrome.runtime.sendMessage({ action: 'CANCEL_SEGMENT_JOB' }, () => { void chrome.runtime.lastError; });
     });
+    document.getElementById('btnCloseSegPreview')?.addEventListener('click', stopSingleSegmentPreview);
 
     document.getElementById('btnSegPushClient')?.addEventListener('click', pushRangeTaskToClient);
     document.getElementById('btnSegBrowserMerge')?.addEventListener('click', downloadSegmentsInBrowserAndMerge);
@@ -2879,7 +3425,11 @@
     currentSegVariants = [];
     currentSegList = [];
     currentSegMapUrl = '';
+    currentSegExcludedSet = new Set();
+    currentSegSuspectedAds = new Set();
     segDownloadAborted = false;
+    document.getElementById('segAdTipBar')?.classList.add('hidden');
+    stopSingleSegmentPreview();
 
     const cardTitleVal = mediaListContainer?.querySelector(`.media-card[data-id="${item.id}"] .card-title-input`)?.value?.trim() || '';
     const initialTitle = cardTitleVal || item.pageTitle || 'video';
@@ -3024,6 +3574,52 @@
     return { isMaster: false, mapUrl, segments, totalDuration: elapsed };
   }
 
+  function detectM3u8AdIndicesJS(segments) {
+    const adSet = new Set();
+    if (!Array.isArray(segments) || segments.length < 4) return adSet;
+    const prefixCounts = new Map();
+    const keyCounts = new Map();
+    const nameCounts = new Map();
+    const segMeta = segments.map((s) => {
+      let pathPrefix = '';
+      let baseName = '';
+      try {
+        const u = new URL(s.url);
+        const parts = u.pathname.split('/').filter(Boolean);
+        baseName = (parts[parts.length - 1] || '').toLowerCase();
+        pathPrefix = `${u.hostname}/${parts.slice(0, Math.min(2, Math.max(0, parts.length - 1))).join('/')}`.toLowerCase();
+      } catch (e) {
+        baseName = String(s.url || '').split('?')[0].split('/').pop().toLowerCase();
+      }
+      const keyU = (s.key && s.key.keyUrl) ? String(s.key.keyUrl) : '';
+      prefixCounts.set(pathPrefix, (prefixCounts.get(pathPrefix) || 0) + 1);
+      keyCounts.set(keyU, (keyCounts.get(keyU) || 0) + 1);
+      if (baseName) nameCounts.set(baseName, (nameCounts.get(baseName) || 0) + 1);
+      return { idx: s.index, discGroup: s.discGroup || 0, pathPrefix, baseName, keyU, url: s.url || '' };
+    });
+    let domPrefix = '';
+    let domPrefixCnt = -1;
+    prefixCounts.forEach((c, p) => { if (c > domPrefixCnt) { domPrefixCnt = c; domPrefix = p; } });
+    let domKey = '';
+    let domKeyCnt = -1;
+    keyCounts.forEach((c, k) => { if (c > domKeyCnt) { domKeyCnt = c; domKey = k; } });
+
+    const discCounts = new Map();
+    segMeta.forEach((m) => discCounts.set(m.discGroup, (discCounts.get(m.discGroup) || 0) + 1));
+
+    for (const m of segMeta) {
+      const grpCnt = discCounts.get(m.discGroup) || 0;
+      const diffPrefix = m.pathPrefix && domPrefix && m.pathPrefix !== domPrefix;
+      const diffKey = domKey && m.keyU !== domKey && (keyCounts.get(m.keyU) || 0) < domKeyCnt * 0.4;
+      const repeatedName = m.baseName && (nameCounts.get(m.baseName) || 0) >= 2 && (prefixCounts.get(m.pathPrefix) || 0) < domPrefixCnt * 0.4;
+      const hasAdKw = /(\/ad[sv]?\/|preroll|midroll|postroll|jads\.co|91selfie|10106kb)/i.test(m.url);
+      if (hasAdKw || repeatedName || (diffPrefix && (diffKey || grpCnt <= 12)) || (m.discGroup > 0 && grpCnt <= 8 && (diffKey || diffPrefix))) {
+        adSet.add(m.idx);
+      }
+    }
+    return adSet;
+  }
+
   async function loadM3u8Segments(item, targetUrl) {
     const titleEl = document.getElementById('segTitleDisplay');
     const metaEl = document.getElementById('segMetaDisplay');
@@ -3108,10 +3704,28 @@
     currentSegPlaylistUrl = parsedData.playlistUrl || targetUrl;
     currentSegMapUrl = parsedData.mapUrl || '';
     currentSegList = parsedData.segments;
+    currentSegSuspectedAds = detectM3u8AdIndicesJS(currentSegList);
+    currentSegExcludedSet = new Set();
+    const adFilterChecked = !!document.getElementById('filterAdsCheckbox')?.checked;
+    if (adFilterChecked && currentSegSuspectedAds.size > 0) {
+      currentSegSuspectedAds.forEach((idx) => currentSegExcludedSet.add(idx));
+    }
+    const adBanner = document.getElementById('segAdTipBar');
+    if (adBanner) {
+      if (currentSegSuspectedAds.size > 0) {
+        adBanner.classList.remove('hidden');
+        adBanner.textContent = adFilterChecked
+          ? `⚠️ 检测到 ${currentSegSuspectedAds.size} 个疑似插播广告分片并已自动标记剔除（可点“恢复全部”或展开列表单独调整）`
+          : `⚠️ 检测到 ${currentSegSuspectedAds.size} 个疑似插播广告分片（可点“🧹 剔除广告”或展开列表勾选删减）`;
+      } else {
+        adBanner.classList.add('hidden');
+      }
+    }
 
     const encLabel = parsedData.hasKey ? ' · AES-128加密' : ' · 无加密';
     const mapLabel = currentSegMapUrl ? ' · fMP4' : '';
-    metaEl.textContent = `共 ${currentSegList.length} 个分片 · 总时长 ${formatHms(parsedData.totalDuration)}${encLabel}${mapLabel}`;
+    const adSuffix = currentSegSuspectedAds.size > 0 ? ` · 疑似广告 ${currentSegSuspectedAds.size} 片` : '';
+    metaEl.textContent = `共 ${currentSegList.length} 个分片 · 总时长 ${formatHms(parsedData.totalDuration)}${encLabel}${mapLabel}${adSuffix}`;
 
     const startInp = document.getElementById('segStartInput');
     const endInp = document.getElementById('segEndInput');
@@ -3164,8 +3778,11 @@
     document.getElementById('segTimeStartInput').value = formatHms(firstSeg.startTime);
     document.getElementById('segTimeEndInput').value = formatHms(lastSeg.endTime);
 
-    const selDur = Math.max(0, lastSeg.endTime - firstSeg.startTime);
-    document.getElementById('segSelCountLabel').textContent = `已选 ${b - a + 1}/${total} 片 (${formatHms(selDur)})`;
+    const exclInRange = currentSegList.slice(a - 1, b).filter((s) => currentSegExcludedSet.has(s.index)).length;
+    const activeCount = Math.max(0, (b - a + 1) - exclInRange);
+    const selDur = currentSegList.slice(a - 1, b).reduce((acc, s) => acc + (currentSegExcludedSet.has(s.index) ? 0 : (s.duration || 0)), 0);
+    const exclNote = currentSegExcludedSet.size > 0 ? ` · 已删${currentSegExcludedSet.size}片` : '';
+    document.getElementById('segSelCountLabel').textContent = `已选 ${activeCount}/${total} 片 (${formatHms(selDur)}${exclNote})`;
     if (typeof window.__updateSegNamePreview === 'function') window.__updateSegNamePreview();
 
     if (!document.getElementById('segListContainer').classList.contains('hidden')) {
@@ -3194,6 +3811,75 @@
     setSegRange(sIdx, Math.max(sIdx, eIdx));
   }
 
+  function stopSingleSegmentPreview() {
+    const box = document.getElementById('segSinglePreviewBox');
+    const vid = document.getElementById('segSingleVideo');
+    if (singleSegHls) {
+      try { singleSegHls.destroy(); } catch (e) {}
+      singleSegHls = null;
+    }
+    if (vid) {
+      try { vid.pause(); } catch (e) {}
+      vid.removeAttribute('src');
+      try { vid.load(); } catch (e) {}
+    }
+    if (singleSegBlobUrl) {
+      try { URL.revokeObjectURL(singleSegBlobUrl); } catch (e) {}
+      singleSegBlobUrl = '';
+    }
+    if (box) box.classList.add('hidden');
+  }
+
+  async function previewSingleM3u8Segment(seg) {
+    if (!seg || !seg.url || !currentSegItem) return;
+    stopSingleSegmentPreview();
+    const box = document.getElementById('segSinglePreviewBox');
+    const lbl = document.getElementById('segSinglePreviewLabel');
+    const vid = document.getElementById('segSingleVideo');
+    if (!box || !vid) return;
+
+    box.classList.remove('hidden');
+    if (lbl) lbl.textContent = `正在加载分片 #${seg.index} 试看 (${(seg.duration || 0).toFixed(1)}s)...`;
+    await new Promise((resolve) => setPreviewHeaders(currentSegItem, resolve));
+
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:3'];
+    lines.push(`#EXT-X-TARGETDURATION:${Math.max(2, Math.ceil(seg.duration || 4) + 1)}`);
+    lines.push(`#EXT-X-MEDIA-SEQUENCE:${seg.seq || Math.max(0, seg.index - 1)}`);
+    if (currentSegMapUrl) {
+      lines.push(`#EXT-X-MAP:URI="${currentSegMapUrl}"`);
+    }
+    if (seg.key && seg.key.method && seg.key.keyUrl) {
+      const ivAttr = seg.key.iv ? `,IV=${seg.key.iv}` : '';
+      lines.push(`#EXT-X-KEY:METHOD=${seg.key.method},URI="${seg.key.keyUrl}"${ivAttr}`);
+    }
+    lines.push(`#EXTINF:${Math.max(0.5, seg.duration || 3).toFixed(3)},`);
+    lines.push(seg.url);
+    lines.push('#EXT-X-ENDLIST');
+
+    const m3u8Text = lines.join('\n');
+    const blob = new Blob([m3u8Text], { type: 'application/vnd.apple.mpegurl' });
+    singleSegBlobUrl = URL.createObjectURL(blob);
+
+    if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+      singleSegHls = new Hls({ enableWorker: false, lowLatencyMode: false });
+      singleSegHls.on(Hls.Events.ERROR, (_ev, data) => {
+        if (data && data.fatal && lbl) {
+          lbl.textContent = `⚠️ 分片 #${seg.index} 浏览器跨域限制，可点"下载/推客户端"或在内置播放试看`;
+        }
+      });
+      singleSegHls.loadSource(singleSegBlobUrl);
+      singleSegHls.attachMedia(vid);
+      singleSegHls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (lbl) lbl.textContent = `正在试看分片 #${seg.index} (${(seg.duration || 0).toFixed(1)}s)${currentSegSuspectedAds.has(seg.index) ? ' · 疑似广告' : ''}`;
+        vid.play().catch(() => {});
+      });
+    } else {
+      vid.src = singleSegBlobUrl;
+      if (lbl) lbl.textContent = `正在试看分片 #${seg.index}`;
+      vid.play().catch(() => {});
+    }
+  }
+
   function renderSegmentPreviewList() {
     const box = document.getElementById('segListContainer');
     if (!box) return;
@@ -3203,15 +3889,35 @@
     const maxRender = Math.min(currentSegList.length, 600);
     for (let i = 0; i < maxRender; i++) {
       const seg = currentSegList[i];
+      const isAd = currentSegSuspectedAds.has(seg.index);
+      const isExcl = currentSegExcludedSet.has(seg.index);
       const row = document.createElement('div');
-      row.className = `seg-item-row ${seg.index >= a && seg.index <= b ? 'in-range' : ''}`;
+      row.className = `seg-item-row ${seg.index >= a && seg.index <= b ? 'in-range' : ''} ${isAd ? 'seg-ad-suspected' : ''} ${isExcl ? 'seg-excluded' : ''}`;
       const shortName = seg.url.split('?')[0].split('/').pop() || seg.url;
       row.innerHTML = `
         <span class="seg-item-idx">#${seg.index}</span>
+        ${isAd ? '<span class="seg-ad-tag">疑似广告</span>' : ''}
         <span class="seg-item-url" title="${escapeHtml(seg.url)}">${escapeHtml(shortName)}</span>
         <span class="seg-item-dur">${formatHms(seg.startTime)} (${seg.duration.toFixed(1)}s)</span>
+        <button type="button" class="seg-preview-btn" title="试看此分片确认是否为广告">试看</button>
+        <button type="button" class="seg-toggle-btn ${isExcl ? 'excluded' : ''}">${isExcl ? '恢复' : '删除'}</button>
       `;
-      row.title = '单击设为起始分片，Shift+单击设为结束分片';
+      row.title = '单击设为起始分片，Shift+单击设为结束分片；可点击试看或删除此分片';
+      const prevBtn = row.querySelector('.seg-preview-btn');
+      prevBtn?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        previewSingleM3u8Segment(seg);
+      });
+      const tglBtn = row.querySelector('.seg-toggle-btn');
+      tglBtn?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (currentSegExcludedSet.has(seg.index)) {
+          currentSegExcludedSet.delete(seg.index);
+        } else {
+          currentSegExcludedSet.add(seg.index);
+        }
+        syncSegmentRangeUI();
+      });
       row.addEventListener('click', (ev) => {
         if (ev.shiftKey) {
           setSegRange(a, seg.index);
@@ -3308,6 +4014,9 @@
       },
       segmentStart: sIdx,
       segmentEnd: eIdx,
+      excluded_segments: Array.from(currentSegExcludedSet).sort((x, y) => x - y),
+      keep_all_segments: currentSegExcludedSet.size === 0,
+      auto_filter_ads: currentSegExcludedSet.size > 0,
       transcodeMp4,
       segmentsOnly,
       autoMerge: !segmentsOnly,
@@ -3349,7 +4058,13 @@
 
     const sIdx = parseInt(document.getElementById('segStartInput').value, 10) || 1;
     const eIdx = parseInt(document.getElementById('segEndInput').value, 10) || currentSegList.length;
-    const slice = currentSegList.slice(sIdx - 1, eIdx);
+    const slice = currentSegList.slice(sIdx - 1, eIdx).filter((s) => !currentSegExcludedSet.has(s.index));
+    if (!slice.length) {
+      segDownloading = false;
+      btnRun.disabled = false;
+      progText.textContent = '⚠️ 当前区间分片已全部被手动剔除，请先恢复分片后再下载';
+      return;
+    }
     const rawOutName = (document.getElementById('segOutputName').value || currentSegItem.pageTitle || 'video').trim();
     const baseTitle = (typeof window.__stripSegSuffix === 'function') ? window.__stripSegSuffix(rawOutName) : rawOutName.replace(/[\\/*?:"<>|]/g, '_').trim();
     const mergeMode = document.getElementById('segMergeMode').value;

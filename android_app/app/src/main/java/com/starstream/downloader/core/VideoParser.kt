@@ -195,7 +195,11 @@ object VideoParser {
     ): HttpFetchResult {
         val client = HttpClientProvider.getClient()
         var currentUrl = url
-        var cookieStr = mergeCookieStrings(headers["Cookie"], readWebViewCookie(url))
+        var cookieStr = mergeCookieStrings(
+            headers["Cookie"],
+            readWebViewCookie(url),
+            if (url.contains("91porn", true)) "language=cn_CN" else null
+        )
 
         // 最多手动跟踪 5 跳重定向并收集每跳 Set-Cookie（规避无状态请求丢 Cookie 导致 412）
         for (hop in 0..5) {
@@ -288,13 +292,49 @@ object VideoParser {
         }
 
         val host = try { URL(targetUrl).host.lowercase() } catch (_: Exception) { "" }
-        return when {
+        val rawRes = when {
             host.contains("bilibili.com") || host.contains("b23.tv") -> parseBilibili(targetUrl, extraHeaders)
             host.contains("douyin.com") || host.contains("iesdouyin.com") -> parseDouyin(targetUrl)
             host.contains("kuaishou.com") || host.contains("chenzhongtech.com") -> parseKuaishou(targetUrl)
             host.contains("xiaohongshu.com") || host.contains("xhslink.com") -> parseXiaohongshu(targetUrl)
             else -> parseGenericWeb(targetUrl, extraHeaders)
         }
+        return applySitePreferencesToResult(targetUrl, rawRes)
+    }
+
+    private fun applySitePreferencesToResult(targetUrl: String, res: ParseResult): ParseResult {
+        val prefs = AppConfig.getSitePreferences(targetUrl).filter { it.prefMode != "exclude" }
+        val siteCfg = AppConfig.getSiteConfig(targetUrl)
+        var out = res
+        if (siteCfg != null && siteCfg.targetFormat.isNotBlank() && siteCfg.targetFormat != "auto" && out.format.isBlank()) {
+            out = out.copy(format = siteCfg.targetFormat)
+        }
+        if (prefs.isEmpty()) return out
+        val pageKey = AppConfig.normalizePageKey(targetUrl)
+        val exact = prefs.find { pageKey.isNotEmpty() && it.pageKey == pageKey }
+        if (exact != null) {
+            val newCands = buildList {
+                if (exact.title.isNotBlank()) add(exact.title)
+                if (out.title.isNotBlank() && !contains(out.title)) add(out.title)
+                out.titleCandidates.forEach { if (it.isNotBlank() && !contains(it)) add(it) }
+            }
+            val newTitle = exact.title.ifBlank { out.title }
+            val newUrl = exact.videoUrl.ifBlank { out.url }
+            val newMediaType = if (newUrl.isNotBlank()) {
+                if (newUrl.contains(".m3u8", true)) "m3u8" else if (out.mediaType.isNotBlank()) out.mediaType else "video"
+            } else out.mediaType
+            val newFmt = exact.targetFormat.ifBlank { out.format }
+            out = out.copy(
+                success = out.success || newUrl.isNotBlank(),
+                title = newTitle,
+                url = newUrl,
+                mediaType = newMediaType,
+                titleCandidates = newCands.take(12),
+                format = newFmt,
+                error = if (newUrl.isNotBlank()) "" else out.error
+            )
+        }
+        return out
     }
 
     private fun parseBilibili(url: String, extraHeaders: Map<String, String>): ParseResult {
@@ -1222,9 +1262,11 @@ object VideoParser {
     private fun cleanSiteTitleSuffix(raw: String): String {
         var s = android.text.Html.fromHtml(raw, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
         s = s.replace(Regex("<[^>]+>"), " ").replace(Regex("[\\r\\n\\t]+"), " ").replace(Regex("\\s+"), " ").trim()
+        s = s.replace(Regex("^(?:正在播放|当前播放|在线播放|高清观看|免费观看)[:：\\s]*", RegexOption.IGNORE_CASE), "")
         s = s.replace(Regex("\\s*[-_—|]\\s*(?:DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\\s*$", RegexOption.IGNORE_CASE), "")
         s = s.replace(Regex("\\s*[-_—|]\\s*(?:Chinese\\s+homemade\\s+video|91\\s*Porn|91视频|国产自拍).*$", RegexOption.IGNORE_CASE), "")
-        s = s.replace(Regex("\\s*[-_—|]\\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("\\s*[-_—|]\\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放|高清观看|国产精品).*$", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("\\s+第\\s*\\d+\\s*[集话期章回](?:\\s*[-_—|].*)?$", RegexOption.IGNORE_CASE), "")
         return s.trim()
     }
 
@@ -1300,15 +1342,19 @@ object VideoParser {
             if (seen.add(s.lowercase())) cands.add(s)
         }
 
+        preferred.forEach {
+            push(it, false)
+            push(it, true)
+        }
         if (targetStreamUrl.isNotBlank()) {
             extractStreamContextTitles(html, targetStreamUrl, genericRe).forEach { push(it, true) }
         }
-        preferred.forEach { push(it, true) }
 
-        // 高优详情标题容器（适配 91Porn #videodetails h4 / login_register_header）
+        // 高优详情标题容器（适配 91Porn #videodetails h4 / login_register_header / MacCMS 正在播放）
         listOf(
             Regex("<div[^>]+id=[\"']videodetails[\"'][^>]*>.*?<h4[^>]*>(.*?)</h4>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
             Regex("<h4[^>]+class=[\"'][^\"']*login_register_header[^\"']*[\"'][^>]*>(.*?)</h4>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            Regex("<div[^>]+class=[\"'][^\"']*\\btitle\\b[^\"']*[\"'][^>]*>\\s*<li[^>]*>\\s*(?:正在播放|当前播放)[:：]?\\s*(.*?)</li>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
             Regex("<(?:div|span|p)[^>]+class=[\"'][^\"']*(?:video[-_]?title|vod[-_]?name|detail[-_]?title|post[-_]?title|entry[-_]?title)[^\"']*[\"'][^>]*>(.*?)</(?:div|span|p)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         ).forEach { re ->
             re.findAll(html).take(4).forEach { push(it.groupValues[1], true) }
@@ -1393,16 +1439,54 @@ object VideoParser {
             }
             val html = unwrapBase64DocumentWrite(pageRes.body)
             val unescapedHtml = unescapeWebHtml(html)
+
+            val locTitles = mutableListOf<String>()
+            val locStreams = mutableListOf<String>()
+            for (sp in AppConfig.getSitePreferences(finalUrl)) {
+                if (sp.prefMode == "exclude") continue
+                val effVLoc = sp.videoLocator.ifBlank { if (sp.videoPathPrefix.isNotBlank()) "path:${sp.videoPathPrefix}" else "" }
+                if (sp.titleLocator.isNotBlank() || effVLoc.isNotBlank()) {
+                    var (lt, ls) = AppConfig.extractByLocatorsFromHtml(html, sp.titleLocator, effVLoc)
+                    if (lt.isEmpty() && sp.titleLocator.isNotBlank()) {
+                        lt = AppConfig.extractByLocatorsFromHtml(unescapedHtml, sp.titleLocator, "").first
+                    }
+                    if (ls.isEmpty() && effVLoc.isNotBlank()) {
+                        ls = AppConfig.extractByLocatorsFromHtml(unescapedHtml, "", effVLoc).second
+                    }
+                    lt.forEach { if (it.isNotBlank() && it !in locTitles) locTitles.add(it) }
+                    ls.forEach { if (it.isNotBlank() && !AppConfig.isExcludedBySitePreferences(finalUrl, it) && it !in locStreams) locStreams.add(it) }
+                }
+            }
+
             val p4 = extractPlayerAaaa(html, finalUrl)
-            val pref = if (p4 != null && p4.title.isNotBlank()) listOf(p4.title) else emptyList()
+            val pref = buildList {
+                locTitles.forEach { add(it) }
+                if (p4 != null && p4.title.isNotBlank() && p4.title !in this) add(p4.title)
+            }
             val titleCandidates = collectHtmlTitleCandidates(html, pref)
             val title = titleCandidates.firstOrNull() ?: "网页视频"
             val seriesInfo = extractGenericSeries(html, finalUrl, title)
 
+            extract91PornInfo(html, unescapedHtml, finalUrl, titleCandidates)?.let { return it }
+
+            if (locStreams.isNotEmpty()) {
+                val sortedLoc = locStreams.sortedByDescending { AppConfig.scoreStreamWithSitePreferences(finalUrl, it, title) }
+                val bestLoc = sortedLoc.first()
+                val cands = collectHtmlTitleCandidates(html, pref, bestLoc)
+                return ParseResult(
+                    true, cands.firstOrNull() ?: title, bestLoc,
+                    mediaType = if (bestLoc.contains(".m3u8", true)) "m3u8" else "video",
+                    resolution = "偏好位置优先",
+                    headers = mutableMapOf("Referer" to finalUrl),
+                    series = seriesInfo,
+                    titleCandidates = cands
+                )
+            }
+
             p4?.let {
                 val cands = collectHtmlTitleCandidates(html, pref, it.url)
-                val finalTitle = it.title.ifBlank { cands.firstOrNull() ?: title }
-                val refinedSeries = if (seriesInfo != null && it.title.isNotBlank()) seriesInfo.copy(seriesTitle = it.title) else seriesInfo
+                val finalTitle = locTitles.firstOrNull()?.takeIf { t -> t.isNotBlank() } ?: it.title.ifBlank { cands.firstOrNull() ?: title }
+                val refinedSeries = if (seriesInfo != null && finalTitle.isNotBlank()) seriesInfo.copy(seriesTitle = finalTitle) else seriesInfo
                 return ParseResult(true, finalTitle, it.url, mediaType = it.mediaType, resolution = "高清", coverUrl = it.coverUrl, headers = it.headers, series = refinedSeries, titleCandidates = cands)
             }
 
@@ -1411,18 +1495,26 @@ object VideoParser {
                 return ParseResult(true, cands.firstOrNull() ?: title, ev.url, mediaType = ev.mediaType, resolution = "高清", headers = ev.headers, series = seriesInfo, titleCandidates = cands)
             }
 
-            val mM3u8 = Regex("[\"'](https?://[^\"'<>\\s]+\\.m3u8(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
-            if (mM3u8 != null) {
-                val su = mM3u8.groupValues[1]
+            val m3u8Cands = Regex("[\"'](https?://[^\"'<>\\s]+\\.m3u8(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE)
+                .findAll(unescapedHtml).map { it.groupValues[1] }
+                .filter { !AppConfig.isExcludedBySitePreferences(finalUrl, it, title) }
+                .distinct().toList()
+            if (m3u8Cands.isNotEmpty()) {
+                val su = m3u8Cands.maxByOrNull { AppConfig.scoreStreamWithSitePreferences(finalUrl, it, title) } ?: m3u8Cands.first()
                 val cands = collectHtmlTitleCandidates(html, pref, su)
                 return ParseResult(true, cands.firstOrNull() ?: title, su, mediaType = "m3u8", resolution = "自适应", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = cands)
             }
 
-            val mVid = Regex("<(?:video|source)[^>]+(?:src|data-src)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
-                ?: Regex("property=[\"']og:video(?::url|:secure_url)?[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
-                ?: Regex("[\"'](https?://[^\"'<>\\s]+\\.(?:mp4|webm|mkv|flv)(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).find(unescapedHtml)
-            if (mVid != null) {
-                val su = mVid.groupValues[1]
+            val vidCands = buildList {
+                Regex("<(?:video|source)[^>]+(?:src|data-src)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml).forEach { add(it.groupValues[1]) }
+                Regex("property=[\"']og:video(?::url|:secure_url)?[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml).forEach { add(it.groupValues[1]) }
+                Regex("[\"'](https?://[^\"'<>\\s]+\\.(?:mp4|webm|mkv|flv)(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml).forEach { add(it.groupValues[1]) }
+            }.filter {
+                !it.contains("jads.co", true) && !it.contains("juicyads", true) && !it.contains("91selfie", true) &&
+                    !AppConfig.isExcludedBySitePreferences(finalUrl, it, title)
+            }.distinct()
+            if (vidCands.isNotEmpty()) {
+                val su = vidCands.maxByOrNull { AppConfig.scoreStreamWithSitePreferences(finalUrl, it, title) } ?: vidCands.first()
                 val cands = collectHtmlTitleCandidates(html, pref, su)
                 return ParseResult(true, cands.firstOrNull() ?: title, su, mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to finalUrl), series = seriesInfo, titleCandidates = cands)
             }
@@ -1506,6 +1598,62 @@ object VideoParser {
         } catch (e: Exception) {
             ParseResult(false, error = "网页请求失败: ${e.message}")
         }
+    }
+
+    private fun extract91PornInfo(html: String, unescapedHtml: String, pageUrl: String, titleCandidates: List<String>): ParseResult? {
+        if (!pageUrl.contains("91porn", true) && !html.contains("videodetails", true)) return null
+        val vid = Regex("(?:VID=|vbV\\s*=\\s*|/mp43/|/mp4hd/|/m3u8/)(\\d{5,10})").find(html)?.groupValues?.get(1).orEmpty()
+        var durSec = Regex("videoDuration\\s*=\\s*([\\d.]+)").find(html)?.groupValues?.get(1)?.toDoubleOrNull()?.toInt() ?: 0
+        if (durSec <= 0) {
+            Regex("<span[^>]+class=[\"']video-info-span[\"'][^>]*>\\s*(\\d+):(\\d{2})(?::(\\d{2}))?\\s*</span>")
+                .find(html)?.let { m ->
+                    durSec = if (m.groupValues[3].isNotEmpty()) {
+                        (m.groupValues[1].toIntOrNull() ?: 0) * 3600 + (m.groupValues[2].toIntOrNull() ?: 0) * 60 + (m.groupValues[3].toIntOrNull() ?: 0)
+                    } else {
+                        (m.groupValues[1].toIntOrNull() ?: 0) * 60 + (m.groupValues[2].toIntOrNull() ?: 0)
+                    }
+                }
+        }
+        val adRe = Regex("(?:jads\\.co|juicyads|91selfie|xo4ivo|1rrl4h|l5ass3|rotator|ad_img)", RegexOption.IGNORE_CASE)
+        val cands = mutableListOf<String>()
+        listOf(
+            Regex("<(?:video|source)[^>]+(?:src|data-src)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE),
+            Regex("[\"'](https?://[^\"'<>\\s]+\\.(?:mp4|m3u8)(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE)
+        ).forEach { re ->
+            re.findAll(unescapedHtml).forEach { m ->
+                val su = android.text.Html.fromHtml(m.groupValues[1].trim(), android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim()
+                if (su.startsWith("http") && !adRe.containsMatchIn(su) && !cands.contains(su)) cands.add(su)
+            }
+        }
+        if (cands.isNotEmpty()) {
+            val best = cands.maxByOrNull { su ->
+                var sc = AppConfig.scoreStreamWithSitePreferences(pageUrl, su, titleCandidates.firstOrNull() ?: "")
+                val low = su.lowercase()
+                if (vid.isNotEmpty() && (low.contains("/$vid.mp4") || low.contains("/$vid/"))) sc += 80
+                if (low.contains("/mp4hd/") || low.contains("/mp43/") || low.contains("labtcb") || low.contains("killcovid")) sc += 50
+                sc
+            } ?: cands.first()
+            return ParseResult(
+                success = true,
+                title = titleCandidates.firstOrNull() ?: "91Porn 视频",
+                url = best,
+                mediaType = if (best.contains(".m3u8", true)) "m3u8" else "video",
+                durationSec = durSec,
+                resolution = "高清",
+                headers = mutableMapOf("Referer" to pageUrl),
+                titleCandidates = titleCandidates
+            )
+        }
+        if (html.contains("最新视频仅限登录用户观看") || (html.contains("login.php") && html.contains("signup.php"))) {
+            return ParseResult(
+                success = false,
+                title = titleCandidates.firstOrNull() ?: "91Porn 视频",
+                durationSec = durSec,
+                titleCandidates = titleCandidates,
+                error = "该 91Porn 视频为近期新片（仅限登录用户观看），请在内置浏览器登录后抓取，或在网站偏好中记录直链地址"
+            )
+        }
+        return null
     }
 
     private fun unwrapBase64DocumentWrite(html: String): String {

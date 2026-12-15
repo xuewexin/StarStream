@@ -20,7 +20,7 @@ from .config import (
     is_proxy_alive, detect_local_active_proxies, detect_system_proxy,
     normalize_proxy_url, should_bypass_proxy, clean_filename
 )
-from .download_file import format_size, get_requests_session
+from .download_file import format_size, get_requests_session, convert_output_to_target_format
 from .ffmpeg_engine import get_ffmpeg_path, concat_ts_list, probe_media_info, merge_segments_to_mp4
 
 
@@ -163,6 +163,7 @@ def inspect_segment_folder_gaps(folder_path):
         "present_count": 0,
         "total_segments": 0,
         "missing_count": 0,
+        "missing_indices": [],
         "missing_ranges": "",
         "first_missing_range": None,
         "indexing": "1based",
@@ -174,6 +175,7 @@ def inspect_segment_folder_gaps(folder_path):
     indexing = "1based"
     seg_start = 1
     seg_end = 0
+    excluded_set = set()
     meta_path = os.path.join(folder_path, "seg_meta.json")
     if os.path.isfile(meta_path):
         try:
@@ -183,6 +185,7 @@ def inspect_segment_folder_gaps(folder_path):
             indexing = meta.get("indexing") or "1based"
             seg_start = int(meta.get("segment_start") or 1)
             seg_end = int(meta.get("segment_end") or meta_total or 0)
+            excluded_set = {int(x) for x in (meta.get("excluded_segments") or []) if int(x) > 0}
         except Exception:
             pass
 
@@ -220,10 +223,11 @@ def inspect_segment_folder_gaps(folder_path):
     res["total_segments"] = expected_end
     if expected_end > 0 and expected_end <= 50000:
         range_lo = seg_start if (seg_start > 1 and meta_total == 0) else 1
-        missing = sorted(set(range(range_lo, expected_end + 1)) - present_1based)
+        missing = sorted(set(range(range_lo, expected_end + 1)) - present_1based - excluded_set)
         if missing:
             intervals, miss_str = format_index_ranges(missing)
             res["missing_count"] = len(missing)
+            res["missing_indices"] = missing
             res["missing_ranges"] = miss_str
             res["first_missing_range"] = list(intervals[0]) if intervals else None
     return res
@@ -331,15 +335,6 @@ def resolve_video_segment_folder(url: str = "", title: str = "", temp_root: str 
     return os.path.join(root, folder_name)
 
 
-def get_requests_session(proxy=None):
-    s = requests.Session()
-    if proxy:
-        s.proxies = {"http": proxy, "https": proxy}
-    else:
-        s.trust_env = False
-    return s
-
-
 def is_loopback_url(url):
     """判断目标是否为本机地址（本机请求绝不能走代理）"""
     try:
@@ -349,13 +344,509 @@ def is_loopback_url(url):
     return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or host.startswith("127.")
 
 
-def refresh_task_credentials(task_data, proxy=None, on_log=None):
+def is_token_refresh_enabled(task_data=None) -> bool:
+    """检查单任务或全局是否启用自动令牌刷新（默认开启）。"""
+    if isinstance(task_data, dict) and "token_refresh_enabled" in task_data and task_data["token_refresh_enabled"] is not None:
+        return bool(task_data["token_refresh_enabled"])
+    return bool(config.get("auto_token_refresh", True))
+
+
+def is_ad_filter_enabled(task_data=None) -> bool:
+    """检查单任务或全局是否启用自动识别并删除 M3U8 插播广告（默认开启）。"""
+    if isinstance(task_data, dict):
+        if task_data.get("keep_all_segments"):
+            return False
+        if "auto_filter_ads" in task_data and task_data["auto_filter_ads"] is not None:
+            return bool(task_data["auto_filter_ads"])
+    return bool(config.get("auto_filter_m3u8_ads", True))
+
+
+def detect_m3u8_ad_indices(seg_entries):
+    """
+    智能识别 M3U8 中插入的广告分片（1-based 编号集合 + 原因映射）。
+    输入 seg_entries: [(idx_0based, ts_url, key_cfg, seg_seq, disc_group, seg_dur, byte_range), ...]
+    识别规则：
+    1) 存在多个 #EXT-X-DISCONTINUITY 分段或路径前缀/密钥不一致时，找出主正片签名（总时长与片数最大者），
+       将短时长异源分段（<30% 主时长或 <45s）标记为疑似广告。
+    2) 同一分片路径/文件名在不同分段重复出现（如片头/片中/片尾循环广告 HeFSEJpL.ts）标记为广告。
+    3) URL 明确包含 /ad/ /ads/ advert 等广告路径特征时标记为广告。
+    """
+    if not seg_entries or len(seg_entries) < 3:
+        return set(), {}
+
+    from collections import Counter, defaultdict
+
+    def _sig_of(entry):
+        u = entry[1]
+        k = entry[2][1] if (entry[2] and len(entry[2]) > 1) else ""
+        try:
+            pu = urlparse(u)
+            host = (pu.hostname or "").lower()
+            parts = [p for p in (pu.path or "").split("/") if p]
+            prefix = "/".join(parts[:-1][:3]) if len(parts) > 1 else ""
+            fname = parts[-1] if parts else ""
+            return host, prefix, k, fname
+        except Exception:
+            return "", "", k, ""
+
+    groups = defaultdict(list)
+    sig_durations = defaultdict(float)
+    sig_counts = Counter()
+    fname_groups = defaultdict(set)
+
+    parsed_meta = []
+    for e in seg_entries:
+        host, prefix, k, fname = _sig_of(e)
+        d_grp = e[4]
+        dur = float(e[5] or 0.0)
+        sig = (host, prefix, k)
+        groups[d_grp].append((e, sig, fname, dur))
+        sig_durations[sig] += max(dur, 1.0)
+        sig_counts[sig] += 1
+        if fname:
+            fname_groups[fname].add(d_grp)
+        parsed_meta.append((e, sig, fname, dur))
+
+    total_dur = sum(sig_durations.values())
+    main_sig = max(sig_durations.keys(), key=lambda s: (sig_durations[s], sig_counts[s]))
+
+    ad_set = set()
+    reasons = {}
+    ad_url_re = re.compile(r"(?:/ad/|/ads/|/advert|/guanggao)", re.I)
+
+    for e, sig, fname, dur in parsed_meta:
+        idx1 = int(e[0]) + 1
+        d_grp = e[4]
+        u = e[1]
+        if ad_url_re.search(u):
+            ad_set.add(idx1)
+            reasons[idx1] = "URL 含广告路径特征"
+            continue
+        if len(groups) > 1 and sig != main_sig:
+            grp_dur = sum(item[3] for item in groups[d_grp])
+            grp_cnt = len(groups[d_grp])
+            repeated = bool(fname and len(fname_groups.get(fname, ())) >= 2)
+            if repeated or (total_dur > 45 and grp_dur < total_dur * 0.28 and grp_dur <= 45.0) or (len(seg_entries) >= 15 and grp_cnt <= 10 and grp_dur <= 40.0):
+                ad_set.add(idx1)
+                why = []
+                if sig[1] != main_sig[1]:
+                    why.append("异源目录")
+                if sig[2] != main_sig[2]:
+                    why.append("独立密钥")
+                if repeated:
+                    why.append("重复插入")
+                reasons[idx1] = f"疑似广告({'/'.join(why) or '不连续插播'}, {grp_dur:.1f}s)"
+                continue
+        if fname and len(fname_groups.get(fname, ())) >= 2 and len(groups) > 1 and sig != main_sig:
+            ad_set.add(idx1)
+            reasons[idx1] = "多处重复插播片段"
+
+    return ad_set, reasons
+
+
+def analyze_m3u8_segments(m3u8_url: str, headers: dict = None, proxy: str = "", task_data: dict = None) -> dict:
+    """解析 M3U8 清单全部分片与不连续广告块详情，供用户预览删除指定分片或自动去广告。"""
+    if not m3u8_url:
+        return {"success": False, "error": "缺少 M3U8 地址"}
+    try:
+        sess = get_requests_session(proxy if proxy and proxy.lower() not in ("none", "direct", "system", "auto", "global") else None, pool_size=16)
+        req_hdrs = {
+            "User-Agent": (headers or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+        }
+        for k, v in (headers or {}).items():
+            if v:
+                req_hdrs[k] = v
+        if task_data and not req_hdrs.get("Referer"):
+            ref = task_data.get("referer") or task_data.get("pageUrl")
+            if ref:
+                req_hdrs["Referer"] = ref
+
+        def _fetch_text(u):
+            try:
+                r = sess.get(u, headers=req_hdrs, timeout=12)
+                if r.status_code == 200 and "#EXTM3U" in r.text[:512]:
+                    return r.text
+            except Exception:
+                pass
+            # 若带代理失败尝试直连
+            if sess.proxies:
+                try:
+                    ds = get_requests_session(None, pool_size=8)
+                    r = ds.get(u, headers=req_hdrs, timeout=10)
+                    if r.status_code == 200 and "#EXTM3U" in r.text[:512]:
+                        return r.text
+                except Exception:
+                    pass
+            return ""
+
+        base_url = m3u8_url
+        text = ""
+        if os.path.isfile(m3u8_url):
+            with open(m3u8_url, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read()
+        else:
+            text = _fetch_text(m3u8_url)
+        if not text or "#EXTM3U" not in text[:512]:
+            return {"success": False, "error": "无法获取有效 M3U8 清单"}
+
+        lines = text.splitlines()
+        for _ in range(2):
+            if not any(l.strip().startswith("#EXT-X-STREAM-INF") for l in lines):
+                break
+            best_sub = None
+            best_score = -1
+            for i, raw_l in enumerate(lines):
+                l = raw_l.strip()
+                if l.startswith("#EXT-X-STREAM-INF"):
+                    cand = next((lines[j].strip() for j in range(i + 1, len(lines)) if lines[j].strip() and not lines[j].strip().startswith("#")), "")
+                    if cand:
+                        rm = re.search(r"RESOLUTION=\s*(\d+)\s*x\s*(\d+)", l, re.I)
+                        bm = re.search(r"(?:AVERAGE-)?BANDWIDTH=\s*(\d+)", l, re.I)
+                        sc = (int(rm.group(2)) if rm else 0) * 100000000 + (int(bm.group(1)) if bm else 0)
+                        if sc > best_score or best_sub is None:
+                            best_score = sc
+                            best_sub = urljoin(base_url, cand)
+            if best_sub:
+                sub_txt = _fetch_text(best_sub)
+                if sub_txt:
+                    base_url = best_sub
+                    text = sub_txt
+                    lines = text.splitlines()
+                    continue
+            break
+
+        def _parse_attr(tag_line: str, attr: str) -> str:
+            m = re.search(rf'{attr}=(?:"([^"]*)"|\'([^\']*)\'|([^,\s]+))', tag_line, re.I)
+            return (m.group(1) or m.group(2) or m.group(3) or "").strip() if m else ""
+
+        cur_key = None
+        cur_dur = 0.0
+        cur_disc = 0
+        media_seq = 0
+        map_url = ""
+        seg_entries = []
+        for raw_l in lines:
+            l = raw_l.strip()
+            if not l:
+                continue
+            if l.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                try:
+                    media_seq = int(l.split(":", 1)[1].strip())
+                except Exception:
+                    pass
+            elif l.startswith("#EXT-X-DISCONTINUITY"):
+                if seg_entries:
+                    cur_disc += 1
+            elif l.startswith("#EXTINF:"):
+                try:
+                    cur_dur = float(l.split(":", 1)[1].split(",", 1)[0].strip())
+                except Exception:
+                    cur_dur = 0.0
+            elif l.startswith("#EXT-X-MAP:"):
+                mu = _parse_attr(l, "URI")
+                if mu:
+                    map_url = urljoin(base_url, mu)
+            elif l.startswith("#EXT-X-KEY:"):
+                method = _parse_attr(l, "METHOD").upper()
+                if method == "NONE" or not method:
+                    cur_key = None
+                else:
+                    ku = urljoin(base_url, _parse_attr(l, "URI")) if _parse_attr(l, "URI") else ""
+                    cur_key = (method, ku, _parse_attr(l, "IV"))
+            elif not l.startswith("#"):
+                full_u = urljoin(base_url, l)
+                idx0 = len(seg_entries)
+                seg_entries.append((idx0, full_u, cur_key, media_seq + idx0, cur_disc, cur_dur, None))
+                cur_dur = 0.0
+
+        ad_set, reasons = detect_m3u8_ad_indices(seg_entries)
+        segs_out = []
+        groups_map = {}
+        for e in seg_entries:
+            idx1 = e[0] + 1
+            su = e[1]
+            d_grp = e[4]
+            dur = float(e[5] or 0.0)
+            pu = urlparse(su)
+            parts = [p for p in (pu.path or "").split("/") if p]
+            prefix = "/" + "/".join(parts[:-1][:3]) if len(parts) > 1 else ""
+            fname = parts[-1] if parts else su[-24:]
+            is_ad = idx1 in ad_set
+            k_info = e[2] or (None, "", "")
+            segs_out.append({
+                "index": idx1,
+                "seq": e[3],
+                "url": su,
+                "duration": round(dur, 2),
+                "group": d_grp,
+                "prefix": prefix,
+                "filename": fname,
+                "is_ad": is_ad,
+                "ad_reason": reasons.get(idx1, ""),
+                "key_method": k_info[0] or "",
+                "key_url": k_info[1] or "",
+                "key_iv": k_info[2] or "",
+                "map_url": map_url,
+            })
+            g = groups_map.setdefault(d_grp, {
+                "group": d_grp, "count": 0, "duration": 0.0, "prefix": prefix,
+                "start_idx": idx1, "end_idx": idx1, "is_ad": True, "ad_reason": ""
+            })
+            g["count"] += 1
+            g["duration"] = round(g["duration"] + dur, 2)
+            g["end_idx"] = idx1
+            if not is_ad:
+                g["is_ad"] = False
+            elif not g["ad_reason"]:
+                g["ad_reason"] = reasons.get(idx1, "疑似广告片段")
+
+        return {
+            "success": True,
+            "playlist_url": base_url,
+            "map_url": map_url,
+            "total_segments": len(segs_out),
+            "total_duration": round(sum(s["duration"] for s in segs_out), 2),
+            "ad_count": len(ad_set),
+            "ad_duration": round(sum(s["duration"] for s in segs_out if s["is_ad"]), 2),
+            "ad_indices": sorted(ad_set),
+            "groups": list(groups_map.values()),
+            "segments": segs_out,
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+def reexport_completed_task(task_data: dict, new_target_format: str = "", keep_source: bool = True, exclusions_changed: bool = False) -> dict:
+    """
+    对已完成任务在修改格式或删减广告片段后，重新导出一份新文件：
+    - 若分片缓存仍在且需删减广告/指定片段，直接按新排除清单重混流导出并可选转格式；
+    - 若仅变更目标格式且输出文件存在，调用 FFmpeg 重新导出为新文件；
+    - 根据 keep_source 决定保留或删除原源文件；若缓存已清空且需删片，返回 need_redownload=True。
+    """
+    old_out = (task_data.get("output_file") or "").strip()
+    fmt = (new_target_format or task_data.get("target_format") or "").strip().lower().lstrip(".")
+    save_dir = (task_data.get("save_dir") or "").strip() or (os.path.dirname(old_out) if old_out else config.get("save_dir"))
+    os.makedirs(save_dir, exist_ok=True)
+    base_name = clean_filename(strip_segment_suffix(task_data.get("save_name") or task_data.get("title") or "video"))
+
+    details = inspect_task_segment_details(task_data)
+    cache_dir = details.get("cache_dir") or ""
+    has_cache = bool(cache_dir and os.path.isdir(cache_dir) and details.get("downloaded_count", 0) > 0)
+
+    if exclusions_changed and has_cache:
+        excl = {int(x) for x in (task_data.get("excluded_segments") or []) if int(x) > 0}
+        raw_m3u8_p = os.path.join(cache_dir, "raw.m3u8")
+        if is_ad_filter_enabled(task_data) and os.path.isfile(raw_m3u8_p):
+            ana = analyze_m3u8_segments(raw_m3u8_p, headers=task_data.get("headers") or {})
+            if ana.get("success"):
+                excl |= {int(x) for x in (ana.get("ad_indices") or [])}
+
+        # 按文件名序号收集现存分片并剔除排除索引
+        seg_files = []
+        for fn in sorted(os.listdir(cache_dir)):
+            low = fn.lower()
+            if low.endswith((".ts", ".m4s")) and not low.startswith(("combined", "_")):
+                nums = re.findall(r"\d+", fn)
+                if nums:
+                    raw_n = int(nums[-1])
+                    idx1 = raw_n + 1 if details.get("indexing") == "0based" or "segment_00000" in low or os.path.exists(os.path.join(cache_dir, "segment_00000.ts")) else raw_n
+                    if idx1 not in excl:
+                        fp = os.path.join(cache_dir, fn)
+                        if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                            seg_files.append((idx1, fp))
+        seg_files.sort(key=lambda x: x[0])
+        if seg_files:
+            tag = "_去广告" if excl else "_重导"
+            ts_id = int(time.time()) % 10000
+            cand_mp4 = os.path.join(save_dir, f"{base_name}{tag}_{ts_id}.mp4")
+            seq = 1
+            while os.path.exists(cand_mp4) or (old_out and os.path.abspath(cand_mp4) == os.path.abspath(old_out)):
+                cand_mp4 = os.path.join(save_dir, f"{base_name}{tag}_{ts_id}_{seq}.mp4")
+                seq += 1
+            ok_merge, msg = merge_segments_to_mp4([p for _, p in seg_files], cand_mp4, cache_dir=cache_dir)
+            if ok_merge and os.path.isfile(cand_mp4) and os.path.getsize(cand_mp4) > 0:
+                final_out = cand_mp4
+                if fmt and fmt not in ("auto", "original", "mp4"):
+                    final_out = convert_output_to_target_format(cand_mp4, fmt, del_src=True)
+                if not keep_source and old_out and os.path.isfile(old_out) and os.path.abspath(old_out) != os.path.abspath(final_out):
+                    try:
+                        os.remove(old_out)
+                    except Exception:
+                        pass
+                return {"success": True, "output_file": final_out, "format": fmt or "mp4", "need_redownload": False}
+            return {"success": False, "error": msg or "分片重新封装失败", "need_redownload": False}
+
+    if exclusions_changed and (".m3u8" in (task_data.get("url") or "").lower() or task_data.get("media_type") == "m3u8"):
+        return {"success": False, "need_redownload": True, "old_output_file": old_out}
+
+    if old_out and os.path.isfile(old_out) and fmt and fmt not in ("auto", "original"):
+        cur_ext = os.path.splitext(old_out)[1].lower().lstrip(".")
+        if cur_ext == fmt:
+            # 同格式导出新副本（避开与原文件重名或冲突）
+            ts_id = int(time.time()) % 10000
+            dest = os.path.join(save_dir, f"{base_name}_export_{ts_id}.{fmt}")
+            seq = 1
+            while os.path.exists(dest) or os.path.abspath(dest) == os.path.abspath(old_out):
+                dest = os.path.join(save_dir, f"{base_name}_export_{ts_id}_{seq}.{fmt}")
+                seq += 1
+            shutil.copy2(old_out, dest)
+            if not keep_source:
+                try:
+                    os.remove(old_out)
+                except Exception:
+                    pass
+            return {"success": True, "output_file": dest, "format": fmt, "need_redownload": False}
+        converted = convert_output_to_target_format(old_out, fmt, del_src=(not keep_source))
+        if converted and os.path.isfile(converted) and (os.path.abspath(converted) != os.path.abspath(old_out)):
+            return {"success": True, "output_file": converted, "format": fmt, "need_redownload": False}
+        return {"success": False, "error": "格式转换失败，请确认 FFmpeg 可用", "need_redownload": False}
+
+    return {"success": False, "error": "未检测到需要重新导出的源文件或新格式", "need_redownload": False}
+
+
+def preview_single_segment(seg_info: dict, headers: dict = None, proxy: str = "") -> dict:
+    """下载并解密单个 M3U8 分片，转为临时 MP4 供用户点开确认是否为广告。"""
+    import tempfile
+    seg_url = (seg_info.get("url") or "").strip()
+    if not seg_url:
+        return {"success": False, "error": "缺少分片地址"}
+    try:
+        eff_proxy = proxy if proxy and proxy.lower() not in ("none", "direct", "system", "auto", "global") else None
+        sess = get_requests_session(eff_proxy, pool_size=8)
+        req_hdrs = {
+            "User-Agent": (headers or {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+        }
+        for k, v in (headers or {}).items():
+            if v:
+                req_hdrs[k] = v
+
+        def _get_bytes(u):
+            try:
+                r = sess.get(u, headers=req_hdrs, timeout=12)
+                if r.status_code in (200, 206):
+                    return r.content
+            except Exception:
+                pass
+            if sess.proxies:
+                try:
+                    ds = get_requests_session(None, pool_size=4)
+                    r = ds.get(u, headers=req_hdrs, timeout=10)
+                    if r.status_code in (200, 206):
+                        return r.content
+                except Exception:
+                    pass
+            return None
+
+        raw = _get_bytes(seg_url)
+        if not raw:
+            return {"success": False, "error": "无法下载该分片内容（请检查代理或令牌）"}
+
+        # 剥离 PNG 伪装头
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            iend = raw.find(b"IEND")
+            if iend != -1 and iend + 8 < len(raw):
+                raw = raw[iend + 8:]
+        elif raw[:3] == b"\xff\xd8\xff" or raw[:4] == b"GIF8":
+            lim = min(len(raw) - 377, 4096)
+            for p in range(2, lim):
+                if raw[p] == 0x47 and raw[p + 188] == 0x47 and raw[p + 376] == 0x47:
+                    raw = raw[p:]
+                    break
+
+        k_method = (seg_info.get("key_method") or "").upper()
+        k_url = (seg_info.get("key_url") or "").strip()
+        k_iv = (seg_info.get("key_iv") or "").strip()
+        if k_method and k_method != "NONE" and k_url:
+            k_bytes = _get_bytes(k_url)
+            if k_bytes and len(k_bytes) >= 16:
+                iv = bytearray(16)
+                if k_iv:
+                    clean_iv = k_iv.lower().replace("0x", "").zfill(32)[:32]
+                    iv = bytes.fromhex(clean_iv)
+                else:
+                    seq_n = int(seg_info.get("seq") or max(0, int(seg_info.get("index", 1)) - 1))
+                    iv = seq_n.to_bytes(16, "big")
+                key16 = k_bytes[:16]
+                try:
+                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                    dec = Cipher(algorithms.AES(key16), modes.CBC(iv)).decryptor()
+                    aligned = len(raw) - (len(raw) % 16)
+                    raw = dec.update(raw[:aligned]) + dec.finalize()
+                except Exception:
+                    try:
+                        from Crypto.Cipher import AES
+                        aligned = len(raw) - (len(raw) % 16)
+                        raw = AES.new(key16, AES.MODE_CBC, iv).decrypt(raw[:aligned])
+                    except Exception:
+                        pass
+
+        prev_dir = os.path.join(tempfile.gettempdir(), "starstream_seg_preview")
+        os.makedirs(prev_dir, exist_ok=True)
+        idx1 = int(seg_info.get("index") or 1)
+        raw_ts = os.path.join(prev_dir, f"seg_{idx1}_{int(time.time())}.ts")
+        map_url = (seg_info.get("map_url") or "").strip()
+        init_bytes = _get_bytes(map_url) if map_url else b""
+        with open(raw_ts, "wb") as f:
+            if init_bytes:
+                f.write(init_bytes)
+            f.write(raw)
+
+        ff = get_ffmpeg_path()
+        out_mp4 = os.path.join(prev_dir, f"seg_{idx1}_{int(time.time())}.mp4")
+        if ff and os.path.exists(ff):
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            r = subprocess.run(
+                [ff, "-y", "-i", raw_ts, "-c", "copy", "-movflags", "+faststart", out_mp4],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=20
+            )
+            if r.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 256:
+                try:
+                    os.remove(raw_ts)
+                except Exception:
+                    pass
+                return {"success": True, "file_path": out_mp4}
+        return {"success": True, "file_path": raw_ts}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+def inspect_task_segment_details(task_data: dict) -> dict:
+    """汇总任务在临时分片目录中的分片进度、已下载数与未下载/缺失分片详情。"""
+    url = (task_data.get("url") or "").strip()
+    save_name = clean_filename(task_data.get("save_name") or task_data.get("title") or "video")
+    tmp_dir = (task_data.get("tmp_dir") or "").strip()
+    if not tmp_dir or not os.path.isdir(tmp_dir):
+        tmp_dir = resolve_video_segment_folder(
+            url=url,
+            title=save_name,
+            temp_root=get_temp_segments_dir(),
+            explicit_folder=(task_data.get("target_folder") or "").strip(),
+        )
+    gaps = inspect_segment_folder_gaps(tmp_dir) if tmp_dir and os.path.isdir(tmp_dir) else {
+        "total_segments": 0, "present_count": 0, "missing_indices": [], "missing_ranges": ""
+    }
+    return {
+        "cache_dir": tmp_dir,
+        "total_segments": gaps.get("total_segments", 0),
+        "downloaded_count": gaps.get("present_count", 0),
+        "missing_indices": gaps.get("missing_indices", []),
+        "missing_ranges": gaps.get("missing_ranges", "") or (task_data.get("missing_segments_str") or ""),
+        "excluded_segments": sorted({int(x) for x in (task_data.get("excluded_segments") or []) if int(x) > 0}),
+    }
+
+
+def refresh_task_credentials(task_data, proxy=None, on_log=None, force=False):
     """
     智能刷新流媒体凭证与会话 Cookie (严格跟随爬取该视频的真实浏览器特征与最新凭证)
     1. 动态对齐爬取浏览器（Edge / Chrome）的真实 User-Agent 与 Sec-CH-UA 客户端指纹
     2. 从浏览器扩展实时凭证池直接拉取目标域名最新的登录凭证与会话 Cookie
     3. 请求来源页 (Referer / pageUrl) 与原始清单获取重定向后携带的全新 Token/签名参数
     """
+    if not force and not is_token_refresh_enabled(task_data):
+        if on_log:
+            on_log("[令牌刷新] 当前任务或全局已关闭自动令牌刷新，跳过自动续期")
+        return False
+
     url = task_data.get("url", "")
     headers = dict(task_data.get("headers", {}))
     ref = task_data.get("referer") or task_data.get("pageUrl") or headers.get("Referer") or ""
@@ -376,7 +867,7 @@ def refresh_task_credentials(task_data, proxy=None, on_log=None):
     if proxy and proxy.lower() not in ["none", "direct", "system"]:
         proxies = {"http": proxy, "https": proxy}
     
-    session = requests.Session()
+    session = get_requests_session(proxy, pool_size=16)
     req_headers = {
         "User-Agent": user_agent,
         "Accept": "*/*",
@@ -574,11 +1065,38 @@ class StreamDownloadTask:
                 else:
                     config.set("v3_cli_path", found_exe)
 
+        # 若指定了分片区间、剔除分片、或启用 M3U8 广告切片自动识别，优先采用内置原生流媒体引擎（支持逐片解密、去广告与时间轴修复）
+        has_exclusions = bool(self.task_data.get("excluded_segments"))
+        has_seg_range = bool(self.task_data.get("segment_start") or self.task_data.get("segment_end"))
+        if used_cli and (
+            bool(self.task_data.get("segments_only"))
+            or (self.task_data.get("auto_merge") is False)
+            or has_exclusions
+            or has_seg_range
+            or bool(self.task_data.get("force_internal_engine"))
+        ):
+            used_cli = ""
+
+        if used_cli and ".m3u8" in (self.task_data.get("url") or "").lower() and is_ad_filter_enabled(self.task_data):
+            try:
+                pre_ana = analyze_m3u8_segments(
+                    self.task_data.get("url"),
+                    headers=self.task_data.get("headers"),
+                    proxy=self.task_data.get("proxy", ""),
+                    task_data=self.task_data,
+                )
+                if pre_ana.get("success") and pre_ana.get("ad_count", 0) > 0:
+                    if self.on_log:
+                        self.on_log(f"[智能去广告] 检测到 {pre_ana['ad_count']} 个疑似插播广告片段 ({pre_ana.get('ad_duration', 0):.1f}s)，自动切换内置引擎剥离广告后合成...")
+                    used_cli = ""
+            except Exception:
+                pass
+
         if used_cli:
             self._run_cli(used_cli)
         else:
-            if self.on_log:
-                self.on_log("[提示] 未找到 N_m3u8DL 外部命令行工具，启动内置 Python M3U8 流媒体引擎...")
+            if self.on_log and not (has_exclusions or has_seg_range):
+                self.on_log("[提示] 启动内置星流 M3U8 流媒体引擎（支持智能去广告、逐片密钥与断点补全）...")
             self._run_internal_python()
 
     def _run_cli(self, cli_path):
@@ -1325,6 +1843,13 @@ class StreamDownloadTask:
                             self._run_internal_python()
                             return
 
+                # 按任务/网站指定格式进行最终转封装或转码
+                t_fmt = (self.task_data.get("target_format") or "").strip().lower()
+                if t_fmt and t_fmt not in ("auto", "original", "keep") and actual_output and os.path.exists(actual_output):
+                    actual_output = convert_output_to_target_format(
+                        actual_output, t_fmt, on_log=self.on_log, del_src=should_del_tmp
+                    )
+
                 if ret != 0 and self.on_log:
                     self.on_log(f"[自动容错修复] 下载器进程退出码为 {ret} (清理分片目录时可能遇文件句柄竞争)，但已成功获取完整合并媒体文件: {actual_output}")
 
@@ -1867,6 +2392,32 @@ class StreamDownloadTask:
             if not ts_entries:
                 raise Exception("未从 M3U8 中解析到任何分片 TS 地址")
 
+            raw_total_count = len(ts_entries)
+            # 智能去广告 & 用户自定义剔除分片（支持用户选择保留全部不操作）
+            manual_excl = {int(x) for x in (self.task_data.get("excluded_segments") or []) if int(x) > 0}
+            auto_ads = set()
+            if is_ad_filter_enabled(self.task_data):
+                auto_ads, ad_reasons = detect_m3u8_ad_indices(ts_entries)
+                if auto_ads and self.on_log:
+                    _, ad_rng = format_index_ranges(sorted(auto_ads))
+                    self.on_log(f"[智能去广告] 已识别并跳过 {len(auto_ads)} 个疑似广告片段 ({ad_rng})")
+            all_excl = manual_excl | auto_ads
+            if all_excl:
+                filtered_entries = [e for e in ts_entries if (e[0] + 1) not in all_excl]
+                if filtered_entries:
+                    ts_entries = filtered_entries
+                    if manual_excl and self.on_log:
+                        _, m_rng = format_index_ranges(sorted(manual_excl))
+                        self.on_log(f"[手动删片] 已按用户选择排除 {len(manual_excl)} 个片段 ({m_rng})")
+
+            # 保存完整原始子清单供任务详情查看缺失分片与后续补齐
+            try:
+                raw_save_path = os.path.join(tmp_dir, "raw.m3u8")
+                with open(raw_save_path, "w", encoding="utf-8") as rf:
+                    rf.write("\n".join(lines))
+            except Exception:
+                pass
+
             total_all = len(ts_entries)
             s_idx = 1
             e_idx = total_all
@@ -1901,9 +2452,10 @@ class StreamDownloadTask:
                 with open(meta_file, "w", encoding="utf-8") as mf:
                     json.dump({
                         "video_key": compute_video_key(url),
-                        "total_segments": max(total_all, prev_total),
+                        "total_segments": max(raw_total_count, prev_total) if 'raw_total_count' in locals() else max(total_all, prev_total),
                         "segment_start": s_idx,
                         "segment_end": e_idx,
+                        "excluded_segments": sorted(all_excl) if 'all_excl' in locals() else [],
                         "indexing": "0based",
                         "expected_duration": round(expected_dur, 2),
                         "title": save_name,
@@ -2089,6 +2641,11 @@ class StreamDownloadTask:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
             if concat_ok and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1024:
+                t_fmt = (self.task_data.get("target_format") or "").strip().lower()
+                if t_fmt and t_fmt not in ("auto", "original", "keep"):
+                    out_mp4 = convert_output_to_target_format(
+                        out_mp4, t_fmt, on_log=self.on_log, del_src=True
+                    )
                 if self.on_progress:
                     self.on_progress(100.0, "完成", "", total_bytes_downloaded, total_bytes_downloaded, total_segments, total_segments)
                 if self.on_finished:

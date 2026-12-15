@@ -439,9 +439,11 @@ object SnifferScripts {
               function cleanCandidateText(raw) {
                 if (!raw) return '';
                 let s = String(raw).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+                s = s.replace(/^(正在播放|当前播放|在线播放|高清观看|免费观看)[:：\s]*/i, '');
                 s = s.replace(/\s*[-_—|]\s*(DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\s*${'$'}/i, '');
                 s = s.replace(/\s*[-_—|]\s*(?:Chinese\s+homemade\s+video|91\s*Porn|91视频|国产自拍).*${'$'}/i, '');
-                s = s.replace(/\s*[-_—|]\s*(在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*${'$'}/i, '').trim();
+                s = s.replace(/\s*[-_—|]\s*(在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放|高清观看|国产精品).*${'$'}/i, '');
+                s = s.replace(/\s+第\s*\d+\s*[集话期章回](?:\s*[-_—|].*)?${'$'}/i, '').trim();
                 if (s.length > 110) s = s.slice(0, 108).trim();
                 return s;
               }

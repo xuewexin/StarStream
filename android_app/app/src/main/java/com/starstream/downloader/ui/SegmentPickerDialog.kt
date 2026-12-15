@@ -183,7 +183,7 @@ object SegmentPickerDialog {
         val btnLast50 = makeChipBtn(activity, "后 50 片")
         val btnFirst1 = makeChipBtn(activity, "仅第 1 片")
         listOf(btnAll, btnFirst50, btnLast50, btnFirst1).forEach { b ->
-            presetRow.addView(b, LinearLayout.LayoutParams(0, 82, 1f).apply { marginEnd = 8 })
+            presetRow.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 6 })
         }
         inner.addView(presetRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = 12
@@ -302,11 +302,9 @@ object SegmentPickerDialog {
 
         val btnCachedMgr = Button(activity).apply {
             text = "管理本地已缓存分片 / 一键合并转码 MP4"
-            background = ThemeManager.makeRoundedBg(curP.bgInput, 8f, curP.border, 1f, activity)
-            setTextColor(curP.accent)
-            textSize = 12.5f
+            ThemeManager.styleCompactButton(this, curP.bgInput, curP.accent, curP.border, 8f, 12f, 12f, 10f, 38f)
         }
-        inner.addView(btnCachedMgr, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 94))
+        inner.addView(btnCachedMgr, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         var loadedPreview: SegPreview? = null
         var firstMissStart = 0
@@ -558,7 +556,21 @@ object SegmentPickerDialog {
                 textSize = 13.5f
             }
             panel.addView(etOutName, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = 12
+                bottomMargin = 10
+            })
+            val mergeFormats = listOf("mp4", "mkv", "mov", "ts", "flv", "webm", "avi")
+            panel.addView(TextView(activity).apply {
+                text = "合并后目标格式（一键合成并转换）："
+                textSize = 12f
+                setTextColor(curP.textSecondary)
+                setPadding(0, 2, 0, 6)
+            })
+            val spMergeFmt = Spinner(activity).apply {
+                adapter = makeThemedSpinnerAdapter(activity, mergeFormats.map { it.uppercase() }, curP)
+                background = ThemeManager.makeRoundedBg(curP.bgInput, 8f, curP.border, 1f, activity)
+            }
+            panel.addView(spMergeFmt, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = 10
             })
             val cbTranscode = CheckBox(activity).apply {
                 text = "启用标准 H.264/AAC 转码兼容封装（关闭则极速无损合并）"
@@ -569,33 +581,23 @@ object SegmentPickerDialog {
             panel.addView(cbTranscode)
 
             ThemeManager.dialogBuilder(activity)
-                .setTitle("本地分片合成 MP4")
+                .setTitle("本地分片合成与格式转换")
                 .setView(panel)
-                .setPositiveButton("一键合成完整 MP4") { _, _ ->
+                .setPositiveButton("一键合并并转换") { _, _ ->
                     val rawTitle = etOutName.text.toString().trim().ifBlank { defaultOutName }
-                    val safeName = SegmentCacheHelper.sanitizeFileName(SegmentCacheHelper.stripSegmentSuffix(rawTitle))
-                    Toast.makeText(activity, "正在本地 FFmpeg 合成 MP4，请稍候...", Toast.LENGTH_SHORT).show()
+                    val targetFmt = mergeFormats.getOrNull(spMergeFmt.selectedItemPosition) ?: "mp4"
+                    Toast.makeText(activity, "正在本地解密/合并并转为 ${targetFmt.uppercase()}，请稍候...", Toast.LENGTH_SHORT).show()
                     scope.launch(Dispatchers.IO) {
-                        val segFiles = SegmentCacheHelper.listSortedSegmentFiles(dir)
-                        val initF = File(dir, "vseg_init.bin").takeIf { it.exists() && it.length() > 0 }
-                        val outDir = File(activity.getExternalFilesDir(null), "downloads").apply { mkdirs() }
-                        val outFile = File(outDir, "$safeName.mp4")
-                        val ok = AndroidMediaMuxer.mergeSegmentsToMp4(
-                            tmpDir = dir,
-                            segFiles = segFiles,
-                            initFile = initF,
-                            discontinuityGroups = null,
-                            outputMp4 = outFile,
-                            transcodeMp4 = cbTranscode.isChecked
+                        val (ok, msg, _) = SegmentCacheHelper.mergeLocalDirectoryOrM3u8ToMp4(
+                            context = activity,
+                            target = dir,
+                            outputName = rawTitle,
+                            transcodeMp4 = cbTranscode.isChecked,
+                            targetFormat = targetFmt
                         )
-                        val uriStr = if (ok) AndroidMediaMuxer.exportToPublicDownloads(activity, outFile, "") else ""
                         withContext(Dispatchers.Main) {
                             if (!activity.isFinishing) {
-                                Toast.makeText(
-                                    activity,
-                                    if (ok) "本地分片合成成功：${outFile.name}${if (uriStr.isNotEmpty()) " (已导出系统下载)" else ""}" else "合并失败，请检查分片是否完整",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                                Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
                             }
                         }
                     }
@@ -662,10 +664,8 @@ object SegmentPickerDialog {
         val curP = ThemeManager.current()
         return Button(ctx).apply {
             text = label
-            textSize = 11f
-            setPadding(6, 0, 6, 0)
-            background = ThemeManager.makeRoundedBg(curP.bgInput, 8f, curP.border, 1f, ctx)
-            setTextColor(curP.textSecondary)
+            ThemeManager.styleCompactButton(this, curP.bgInput, curP.textSecondary, curP.border, 8f, 11f, 6f, 8f, 34f)
+            maxLines = 1
         }
     }
 

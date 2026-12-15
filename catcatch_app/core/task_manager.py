@@ -435,6 +435,19 @@ class TaskManager(QObject):
         if audio_url and media_type not in ["m3u8", "bili_dash", "dual_dash"]:
             media_type = "dual_dash"
 
+        site_ref = task_info.get("pageUrl") or task_info.get("referer") or url
+        site_cfg = config.get_site_config(site_ref) if site_ref else {}
+        eff_target_fmt = (task_info.get("target_format") or site_cfg.get("target_format") or "").strip().lower()
+        eff_proxy = (task_info.get("proxy") or site_cfg.get("proxy") or "").strip()
+        eff_tok = task_info.get("token_refresh_enabled")
+        if eff_tok is None and "token_refresh" in site_cfg and site_cfg.get("token_refresh") is not None:
+            eff_tok = bool(site_cfg.get("token_refresh"))
+        eff_auto_ads = task_info.get("auto_filter_ads")
+        if eff_auto_ads is None and "auto_filter_ads" in site_cfg and site_cfg.get("auto_filter_ads") is not None:
+            eff_auto_ads = bool(site_cfg.get("auto_filter_ads"))
+        elif eff_auto_ads is not None:
+            eff_auto_ads = bool(eff_auto_ads)
+
         blob_err = "blob: 为浏览器临时内存对象，非网络地址。请播放视频后在插件列表中选择实际嗅探到的 m3u8 地址！"
         task = {
             "id": task_id,
@@ -449,7 +462,8 @@ class TaskManager(QObject):
             "save_name": save_name,
             "headers": task_info.get("headers", {}),
             "format": task_info.get("format", "mp4"),
-            "proxy": task_info.get("proxy", ""),
+            "target_format": eff_target_fmt,
+            "proxy": eff_proxy,
             "thread_count": task_info.get("thread_count", config.get("max_threads_per_task", 16)),
             "baseUrl": task_info.get("baseUrl") or task_info.get("base_url") or "",
             "pageUrl": task_info.get("pageUrl") or task_info.get("referer") or "",
@@ -460,6 +474,11 @@ class TaskManager(QObject):
             "verification_url": task_info.get("verification_url", ""),
             "segment_start": seg_start,
             "segment_end": seg_end,
+            "excluded_segments": sorted({int(x) for x in (task_info.get("excluded_segments") or []) if int(x) > 0}),
+            "keep_all_segments": bool(task_info.get("keep_all_segments", False)),
+            "auto_filter_ads": eff_auto_ads,
+            "token_refresh_enabled": eff_tok,
+            "force_internal_engine": bool(task_info.get("force_internal_engine", False)),
             "transcode_mp4": bool(task_info.get("transcode_mp4", False)),
             "segments_only": bool(task_info.get("segments_only", False)),
             "auto_merge": bool(task_info.get("auto_merge", True)),
@@ -562,10 +581,57 @@ class TaskManager(QObject):
             return True
         if st == "completed":
             return False
-        from .download_stream import refresh_task_credentials
-        refresh_task_credentials(task, proxy=task.get("proxy"))
+        from .download_stream import refresh_task_credentials, is_token_refresh_enabled
+        if is_token_refresh_enabled(task):
+            refresh_task_credentials(task, proxy=task.get("proxy"))
         self.save_tasks()
         self.start_task(task_id)
+        return True
+
+    def rename_task(self, task_id, new_title):
+        """重命名任务并同步修改已落盘文件名称"""
+        clean_title = (new_title or "").strip()
+        if not clean_title:
+            return False
+        safe_base = clean_filename(clean_title)
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return False
+            task["title"] = clean_title
+            task["save_name"] = safe_base
+            out_p = (task.get("output_file") or "").strip()
+            if out_p and os.path.isfile(out_p):
+                ext = os.path.splitext(out_p)[1] or ".mp4"
+                new_path = os.path.join(os.path.dirname(out_p), f"{safe_base}{ext}")
+                if os.path.abspath(new_path) != os.path.abspath(out_p) and not os.path.exists(new_path):
+                    try:
+                        os.rename(out_p, new_path)
+                        task["output_file"] = new_path
+                    except Exception:
+                        pass
+        self.save_tasks()
+        self.task_updated.emit(task_id, task)
+        return True
+
+    def complete_task_missing_segments(self, task_id):
+        """补齐任务缺失/未下载分片并按既有分片一并合成为目标格式"""
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return False
+            if task.get("status") == "downloading":
+                self.pause_task(task_id)
+            task["force_internal_engine"] = True
+            task["segments_only"] = False
+            task["auto_merge"] = True
+            task["merge_scope"] = "with_existing"
+            task["error_msg"] = ""
+            task["status"] = "waiting"
+            task["speed"] = "补齐分片中..."
+        self.save_tasks()
+        self.task_status_changed.emit(task_id, "waiting")
+        self._schedule_next()
         return True
 
     def pause_task(self, task_id):

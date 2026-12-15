@@ -31,20 +31,20 @@
 <br>
 
 <p align="center">
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream_v3.3.4_Portable.zip">
-    <img src="https://img.shields.io/badge/Suite%20Portable-StarStream_v3.3.4_Portable.zip-2563eb?style=for-the-badge" alt="Portable">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream_v3.4.0_Portable.zip">
+    <img src="https://img.shields.io/badge/Suite%20Portable-StarStream_v3.4.0_Portable.zip-2563eb?style=for-the-badge" alt="Portable">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream.exe">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream.exe">
     <img src="https://img.shields.io/badge/Exécutable-StarStream.exe-059669?style=for-the-badge" alt="EXE">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream_Browser_Extension_v3.3.4.zip">
-    <img src="https://img.shields.io/badge/Extension%20Web-Extension_v3.3.4.zip-7c3aed?style=for-the-badge" alt="Extension">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream_Browser_Extension_v3.4.0.zip">
+    <img src="https://img.shields.io/badge/Extension%20Web-Extension_v3.4.0.zip-7c3aed?style=for-the-badge" alt="Extension">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream-Android-v3.3.4.apk">
-    <img src="https://img.shields.io/badge/Android%20APK-StarStream--Android--v3.3.4.apk-0284c7?style=for-the-badge" alt="APK">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream-Android-v3.4.0.apk">
+    <img src="https://img.shields.io/badge/Android%20APK-StarStream--Android--v3.4.0.apk-0284c7?style=for-the-badge" alt="APK">
   </a>
 </p>
 
@@ -99,3 +99,11 @@
 - Limite de tâches simultanées (1–6), multithreading (2–24) et dossier de sauvegarde personnalisé (SAF).
 
 Auteur : `xuewexin` · [2792893068@qq.com](mailto:2792893068@qq.com) / [lepa23216@gmail.com](mailto:lepa23216@gmail.com) · Licence MIT
+
+---
+
+## ☕ Support / Donate
+
+<p align="center">
+  <img src="docs/images/donate_wechat.jpg" width="210" alt="WeChat Sponsor QR">
+</p>

@@ -46,7 +46,8 @@ class BrowserActivity : AppCompatActivity() {
         var isStartPage: Boolean = true,
         val sniffedList: CopyOnWriteArrayList<SniffedMedia> = CopyOnWriteArrayList(),
         val seenKeys: MutableSet<String> = mutableSetOf(),
-        val titleCandidates: CopyOnWriteArrayList<String> = CopyOnWriteArrayList()
+        val titleCandidates: CopyOnWriteArrayList<String> = CopyOnWriteArrayList(),
+        @Volatile var prefExtractedTitle: String = ""
     )
 
     private lateinit var drawerLayout: DrawerLayout
@@ -66,6 +67,10 @@ class BrowserActivity : AppCompatActivity() {
     private lateinit var ivBookmarksChevron: ImageView
     private lateinit var bookmarksContainer: LinearLayout
     private lateinit var tvBookmarksEmpty: TextView
+    private lateinit var purePlatformsBody: View
+    private lateinit var ivPureChevron: ImageView
+    private lateinit var btnIncognito: TextView
+    private lateinit var incognitoBanner: View
     private lateinit var historyBody: View
     private lateinit var ivHistoryChevron: ImageView
     private lateinit var historyPreviewContainer: LinearLayout
@@ -161,6 +166,10 @@ class BrowserActivity : AppCompatActivity() {
         uaChipsRow = findViewById(R.id.ua_chips_row)
         engineChipsRow = findViewById(R.id.engine_chips_row)
         bookmarkFoldersRow = findViewById(R.id.bookmark_folders_row)
+        purePlatformsBody = findViewById(R.id.pure_platforms_body)
+        ivPureChevron = findViewById(R.id.iv_pure_chevron)
+        btnIncognito = findViewById(R.id.btn_incognito)
+        incognitoBanner = findViewById(R.id.incognito_banner)
         bookmarksBody = findViewById(R.id.bookmarks_body)
         ivBookmarksChevron = findViewById(R.id.iv_bookmarks_chevron)
         bookmarksContainer = findViewById(R.id.bookmarks_container)
@@ -172,6 +181,12 @@ class BrowserActivity : AppCompatActivity() {
         findViewById<View>(R.id.btn_all_history).setOnClickListener { showHistoryDialog() }
         findViewById<View>(R.id.btn_refresh_identity).setOnClickListener { refreshIdentity() }
         findViewById<View>(R.id.btn_new_bookmark_folder).setOnClickListener { promptCreateBookmarkFolder() }
+        btnIncognito.setOnClickListener { setIncognitoMode(!incognitoMode) }
+        findViewById<View>(R.id.btn_exit_incognito).setOnClickListener { setIncognitoMode(false) }
+        findViewById<View>(R.id.header_pure_toggle).setOnClickListener {
+            AppConfig.purePlatformsExpanded = !AppConfig.purePlatformsExpanded
+            applyExpandStates()
+        }
         findViewById<View>(R.id.header_bookmarks_toggle).setOnClickListener {
             AppConfig.bookmarksExpanded = !AppConfig.bookmarksExpanded
             applyExpandStates()
@@ -181,6 +196,7 @@ class BrowserActivity : AppCompatActivity() {
             applyExpandStates()
         }
         applyExpandStates()
+        updateIncognitoUi()
         etHomeSearch = findViewById(R.id.et_home_search)
         drawerTabsList = findViewById(R.id.drawer_tabs_list)
         drawerBookmarksList = findViewById(R.id.drawer_bookmarks_list)
@@ -286,6 +302,10 @@ class BrowserActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_home_search).setOnClickListener { navigateTo(etHomeSearch.text.toString()) }
         findViewById<View>(R.id.btn_pure_douyin)?.setOnClickListener { openPurePlatform("douyin") }
         findViewById<View>(R.id.btn_pure_bili)?.setOnClickListener { openPurePlatform("bilibili") }
+        findViewById<View>(R.id.btn_pure_xhs)?.setOnClickListener { openPurePlatform("xiaohongshu") }
+        findViewById<View>(R.id.btn_pure_kuaishou)?.setOnClickListener { openPurePlatform("kuaishou") }
+        findViewById<View>(R.id.btn_pure_youtube)?.setOnClickListener { openPurePlatform("youtube") }
+        findViewById<View>(R.id.btn_pure_tiktok)?.setOnClickListener { openPurePlatform("tiktok") }
         etHomeSearch.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_GO) {
                 navigateTo(etHomeSearch.text.toString())
@@ -358,7 +378,11 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        persistTabsState()
+        if (incognitoMode) {
+            wipeIncognitoTraces()
+        } else {
+            persistTabsState()
+        }
         scope.cancel()
         tabs.forEach { tab ->
             tab.webView?.let { wv ->
@@ -378,6 +402,7 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun persistTabsState() {
+        if (incognitoMode) return
         val stateList = tabs.map {
             AppConfig.SavedTabState(
                 id = it.id,
@@ -456,7 +481,9 @@ class BrowserActivity : AppCompatActivity() {
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
+            databaseEnabled = !incognitoMode
+            saveFormData = !incognitoMode
+            cacheMode = if (incognitoMode) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(true)
             mediaPlaybackRequiresUserGesture = false
@@ -541,6 +568,7 @@ class BrowserActivity : AppCompatActivity() {
                 candidatesJson: String
             ) {
                 if (awemeId.isBlank() || videoUrl.isBlank()) return
+                if (AppConfig.isExcludedBySitePreferences(pageUrl.ifBlank { tab.currentUrl }, videoUrl, title)) return
                 dyActiveAwemeByTab[tab] = awemeId
                 val parsedCands = mutableListOf<String>()
                 try {
@@ -662,7 +690,7 @@ class BrowserActivity : AppCompatActivity() {
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 if (!title.isNullOrBlank()) {
                     tab.currentTitle = title
-                    if (tab.currentUrl.startsWith("http")) {
+                    if (tab.currentUrl.startsWith("http") && !incognitoMode) {
                         AppConfig.recordHistory(title, tab.currentUrl)
                         persistTabsState()
                     }
@@ -711,11 +739,22 @@ class BrowserActivity : AppCompatActivity() {
                 }
                 tab.sniffedList.clear()
                 tab.titleCandidates.clear()
+                tab.prefExtractedTitle = ""
                 dyCatalogByTab.remove(tab)
                 dyActiveAwemeByTab.remove(tab)
                 synchronized(tab.seenKeys) { tab.seenKeys.clear() }
                 if (currentTab() === tab) updateSniffBadge()
                 val lowStart = safeUrl.lowercase()
+                if (lowStart.contains("91porn")) {
+                    try {
+                        val cm = CookieManager.getInstance()
+                        val cur = cm.getCookie(safeUrl) ?: ""
+                        if (!cur.contains("language=")) {
+                            cm.setCookie(safeUrl, "language=cn_CN; path=/")
+                            cm.flush()
+                        }
+                    } catch (_: Throwable) {}
+                }
                 if (lowStart.startsWith("http") && (lowStart.contains("douyin.com") || lowStart.contains("iesdouyin.com"))) {
                     view?.evaluateJavascript(SnifferScripts.buildInjectSnifferJs(AppConfig.getSniffExtensions()), null)
                 }
@@ -732,7 +771,7 @@ class BrowserActivity : AppCompatActivity() {
                     }
                     val pageTitle = view?.title?.trim().orEmpty()
                     if (pageTitle.isNotBlank()) tab.currentTitle = pageTitle
-                    if (safeUrl.startsWith("http")) {
+                    if (safeUrl.startsWith("http") && !incognitoMode) {
                         AppConfig.recordHistory(tab.currentTitle, safeUrl)
                         persistTabsState()
                     }
@@ -761,6 +800,81 @@ class BrowserActivity : AppCompatActivity() {
                         }
                     } else {
                         view?.evaluateJavascript(SnifferScripts.buildInjectSnifferJs(AppConfig.getSniffExtensions()), null)
+                        val sitePrefs = AppConfig.getSitePreferences(safeUrl).filter { it.prefMode != "exclude" }
+                        val tLocs = sitePrefs.mapNotNull { it.titleLocator.takeIf { tl -> tl.isNotBlank() } }.distinct()
+                        if (tLocs.isNotEmpty()) {
+                            val tLocArr = org.json.JSONArray(tLocs).toString()
+                            val probeJs = """
+                                (function(){
+                                  try {
+                                    var rules = $tLocArr;
+                                    var res = [];
+                                    for (var i = 0; i < rules.length; i++) {
+                                      var r = String(rules[i] || '').trim();
+                                      var el = null;
+                                      if (r.indexOf('id:') === 0 && r.indexOf('>') > 0) {
+                                        var p = r.slice(3).split('>');
+                                        el = document.querySelector('#' + p[0] + ' ' + p[1]);
+                                      } else if (r.indexOf('class:') === 0 && r.indexOf('>') > 0) {
+                                        var p2 = r.slice(6).split('>');
+                                        el = document.querySelector('.' + p2[0] + ' ' + p2[1]);
+                                      } else if (r.indexOf('tag:') === 0) {
+                                        el = document.querySelector(r.slice(4));
+                                      } else if (r.indexOf('meta:') === 0) {
+                                        var mk = r.slice(5);
+                                        var mel = document.querySelector('meta[property="' + mk + '"],meta[name="' + mk + '"]');
+                                        if (mel && mel.content) { res.push(mel.content.trim()); continue; }
+                                      } else if (r.charAt(0) === '.' || r.charAt(0) === '#' || /^[a-z0-9]+(\.[a-z0-9_-]+)?$/i.test(r)) {
+                                        el = document.querySelector(r);
+                                      }
+                                      if (el && el.textContent) {
+                                        var t = el.textContent.replace(/\s+/g, ' ').replace(/^(?:正在播放|当前播放|在线播放|高清观看|免费观看)\s*[:：]?\s*/i, '').trim();
+                                        if (t.length >= 2) res.push(t);
+                                      }
+                                    }
+                                    return res.length ? JSON.stringify(res) : '';
+                                  } catch(e) { return ''; }
+                                })();
+                            """.trimIndent()
+                            view?.evaluateJavascript(probeJs) { jsonOut ->
+                                val cleaned = jsonOut?.trim()?.removeSurrounding("\"")?.replace("\\\"", "\"")?.replace("\\\\", "\\").orEmpty()
+                                if (cleaned.startsWith("[")) {
+                                    try {
+                                        val arr = org.json.JSONArray(cleaned)
+                                        if (arr.length() > 0) {
+                                            val topT = arr.optString(0).trim()
+                                            if (topT.isNotBlank()) {
+                                                tab.prefExtractedTitle = topT
+                                                tab.titleCandidates.remove(topT)
+                                                tab.titleCandidates.add(0, topT)
+                                                tab.currentTitle = topT
+                                                val pk = AppConfig.normalizePageKey(safeUrl)
+                                                val hasExactTitle = pk.isNotEmpty() && sitePrefs.any { it.pageKey == pk && it.title.isNotBlank() }
+                                                if (!hasExactTitle) {
+                                                    var changed = false
+                                                    tab.sniffedList.forEach { sm ->
+                                                        if (sm.pageUrl.isBlank() || sm.pageUrl == safeUrl) {
+                                                            val pfx = when {
+                                                                sm.title.startsWith("[抖音音画合一] ") -> "[抖音音画合一] "
+                                                                sm.title.startsWith("[音画合一] ") -> "[音画合一] "
+                                                                sm.title.startsWith("[独立音频] ") -> "[独立音频] "
+                                                                else -> ""
+                                                            }
+                                                            sm.title = "$pfx$topT"
+                                                            sm.titleCandidates.remove(topT)
+                                                            sm.titleCandidates.add(0, topT)
+                                                            sm.titleMatched = true
+                                                            changed = true
+                                                        }
+                                                    }
+                                                    if (changed && currentTab() === tab) updateSniffBadge()
+                                                }
+                                            }
+                                        }
+                                    } catch (_: Throwable) {}
+                                }
+                            }
+                        }
                         if (pureMediaMode) {
                             view?.evaluateJavascript(SnifferScripts.PURE_MEDIA_CSS_JS, null)
                         }
@@ -898,6 +1012,10 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun applyExpandStates() {
+        val pExp = AppConfig.purePlatformsExpanded
+        purePlatformsBody.visibility = if (pExp) View.VISIBLE else View.GONE
+        ivPureChevron.setImageResource(if (pExp) R.drawable.ic_expand_less else R.drawable.ic_expand_more)
+
         val bExp = AppConfig.bookmarksExpanded
         bookmarksBody.visibility = if (bExp) View.VISIBLE else View.GONE
         ivBookmarksChevron.setImageResource(if (bExp) R.drawable.ic_expand_less else R.drawable.ic_expand_more)
@@ -905,6 +1023,67 @@ class BrowserActivity : AppCompatActivity() {
         val hExp = AppConfig.historyExpanded
         historyBody.visibility = if (hExp) View.VISIBLE else View.GONE
         ivHistoryChevron.setImageResource(if (hExp) R.drawable.ic_expand_less else R.drawable.ic_expand_more)
+    }
+
+    private fun updateIncognitoUi() {
+        val p = ThemeManager.current()
+        if (::btnIncognito.isInitialized) {
+            btnIncognito.text = if (incognitoMode) "无痕中" else "无痕"
+            btnIncognito.setTextColor(if (incognitoMode) ThemeManager.contrastOn(p.accent) else p.textSecondary)
+            btnIncognito.background = if (incognitoMode) {
+                ThemeManager.makeRoundedBg(p.accent, 8f, 0, 0f, this)
+            } else {
+                ThemeManager.makeRoundedBg(p.bgInput, 8f, p.border, 1f, this)
+            }
+        }
+        if (::incognitoBanner.isInitialized) {
+            incognitoBanner.visibility = if (incognitoMode) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun wipeIncognitoTraces() {
+        try {
+            tabs.forEach { tab ->
+                tab.webView?.let { wv ->
+                    wv.clearCache(true)
+                    wv.clearHistory()
+                    wv.clearFormData()
+                }
+            }
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+            android.webkit.WebStorage.getInstance().deleteAllData()
+        } catch (_: Throwable) {}
+    }
+
+    private fun setIncognitoMode(enabled: Boolean) {
+        if (incognitoMode == enabled) return
+        incognitoMode = enabled
+        updateIncognitoUi()
+        if (enabled) {
+            try {
+                CookieManager.getInstance().removeSessionCookies(null)
+                CookieManager.getInstance().flush()
+            } catch (_: Throwable) {}
+            tabs.forEach { tab ->
+                tab.webView?.settings?.apply {
+                    cacheMode = WebSettings.LOAD_NO_CACHE
+                    saveFormData = false
+                    databaseEnabled = false
+                }
+            }
+            Toast.makeText(this, "已开启无痕浏览：不记录历史与标签，关闭时自动清理痕迹", Toast.LENGTH_SHORT).show()
+        } else {
+            wipeIncognitoTraces()
+            tabs.forEach { tab ->
+                tab.webView?.settings?.apply {
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                    saveFormData = true
+                    databaseEnabled = true
+                }
+            }
+            Toast.makeText(this, "已退出无痕浏览并清理全部临时缓存与 Cookie", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun refreshIdentity() {
@@ -1140,6 +1319,7 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private var pureMediaMode = true
+    private var incognitoMode = false
     private val dyCatalogByTab = java.util.Collections.synchronizedMap(java.util.WeakHashMap<BrowserTab, MutableMap<String, String>>())
     private val dyActiveAwemeByTab = java.util.Collections.synchronizedMap(java.util.WeakHashMap<BrowserTab, String>())
 
@@ -1147,14 +1327,20 @@ class BrowserActivity : AppCompatActivity() {
         pureMediaMode = true
         // 若用户未手动切换过或当前为移动端 UA，桌面模式更能完整呈现官方登录、个人主页与音画流
         val tab = currentTab()
-        val targetUrl = if (platform == "bilibili") "https://www.bilibili.com/" else "https://www.douyin.com/?recommend=1"
-        val label = if (platform == "bilibili") "纯净 B 站" else "纯净抖音"
+        val (targetUrl, label) = when (platform) {
+            "bilibili" -> "https://www.bilibili.com/" to "纯净 B 站"
+            "xiaohongshu" -> "https://www.xiaohongshu.com/explore" to "纯净小红书"
+            "kuaishou" -> "https://www.kuaishou.com/" to "纯净快手"
+            "youtube" -> "https://www.youtube.com/" to "纯净 YouTube"
+            "tiktok" -> "https://www.tiktok.com/" to "纯净 TikTok"
+            else -> "https://www.douyin.com/?recommend=1" to "纯净抖音"
+        }
         if (AppConfig.uaProfile == "native_android" || AppConfig.uaProfile == "chrome_mobile") {
-            AppConfig.uaProfile = "chrome_desktop"
+            AppConfig.uaProfile = "chrome_pc"
             cachedUserAgent = AppConfig.getUserAgentString()
             tab.webView?.settings?.userAgentString = cachedUserAgent
         }
-        Toast.makeText(this, "已打开$label（官方网页登录，可看个人主页，已屏蔽跳 App 弹窗）", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "已打开$label（官方网页视图，已屏蔽跳 App 弹窗）", Toast.LENGTH_SHORT).show()
         navigateTo(targetUrl)
     }
 
@@ -1335,8 +1521,15 @@ class BrowserActivity : AppCompatActivity() {
 
     private fun showBrowserMenu() {
         val items = listOf(
+            IconMenuItem(
+                R.drawable.ic_fingerprint,
+                if (incognitoMode) "无痕浏览：已开启" else "无痕浏览：已关闭",
+                "不记历史与标签，关闭自动清理 Cookie 与缓存"
+            ),
             IconMenuItem(R.drawable.ic_video, "纯净抖音（可登录/看主页）", "官方网页视图 · 拦截跳App弹窗 · 音画合并"),
             IconMenuItem(R.drawable.ic_video, "纯净 B 站（可登录/看主页）", "官方网页视图 · 去下载引导 · 关注/收藏同步"),
+            IconMenuItem(R.drawable.ic_video, "纯净小红书 / 快手", "官方网页直达（小红书笔记视频）"),
+            IconMenuItem(R.drawable.ic_video, "纯净 YouTube / TikTok", "国际短视频网页端纯净视图"),
             IconMenuItem(
                 R.drawable.ic_shield,
                 if (pureMediaMode) "纯净视觉过滤：已开启" else "纯净视觉过滤：已关闭",
@@ -1358,32 +1551,49 @@ class BrowserActivity : AppCompatActivity() {
         )
         showIconMenuDialog(this, "星流浏览器菜单", items) { which ->
             when (which) {
-                0 -> openPurePlatform("douyin")
-                1 -> openPurePlatform("bilibili")
-                2 -> {
+                0 -> setIncognitoMode(!incognitoMode)
+                1 -> openPurePlatform("douyin")
+                2 -> openPurePlatform("bilibili")
+                3 -> {
+                    ThemeManager.dialogBuilder(this)
+                        .setTitle("选择国内短视频平台")
+                        .setItems(arrayOf("小红书", "快手")) { _, i ->
+                            openPurePlatform(if (i == 0) "xiaohongshu" else "kuaishou")
+                        }
+                        .show()
+                }
+                4 -> {
+                    ThemeManager.dialogBuilder(this)
+                        .setTitle("选择国际平台")
+                        .setItems(arrayOf("YouTube", "TikTok")) { _, i ->
+                            openPurePlatform(if (i == 0) "youtube" else "tiktok")
+                        }
+                        .show()
+                }
+                5 -> {
                     pureMediaMode = !pureMediaMode
                     Toast.makeText(this, if (pureMediaMode) "已开启纯净视图模式（刷新后生效）" else "已关闭纯净视图模式", Toast.LENGTH_SHORT).show()
                     currentTab().webView?.reload()
                 }
-                3 -> showHistoryDialog()
-                4 -> refreshIdentity()
-                5 -> showUaPickerDialog()
-                6 -> showEnginePickerDialog()
-                7 -> {
+                6 -> showHistoryDialog()
+                7 -> refreshIdentity()
+                8 -> showUaPickerDialog()
+                9 -> showEnginePickerDialog()
+                10 -> {
                     AppConfig.adBlockEnabled = !cachedAdBlock
                     cachedAdBlock = AppConfig.adBlockEnabled
                     Toast.makeText(this, if (cachedAdBlock) "已开启广告拦截" else "已关闭广告拦截", Toast.LENGTH_SHORT).show()
                 }
-                8 -> {
+                11 -> {
                     renderBookmarks()
                     drawerLayout.openDrawer(GravityCompat.END)
                 }
-                9 -> {
+                12 -> {
                     tabs.add(BrowserTab())
                     switchToTab(tabs.lastIndex)
                 }
-                10 -> startActivity(Intent(this, SettingsActivity::class.java))
-                11 -> showPagePlaybackControlDialog(currentTab().webView)
+                13 -> startActivity(Intent(this, SettingsActivity::class.java))
+                14 -> showPagePlaybackControlDialog(currentTab().webView)
             }
         }
     }
@@ -1652,6 +1862,10 @@ class BrowserActivity : AppCompatActivity() {
         isTitleMatched: Boolean = false
     ) {
         val (mType, fileExt) = classifyCandidate(url, hintType) ?: return
+        val siteUrlCheck = pageUrl.ifBlank { tab.currentUrl }
+        if (AppConfig.isExcludedBySitePreferences(siteUrlCheck, url, pageTitle)) {
+            return
+        }
         val key = normalizeDedupKey(url)
 
         synchronized(tab.seenKeys) {
@@ -1773,9 +1987,35 @@ class BrowserActivity : AppCompatActivity() {
         explicitCandidates.forEach { c -> if (c.isNotBlank() && !itemCands.contains(c)) itemCands.add(c) }
         tab.titleCandidates.forEach { c -> if (c.isNotBlank() && !itemCands.contains(c)) itemCands.add(c) }
 
+        val siteUrlRef = pageUrl.ifBlank { tab.currentUrl }
+        val prefsForSite = AppConfig.getSitePreferences(siteUrlRef).filter { it.prefMode != "exclude" }
+        val exactPref = prefsForSite.find {
+            val pk = AppConfig.normalizePageKey(siteUrlRef)
+            pk.isNotEmpty() && it.pageKey == pk
+        }
+        val prefExactTitle = exactPref?.title?.takeIf { it.isNotBlank() }
+        val prefLocTitle = tab.prefExtractedTitle.takeIf { it.isNotBlank() && (pageUrl.isBlank() || pageUrl == tab.currentUrl) }
+        val resolvedItemTitle = when {
+            prefExactTitle != null -> prefExactTitle
+            prefLocTitle != null -> {
+                when {
+                    pairedAudio.isNotBlank() -> "[音画合一] $prefLocTitle"
+                    isAudio -> "[独立音频] $prefLocTitle"
+                    else -> prefLocTitle
+                }
+            }
+            else -> displayTitle
+        }
+        if (prefExactTitle != null && !itemCands.contains(prefExactTitle)) {
+            itemCands.add(0, prefExactTitle)
+        }
+        if (prefLocTitle != null && !itemCands.contains(prefLocTitle)) {
+            itemCands.add(0, prefLocTitle)
+        }
+
         val item = SniffedMedia(
             id = UUID.randomUUID().toString().take(8),
-            title = displayTitle,
+            title = resolvedItemTitle,
             url = url,
             audioUrl = pairedAudio,
             mediaType = finalType,
@@ -1786,13 +2026,20 @@ class BrowserActivity : AppCompatActivity() {
             pageUrl = pageUrl,
             headers = headers,
             titleCandidates = itemCands.take(12).toMutableList(),
-            titleMatched = isTitleMatched,
+            titleMatched = isTitleMatched || prefExactTitle != null || prefLocTitle != null,
             awemeId = resolvedAid
         )
         if (isAudio) {
             tab.sniffedList.add(item)
         } else {
             tab.sniffedList.add(0, item)
+        }
+        if (prefsForSite.isNotEmpty() && tab.sniffedList.size > 1) {
+            val sorted = tab.sniffedList.sortedByDescending {
+                AppConfig.scoreStreamWithSitePreferences(siteUrlRef, it.url, it.title)
+            }
+            tab.sniffedList.clear()
+            tab.sniffedList.addAll(sorted)
         }
         if (currentTab() === tab) updateSniffBadge()
     }
@@ -1849,9 +2096,16 @@ class BrowserActivity : AppCompatActivity() {
         })
         root.addView(headerRow)
 
+        val sortedSniffed = if (AppConfig.getSitePreferences(tab.currentUrl).isNotEmpty()) {
+            tab.sniffedList.sortedByDescending {
+                AppConfig.scoreStreamWithSitePreferences(tab.currentUrl, it.url, it.title)
+            }.toMutableList()
+        } else {
+            tab.sniffedList.toMutableList()
+        }
         lateinit var sniffAdapter: SniffedAdapter
         sniffAdapter = SniffedAdapter(
-            tab.sniffedList.toMutableList(),
+            sortedSniffed,
             onInspect = { item ->
                 showMediaDetailDialog(item) {
                     sniffAdapter.notifyDataSetChanged()
@@ -2004,10 +2258,14 @@ class BrowserActivity : AppCompatActivity() {
                 text = "分片下载 / 指定区间合成转码 MP4"
                 setBackgroundResource(R.drawable.bg_input)
                 setTextColor(getColor(R.color.accent_purple))
-                textSize = 13f
+                textSize = 12.5f
+                isAllCaps = false
+                includeFontPadding = false
+                minHeight = ThemeManager.dp(this@BrowserActivity, 40f)
+                setPadding(ThemeManager.dp(this@BrowserActivity, 12f), ThemeManager.dp(this@BrowserActivity, 9f), ThemeManager.dp(this@BrowserActivity, 12f), ThemeManager.dp(this@BrowserActivity, 9f))
             }
-            box.addView(btnSeg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 102).apply {
-                topMargin = 16
+            box.addView(btnSeg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = 14
             })
             btnSeg.setOnClickListener {
                 val edited = etTitle.text.toString().trim().ifBlank { item.title }
@@ -2041,6 +2299,48 @@ class BrowserActivity : AppCompatActivity() {
                 }
             }
         }
+
+        val btnSavePref = Button(this).apply {
+            text = "记住为该网站偏好 (正确片名 + 视频位置)"
+            setBackgroundResource(R.drawable.bg_input)
+            setTextColor(getColor(R.color.accent_cyan))
+            textSize = 12f
+            isAllCaps = false
+            includeFontPadding = false
+            minHeight = ThemeManager.dp(this@BrowserActivity, 40f)
+            setPadding(ThemeManager.dp(this@BrowserActivity, 12f), ThemeManager.dp(this@BrowserActivity, 9f), ThemeManager.dp(this@BrowserActivity, 12f), ThemeManager.dp(this@BrowserActivity, 9f))
+            setOnClickListener {
+                val edited = etTitle.text.toString().trim().ifBlank { item.title }
+                val targetPage = item.pageUrl.ifBlank { currentTab().currentUrl }
+                val wv = currentTab().webView
+                if (wv != null && !currentTab().isStartPage) {
+                    wv.evaluateJavascript("(function(){try{return document.documentElement?document.documentElement.outerHTML:'';}catch(e){return '';}})()") { rawJsonHtml ->
+                        val liveHtml = try {
+                            if (rawJsonHtml != null && rawJsonHtml != "null" && rawJsonHtml.startsWith("\"")) {
+                                org.json.JSONTokener(rawJsonHtml).nextValue() as? String ?: ""
+                            } else ""
+                        } catch (_: Throwable) { "" }
+                        TaskDetailAndPrefsDialogs.showSiteConfigAndPrefsDialog(
+                            this@BrowserActivity,
+                            initialPageUrl = targetPage,
+                            initialTitle = edited,
+                            initialVideoUrl = item.url,
+                            initialHtml = liveHtml
+                        )
+                    }
+                } else {
+                    TaskDetailAndPrefsDialogs.showSiteConfigAndPrefsDialog(
+                        this@BrowserActivity,
+                        initialPageUrl = targetPage,
+                        initialTitle = edited,
+                        initialVideoUrl = item.url
+                    )
+                }
+            }
+        }
+        box.addView(btnSavePref, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = 12
+        })
 
         val dlg = ThemeManager.dialogBuilder(this)
             .setTitle("资源详细信息")
@@ -2246,6 +2546,11 @@ class BrowserActivity : AppCompatActivity() {
             text = "一键爬取选中 (${series.episodes.count { it.selected }} 集)"
             setBackgroundResource(R.drawable.bg_pill_series)
             setTextColor(0xFFFFFFFF.toInt())
+            isAllCaps = false
+            includeFontPadding = false
+            textSize = 13f
+            minHeight = ThemeManager.dp(this@BrowserActivity, 42f)
+            setPadding(ThemeManager.dp(this@BrowserActivity, 14f), ThemeManager.dp(this@BrowserActivity, 10f), ThemeManager.dp(this@BrowserActivity, 14f), ThemeManager.dp(this@BrowserActivity, 10f))
             setOnClickListener {
                 val chosen = series.episodes.filter { it.selected }
                 if (chosen.isEmpty()) return@setOnClickListener
@@ -2255,7 +2560,7 @@ class BrowserActivity : AppCompatActivity() {
                 dlg.dismiss()
             }
         }
-        val lpBtn = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 114).apply { topMargin = 20 }
+        val lpBtn = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 20 }
         root.addView(dlBtn, lpBtn)
         dlg.setContentView(root)
         dlg.show()

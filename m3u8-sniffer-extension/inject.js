@@ -71,7 +71,9 @@
   function cleanFeedTitle(raw) {
     if (!raw) return '';
     let s = String(raw).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+    s = s.replace(/^(?:正在播放|当前播放|在线播放|高清观看)\s*[:：]?\s*/i, '').trim();
     s = s.replace(/\s+#[^\s#]+/g, '').trim();
+    s = s.replace(/\s*[-_—|]?\s*(?:第\s*\d+\s*[集话期]|高清观看|完整版在线|免费在线).*$/i, '').trim();
     s = s.replace(/\s*[-_—|]\s*(?:Chinese\s+homemade\s+video|91\s*Porn|91视频|DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器).*$/i, '').trim();
     if (s.length > 96) s = s.slice(0, 94).trim();
     return s;
@@ -144,9 +146,9 @@
     if (desc && desc.length >= 2 && !isGenericFeedTitle(desc)) {
       return auth && !desc.includes(auth) && !isGenericFeedTitle(auth) ? `${desc} - ${auth}` : desc;
     }
-    // 2. 视频详情页 / 卡片容器精确标题（含 91porn #videodetails h4、列表卡片 a[title]）
+    // 2. 视频详情页 / 卡片容器精确标题（含 91porn #videodetails h4、MacCMS .title li 正在播放、列表卡片 a[title]）
     const selectors = [
-      '#videodetails h4', 'h4.login_register_header', '.login_register_header',
+      '.title li', '#videodetails h4', 'h4.login_register_header', '.login_register_header',
       'h1', 'h2', 'h3', 'h4', 'h5',
       '.video-title', '.vod-title', '.vod_name', '.detail-title', '.post-title', '.entry-title',
       'figcaption', '[class*="video-title"]', '[class*="title"]:not(style):not(script)',
@@ -277,6 +279,9 @@
       return;
     }
     if (isFragment(url) || isLikelyNoiseUrl(url)) {
+      return;
+    }
+    if (/(?:^|\/\/|\.)(jads\.co|juicyads\.com|exosrv\.com|exoclick\.com|91selfie\.com|xo4ivo\.com|1rrl4h\.com|l5ass3\.com)(?:\/|:|$)/i.test(url)) {
       return;
     }
 

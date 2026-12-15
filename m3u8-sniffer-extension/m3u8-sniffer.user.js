@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         M3U8 Sniffer - 视频嗅探下载助手
 // @namespace    https://github.com/m3u8-sniffer
-// @version      1.0.0
+// @version      3.4.0
 // @description  嗅探网页 M3U8/HLS 视频地址，一键生成 bat 下载脚本，配合 N_m3u8DL-RE 使用
 // @author       M3U8 Sniffer
 // @match        *://*/*

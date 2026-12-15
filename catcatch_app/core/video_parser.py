@@ -145,15 +145,27 @@ def _classify_direct_resource(url: str, content_type: str = "", content_disposit
 
 def _build_session(target_url: str = "", proxy: str = "", extra_headers: dict = None) -> requests.Session:
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
+    low_target = (target_url or "").lower()
+    if any(k in low_target for k in ("91porn", "91p", "gcjp", "wyc.")):
+        headers["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8"
     if extra_headers:
         for k, v in extra_headers.items():
             if v:
                 headers[k] = v
 
+    if "91porn" in low_target:
+        ck = headers.get("Cookie", "")
+        if "language=" not in ck:
+            headers["Cookie"] = (f"{ck}; language=cn_CN").lstrip("; ")
+
+    from .download_file import _TolerantSSLAdapter
     session = requests.Session()
     session.trust_env = False  # 禁用环境变量中可能损坏的 SOCKS 代理，保证国内域名直连通畅
+    adapter = _TolerantSSLAdapter(pool_connections=32, pool_maxsize=32)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
     session.headers.update(headers)
 
     if proxy and proxy not in ["none", "direct"]:
@@ -164,6 +176,87 @@ def _build_session(target_url: str = "", proxy: str = "", extra_headers: dict = 
         session.trust_env = False
 
     return session
+
+
+def _apply_site_prefs_and_config(target_url: str, res: dict) -> dict:
+    """结合网站默认配置与用户记录的下载偏好，将同位置视频与正确标题置顶并附加默认输出格式。"""
+    if not isinstance(res, dict):
+        return res
+    try:
+        from .config import (
+            _normalize_page_key,
+            score_stream_with_site_preferences,
+        )
+        site_cfg = config.get_site_config(target_url)
+        if site_cfg:
+            res["site_config"] = site_cfg
+            if site_cfg.get("target_format") and not res.get("target_format"):
+                res["target_format"] = site_cfg["target_format"]
+            if site_cfg.get("proxy") and not res.get("used_proxy"):
+                res["preferred_proxy"] = site_cfg["proxy"]
+            if "auto_filter_ads" in site_cfg and site_cfg["auto_filter_ads"] is not None:
+                res.setdefault("auto_filter_ads", bool(site_cfg["auto_filter_ads"]))
+            if "token_refresh" in site_cfg and site_cfg["token_refresh"] is not None:
+                res.setdefault("token_refresh_enabled", bool(site_cfg["token_refresh"]))
+
+        all_prefs = config.get_site_preferences(target_url)
+        prefs = [p for p in all_prefs if (p.get("pref_mode") or "prefer") != "exclude"]
+        if prefs:
+            page_key = _normalize_page_key(target_url)
+            exact_pref = next((p for p in prefs if page_key and p.get("page_key") == page_key), None)
+            if exact_pref:
+                pref_title = (exact_pref.get("title") or "").strip()
+                pref_video = (exact_pref.get("video_url") or "").strip()
+                if pref_title:
+                    cands = [pref_title]
+                    if res.get("title") and res["title"] not in cands:
+                        cands.append(res["title"])
+                    for c in (res.get("title_candidates") or []):
+                        if c and c not in cands:
+                            cands.append(c)
+                    res["title"] = pref_title
+                    res["title_candidates"] = cands[:12]
+                if pref_video:
+                    if not res.get("success") or not res.get("url"):
+                        res["success"] = True
+                        res["url"] = pref_video
+                        res["media_type"] = exact_pref.get("media_type") or ("m3u8" if ".m3u8" in pref_video.lower() else "video")
+                        res["error"] = ""
+                    elif res.get("url") != pref_video:
+                        alt_list = list(res.get("alternate_urls") or [])
+                        if res["url"] not in alt_list:
+                            alt_list.insert(0, res["url"])
+                        res["alternate_urls"] = alt_list
+                        res["url"] = pref_video
+                        res["media_type"] = exact_pref.get("media_type") or ("m3u8" if ".m3u8" in pref_video.lower() else "video")
+                if exact_pref.get("target_format") and not res.get("target_format"):
+                    res["target_format"] = exact_pref["target_format"]
+                if exact_pref.get("auto_filter_ads") is not None:
+                    res["auto_filter_ads"] = bool(exact_pref["auto_filter_ads"])
+                if exact_pref.get("token_refresh") is not None:
+                    res["token_refresh_enabled"] = bool(exact_pref["token_refresh"])
+            else:
+                # 仅当站点偏好中有同位置记录时，调整多候选流排序和标题优先级
+                cur_u = res.get("url") or ""
+                alts = list(res.get("alternate_urls") or [])
+                if alts:
+                    all_streams = [cur_u] + [a for a in alts if a != cur_u]
+                    all_streams.sort(
+                        key=lambda su: score_stream_with_site_preferences(target_url, su, res.get("title", "")),
+                        reverse=True,
+                    )
+                    if all_streams[0] and all_streams[0] != cur_u:
+                        res["url"] = all_streams[0]
+                        res["alternate_urls"] = all_streams[1:]
+                # 将匹配同位置的偏好标题置于候选列表靠前参考（不覆盖同页显式提取的正片标题，除非当前标题为空/通用）
+                if not res.get("title") or _GENERIC_TITLE_RE.match(res.get("title", "")):
+                    for p in prefs:
+                        if p.get("title"):
+                            res["title"] = p["title"]
+                            break
+    except Exception:
+        pass
+    return res
 
 
 def parse_video_url(url: str, proxy: str = "", extra_headers: dict = None) -> dict:
@@ -214,31 +307,33 @@ def parse_video_url(url: str, proxy: str = "", extra_headers: dict = None) -> di
         }
         if m_type == "image":
             out_res["cover"] = target_url
-        return out_res
+        return _apply_site_prefs_and_config(target_url, out_res)
 
     # 1. 抖音 / TikTok 无水印解析
     if "douyin.com" in domain or "iesdouyin.com" in domain:
-        return _parse_douyin(target_url, session)
+        res = _parse_douyin(target_url, session)
 
     # 2. 哔哩哔哩 Bilibili 解析 (支持分P / 合集 / 番剧 / 音频歌单)
     elif "bilibili.com" in domain or "b23.tv" in domain:
-        return _parse_bilibili(target_url, session)
+        res = _parse_bilibili(target_url, session)
 
     # 3. 快手 Kuaishou 解析
     elif "kuaishou.com" in domain or "chenzhongtech.com" in domain:
-        return _parse_kuaishou(target_url, session)
+        res = _parse_kuaishou(target_url, session)
 
     # 4. 小红书 Xiaohongshu 解析
     elif "xiaohongshu.com" in domain or "xhslink.com" in domain:
-        return _parse_xiaohongshu(target_url, session)
+        res = _parse_xiaohongshu(target_url, session)
 
     # 5. YouTube / Playlist 检测
     elif "youtube.com" in domain or "youtu.be" in domain:
-        return _parse_youtube_or_ytdlp(target_url, session)
+        res = _parse_youtube_or_ytdlp(target_url, session)
 
     # 6. 通用网页媒体与同系列剧集探测
     else:
-        return _parse_generic_web(target_url, session)
+        res = _parse_generic_web(target_url, session)
+
+    return _apply_site_prefs_and_config(target_url, res)
 
 
 def _extract_json_object(text, marker):
@@ -1675,33 +1770,85 @@ def _extract_player_aaaa(html: str, page_url: str):
     return None
 
 
-def _fetch_with_proxy_fallback(session, url: str, timeout: int = 10):
-    """优先按当前会话拉取；若直连被重置/阻断，自动嗅探本机活跃代理重试"""
-    used_proxy = ""
+class _CurlResponseFallback:
+    """当 requests 遇极端 TLS/Schannel 握手问题时，由 curl.exe 返回的兼容响应对象。"""
+    def __init__(self, url: str, text: str, status_code: int = 200):
+        self.url = url
+        self.text = text
+        self.status_code = status_code
+        self.headers = {"Content-Type": "text/html; charset=utf-8"}
+
+
+def _curl_get_text(url: str, headers: dict, proxy: str = "", timeout: int = 12):
+    import shutil, subprocess
+    curl_bin = shutil.which("curl.exe") or shutil.which("curl")
+    if not curl_bin:
+        return None
+    cmd = [curl_bin, "-sS", "-L", "-m", str(timeout)]
+    if proxy:
+        cmd.extend(["-x", proxy])
+    for k, v in (headers or {}).items():
+        if v:
+            cmd.extend(["-H", f"{k}: {v}"])
+    cmd.append(url)
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
-        if session.proxies:
-            used_proxy = session.proxies.get("https") or session.proxies.get("http") or ""
+        out = subprocess.check_output(cmd, creationflags=flags, timeout=timeout + 3)
+        txt = out.decode("utf-8", errors="replace")
+        if txt and len(txt) > 32:
+            return _CurlResponseFallback(url, txt, 200)
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_with_proxy_fallback(session, url: str, timeout: int = 10):
+    """优先按当前会话拉取；若直连或某代理失败/被限流，自动切换直连/本机活跃代理/curl TLS 兜底"""
+    used_proxy = ""
+    if session.proxies:
+        used_proxy = session.proxies.get("https") or session.proxies.get("http") or ""
+    first_err = None
+    try:
         resp = session.get(url, timeout=timeout)
-        return resp, used_proxy
-    except Exception as first_err:
-        if session.proxies or should_bypass_proxy(url):
+        if resp.status_code == 200 or should_bypass_proxy(url):
+            return resp, used_proxy
+        if resp.status_code not in (403, 429, 502, 503):
+            return resp, used_proxy
+        first_err = Exception(f"HTTP {resp.status_code}")
+    except Exception as err:
+        first_err = err
+        if should_bypass_proxy(url):
             raise first_err
+
+    candidates = []
+    if used_proxy:
+        candidates.append("")
+    try:
+        from .config import detect_local_active_proxies
+        for act in detect_local_active_proxies():
+            p_url = act.get("url")
+            if p_url and p_url != used_proxy:
+                candidates.append(p_url)
+    except Exception:
+        pass
+    for p_url in candidates:
         try:
-            from .config import detect_local_active_proxies
-            actives = detect_local_active_proxies()
-            for act in actives:
-                p_url = act.get("url")
-                if not p_url:
-                    continue
-                try:
-                    resp = session.get(url, proxies={"http": p_url, "https": p_url}, timeout=timeout)
-                    if resp.status_code == 200:
-                        return resp, p_url
-                except Exception:
-                    continue
+            if p_url:
+                resp = session.get(url, proxies={"http": p_url, "https": p_url}, timeout=timeout)
+            else:
+                resp = session.get(url, proxies={"http": None, "https": None}, timeout=timeout)
+            if resp.status_code == 200:
+                return resp, p_url
         except Exception:
-            pass
+            continue
+    # 最终 curl.exe TLS 容灾 (应对 Schannel/OpenSSL 特定站点 TLS 断流)
+    for p_try in ([used_proxy] if used_proxy else []) + [c for c in candidates if c != used_proxy] + [""]:
+        c_resp = _curl_get_text(url, dict(session.headers), proxy=p_try, timeout=timeout)
+        if c_resp is not None and "_vpass=1" not in (c_resp.text or "")[:300]:
+            return c_resp, p_try
+    if first_err:
         raise first_err
+    return session.get(url, timeout=timeout), used_proxy
 
 
 _GENERIC_TITLE_RE = re.compile(
@@ -1715,9 +1862,11 @@ def _clean_site_title_suffix(text: str) -> str:
     s = re.sub(r"<[^>]+>", " ", s)
     s = re.sub(r"[\r\n\t]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"^(?:正在播放|当前播放|在线播放|高清观看|免费观看)[:：\s]*", "", s, flags=re.I)
     s = re.sub(r"\s*[-_—|]\s*(?:DPlayer|ckplayer|Artplayer|xgplayer|Aliplayer|网页播放器|H5播放器)\s*$", "", s, flags=re.I)
     s = re.sub(r"\s*[-_—|]\s*(?:Chinese\s+homemade\s+video|91\s*Porn|91视频|国产自拍).*$", "", s, flags=re.I)
-    s = re.sub(r"\s*[-_—|]\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放).*$", "", s, flags=re.I).strip()
+    s = re.sub(r"\s*[-_—|]\s*(?:在线播放|在线观看|高清在线|免费在线|完整版在线|高清播放|高清观看|国产精品).*$", "", s, flags=re.I)
+    s = re.sub(r"\s+第\s*\d+\s*[集话期章回](?:\s*[-_—|].*)?$", "", s, flags=re.I).strip()
     return s
 
 
@@ -1803,18 +1952,21 @@ def _collect_html_title_candidates(html_text: str, page_url: str = "", preferred
             seen.add(key)
             cands.append(s)
 
+    for pt in (preferred_titles or []):
+        # 优先保留完整偏好标题，不因为片名中带 "-" 或 "|" 被提前截断
+        push(pt, split_suffix=False)
+        push(pt, split_suffix=True)
+
     if target_stream_url and html_text:
         for st_title in _extract_stream_context_titles(html_text, target_stream_url):
             push(st_title, split_suffix=True)
 
-    for pt in (preferred_titles or []):
-        push(pt, split_suffix=True)
-
     if html_text:
-        # 0. 高优站点视频详情标题容器 (如 91Porn #videodetails h4 / login_register_header)
+        # 0. 高优站点视频详情标题容器 (如 91Porn #videodetails h4 / login_register_header / MacCMS 正在播放)
         for pat in (
             r'<div[^>]+id=["\']videodetails["\'][^>]*>.*?<h4[^>]*>(.*?)</h4>',
             r'<h4[^>]+class=["\'][^"\']*login_register_header[^"\']*["\'][^>]*>(.*?)</h4>',
+            r'<div[^>]+class=["\'][^"\']*\btitle\b[^"\']*["\'][^>]*>\s*<li[^>]*>\s*(?:正在播放|当前播放)[:：]?\s*(.*?)</li>',
             r'<(?:div|span|p)[^>]+class=["\'][^"\']*(?:video[-_]?title|vod[-_]?name|detail[-_]?title|post[-_]?title|entry[-_]?title)[^"\']*["\'][^>]*>(.*?)</(?:div|span|p)>',
         ):
             for idx, m in enumerate(re.finditer(pat, html_text, re.I | re.S)):
@@ -1896,11 +2048,103 @@ def _unescape_web_html(html: str) -> str:
     return html_lib.unescape(s)
 
 
+def _extract_91porn_info(html_text: str, unescaped_html: str, page_url: str, title_candidates: list, used_proxy: str):
+    """针对 91Porn 全站深度适配：中文标题清洗、时长提取、strencode2/player_one 直链提取与广告流过滤。"""
+    low_u = (page_url or "").lower()
+    if "91porn" not in low_u and "videodetails" not in (html_text or "").lower():
+        return None
+
+    m_vid = re.search(r'(?:VID=|vbV\s*=\s*|/mp43/|/mp4hd/|/m3u8/)(\d{5,10})', html_text or "")
+    vid = m_vid.group(1) if m_vid else ""
+
+    dur_sec = 0
+    m_vd = re.search(r'videoDuration\s*=\s*([\d.]+)', html_text or "")
+    if m_vd:
+        try:
+            dur_sec = int(float(m_vd.group(1)))
+        except Exception:
+            pass
+    if dur_sec <= 0:
+        m_hms = re.search(r'<span[^>]+class=["\']video-info-span["\'][^>]*>\s*(\d+):(\d{2})(?::(\d{2}))?\s*</span>', html_text or "")
+        if m_hms:
+            if m_hms.group(3) is not None:
+                dur_sec = int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3))
+            else:
+                dur_sec = int(m_hms.group(1)) * 60 + int(m_hms.group(2))
+
+    # 过滤掉 91Porn 广告图片/横幅链接，仅抓取真实 mp4/m3u8 视频流
+    ad_host_re = re.compile(r'(?:jads\.co|juicyads|91selfie|xo4ivo|1rrl4h|l5ass3|rotator|ad_img)', re.I)
+    stream_candidates = []
+    for pat in (
+        r'<(?:video|source)[^>]+(?:src|data-src)=["\'](https?://[^"\']+)["\']',
+        r'["\'](https?://[^"\'<>\s]+\.(?:mp4|m3u8)(?:\?[^"\'<>\s]*)?)["\']',
+    ):
+        for m in re.finditer(pat, unescaped_html or "", re.I):
+            su = html_lib.unescape(m.group(1).strip())
+            if not su.startswith("http") or ad_host_re.search(su):
+                continue
+            if su not in stream_candidates:
+                stream_candidates.append(su)
+
+    def _score_91_stream(su: str) -> int:
+        from .config import score_stream_with_site_preferences
+        sc = score_stream_with_site_preferences(page_url, su, title_candidates[0] if title_candidates else "")
+        low = su.lower()
+        if vid and (f"/{vid}.mp4" in low or f"/{vid}/" in low):
+            sc += 80
+        if "/mp4hd/" in low or "/mp43/" in low or "labtcb" in low or "killcovid" in low:
+            sc += 50
+        if ".m3u8" in low or ".mp4" in low:
+            sc += 20
+        return sc
+
+    if stream_candidates:
+        stream_candidates.sort(key=_score_91_stream, reverse=True)
+        best = stream_candidates[0]
+        return {
+            "success": True,
+            "title": title_candidates[0] if title_candidates else "91Porn 视频",
+            "title_candidates": title_candidates,
+            "url": best,
+            "alternate_urls": stream_candidates[1:6],
+            "media_type": "m3u8" if ".m3u8" in best.lower() else "video",
+            "duration": dur_sec,
+            "resolution": "高清",
+            "headers": {"Referer": page_url},
+            "series": None,
+            "used_proxy": used_proxy,
+            "error": "",
+        }
+
+    # 若未找到视频流且页面提示需要登录 (最新10天内视频)
+    if "最新视频仅限登录用户观看" in (html_text or "") or ("login.php" in (html_text or "") and "signup.php" in (html_text or "")):
+        return {
+            "success": False,
+            "title": title_candidates[0] if title_candidates else "91Porn 视频",
+            "title_candidates": title_candidates,
+            "url": "",
+            "duration": dur_sec,
+            "used_proxy": used_proxy,
+            "error": "该 91Porn 视频为近期新片（仅限登录用户观看），请在内置浏览器/扩展登录后抓取，或在网站偏好中记录直链地址",
+        }
+    return None
+
+
 def _parse_generic_web(url, session):
     """通用网页 HTML5 音视频、图片/图集、文档/压缩包直链与同系列选集探测"""
     try:
         resp, used_proxy = _fetch_with_proxy_fallback(session, url, timeout=10)
         final_page_url = resp.url or url
+        raw_preview_txt = resp.text or ""
+        if resp.status_code == 429 or ("_vpass=1" in raw_preview_txt and len(raw_preview_txt) < 12000):
+            return {
+                "success": False,
+                "title": "",
+                "title_candidates": [],
+                "url": "",
+                "used_proxy": used_proxy,
+                "error": "目标站点触发浏览器访问校验 (HTTP 429/_vpass)，请在软件内置浏览器或浏览器扩展中打开该播放页后一键推送抓取",
+            }
         ct_header = resp.headers.get("Content-Type", "")
         cd_header = resp.headers.get("Content-Disposition", "")
         non_html_hit = _classify_direct_resource(final_page_url, content_type=ct_header, content_disposition=cd_header)
@@ -1925,8 +2169,32 @@ def _parse_generic_web(url, session):
         html = _unwrap_base64_document_write(resp.text)
         unescaped_html = _unescape_web_html(html)
 
+        # 读取本站点已记录的页面位置偏好规则（排除偏好 & 优先抓取偏好）
+        from .config import extract_by_locator_from_html, score_stream_with_site_preferences, is_excluded_by_site_preferences
+        loc_titles = []
+        loc_streams = []
+        for pref_item in (config.get_site_preferences(final_page_url) or []):
+            if (pref_item.get("pref_mode") or "prefer") == "exclude":
+                continue
+            t_loc = (pref_item.get("title_locator") or "").strip()
+            v_loc = (pref_item.get("video_locator") or "").strip()
+            v_prefix = (pref_item.get("video_path_prefix") or "").strip()
+            eff_vloc = v_loc or (f"path:{v_prefix}" if v_prefix else "")
+            if t_loc or eff_vloc:
+                lt, ls = extract_by_locator_from_html(html, t_loc, eff_vloc)
+                if not lt and not ls and unescaped_html != html:
+                    lt, ls = extract_by_locator_from_html(unescaped_html, t_loc, eff_vloc)
+                for _t in lt:
+                    if _t and _t not in loc_titles:
+                        loc_titles.append(_t)
+                for _s in ls:
+                    if _s and not is_excluded_by_site_preferences(final_page_url, _s) and _s not in loc_streams:
+                        loc_streams.append(_s)
+
         p4_info = _extract_player_aaaa(html, final_page_url)
-        preferred = [p4_info.get("title")] if (p4_info and p4_info.get("title")) else []
+        preferred = list(loc_titles)
+        if p4_info and p4_info.get("title") and p4_info["title"] not in preferred:
+            preferred.append(p4_info["title"])
 
         def _build_titles(stream_u=""):
             cands = _collect_html_title_candidates(html, final_page_url, preferred_titles=preferred, target_stream_url=stream_u)
@@ -1935,14 +2203,41 @@ def _parse_generic_web(url, session):
         title_candidates, title = _build_titles("")
         series_info = _extract_generic_series(html, final_page_url, title)
 
+        # -1. 91Porn 专项适配 (优先提取中文正片标题、时长与真实 mp4/m3u8 流，屏蔽广告)
+        porn91_res = _extract_91porn_info(html, unescaped_html, final_page_url, title_candidates, used_proxy)
+        if porn91_res is not None:
+            if porn91_res.get("success") or porn91_res.get("error"):
+                return porn91_res
+
+        # 0. 若偏好位置规则直接定位到了本页对应视频地址，优先采用并置顶同位置标题
+        if loc_streams:
+            loc_streams.sort(key=lambda u: score_stream_with_site_preferences(final_page_url, u, title), reverse=True)
+            best_loc_u = loc_streams[0]
+            tc, t0 = _build_titles(best_loc_u)
+            return {
+                "success": True,
+                "title": t0,
+                "title_candidates": tc,
+                "url": best_loc_u,
+                "alternate_urls": loc_streams[1:6],
+                "media_type": "m3u8" if ".m3u8" in best_loc_u.lower() else "video",
+                "duration": 0,
+                "resolution": "偏好位置优先",
+                "headers": {"Referer": final_page_url},
+                "series": series_info,
+                "used_proxy": used_proxy,
+                "error": "",
+            }
+
         # 0. 提取嵌入的 MacCMS player_aaaa={...}
         if p4_info and p4_info.get("url"):
             tc, t0 = _build_titles(p4_info["url"])
-            if p4_info.get("title") and series_info:
-                series_info["series_title"] = p4_info["title"]
+            final_t = loc_titles[0] if loc_titles else (p4_info.get("title") or t0)
+            if final_t and series_info:
+                series_info["series_title"] = final_t
             return {
                 "success": True,
-                "title": p4_info.get("title") or t0,
+                "title": final_t,
                 "title_candidates": tc,
                 "url": p4_info["url"],
                 "media_type": p4_info["media_type"],
@@ -1980,16 +2275,22 @@ def _parse_generic_web(url, session):
                 "error": ""
             }
 
-        # 2. 优先检索 M3U8 清单地址（支持转义 \/ 与脚本配置中的完整直链）
-        m_m3u8 = re.search(r'["\'](https?://[^"\'<>\s]+\.m3u8(?:\?[^"\'<>\s]*)?)["\']', unescaped_html, re.I)
-        if m_m3u8:
-            su = m_m3u8.group(1)
+        # 2. 检索全页所有 M3U8 清单地址（过滤排除偏好并按偏好位置/特征打分置顶）
+        m3u8_cands = []
+        for mm in re.finditer(r'["\'](https?://[^"\'<>\s]+\.m3u8(?:\?[^"\'<>\s]*)?)["\']', unescaped_html, re.I):
+            u_cand = mm.group(1)
+            if not is_excluded_by_site_preferences(final_page_url, u_cand, title) and u_cand not in m3u8_cands:
+                m3u8_cands.append(u_cand)
+        if m3u8_cands:
+            m3u8_cands.sort(key=lambda u: score_stream_with_site_preferences(final_page_url, u, title), reverse=True)
+            su = m3u8_cands[0]
             tc, t0 = _build_titles(su)
             return {
                 "success": True,
                 "title": t0,
                 "title_candidates": tc,
                 "url": su,
+                "alternate_urls": m3u8_cands[1:6],
                 "media_type": "m3u8",
                 "duration": 0,
                 "resolution": "自适应",
@@ -1999,21 +2300,28 @@ def _parse_generic_web(url, session):
                 "error": ""
             }
 
-        # 3. 检索 HTML5 <video>/<source> (含 data-src)、og:video、以及页面脚本直链 (.mp4/.webm/.mkv)
-        m_video = re.search(r'<(?:video|source)[^>]+(?:src|data-src)=["\'](https?://[^"\']+)["\']', unescaped_html, re.I)
-        if not m_video:
-            m_video = re.search(r'property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']', unescaped_html, re.I)
-        if not m_video:
-            m_video = re.search(r'["\'](https?://[^"\'<>\s]+\.(?:mp4|webm|mkv|flv)(?:\?[^"\'<>\s]*)?)["\']', unescaped_html, re.I)
+        # 3. 检索 HTML5 <video>/<source>、og:video 及脚本直链 (.mp4/.webm/.mkv)，结合网站偏好置顶
+        vid_cands = []
+        for pat in (
+            r'<(?:video|source)[^>]+(?:src|data-src)=["\'](https?://[^"\']+)["\']',
+            r'property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+            r'["\'](https?://[^"\'<>\s]+\.(?:mp4|webm|mkv|flv)(?:\?[^"\'<>\s]*)?)["\']',
+        ):
+            for mv in re.finditer(pat, unescaped_html, re.I):
+                u_cand = mv.group(1)
+                if not re.search(r'(?:jads\.co|juicyads|91selfie|exoclick)', u_cand, re.I) and not is_excluded_by_site_preferences(final_page_url, u_cand, title) and u_cand not in vid_cands:
+                    vid_cands.append(u_cand)
 
-        if m_video:
-            su = m_video.group(1)
+        if vid_cands:
+            vid_cands.sort(key=lambda u: score_stream_with_site_preferences(final_page_url, u, title), reverse=True)
+            su = vid_cands[0]
             tc, t0 = _build_titles(su)
             return {
                 "success": True,
                 "title": t0,
                 "title_candidates": tc,
                 "url": su,
+                "alternate_urls": vid_cands[1:6],
                 "media_type": "m3u8" if ".m3u8" in su.lower() else "video",
                 "duration": 0,
                 "resolution": "高清",

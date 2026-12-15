@@ -210,7 +210,7 @@ function shouldBypassProxy(url) {
 }
 
 // 常见广告切片流与推广联盟正则识别
-const AD_URL_REGEX = /((\/|\b)(ad|ads|adv|advert|union|guanggao|tyad|googleads|doubleclick|popads|vpaid|preroll|midroll|postroll|alicdn.*\/ad\/|gdt.*\/ad\/)(\/|\.|\?|$))|(\b(adjump|ad_video|video_ad|unionad)\b)/i;
+const AD_URL_REGEX = /((\/|\b)(ad|ads|adv|advert|union|guanggao|tyad|googleads|doubleclick|popads|vpaid|preroll|midroll|postroll|alicdn.*\/ad\/|gdt.*\/ad\/|jads\.co|juicyads|91selfie|xo4ivo|1rrl4h|l5ass3|exosrv|exoclick)(\/|\.|\?|$))|(\b(adjump|ad_video|video_ad|unionad)\b)/i;
 
 // 黑名单过滤（过滤广告、统计追踪；避免把 stat 子串误杀抖音/B站 CDN 参数）
 const BLACKLIST_REGEX = /(google-analytics|cnzz\.com|\/stat\/|\bstat\.|beacon|doubleclick|clarity\.ms|hm\.baidu\.com|sentry\.io|segment\.ts\?)/i;
@@ -233,11 +233,125 @@ async function ensureMainWorldInjectScript() {
   } catch (e) {}
 }
 
+let bgSitePrefs = [];
+let bgSiteRules = {};
+try {
+  chrome.storage.local.get(["sitePreferences", "siteRules"], (res) => {
+    if (res && Array.isArray(res.sitePreferences)) bgSitePrefs = res.sitePreferences;
+    if (res && res.siteRules && typeof res.siteRules === "object") bgSiteRules = res.siteRules;
+  });
+} catch (e) {}
+
+function bgExtractDomain(u) {
+  try {
+    const h = new URL(String(u).includes("://") ? u : `https://${u}`).hostname.toLowerCase();
+    return h.startsWith("www.") && h.length > 4 ? h.slice(4) : h;
+  } catch (e) {
+    return "";
+  }
+}
+
+function bgDomainMatches(pageDom, prefDom) {
+  if (!pageDom || !prefDom) return false;
+  const p = String(prefDom).toLowerCase().replace(/^www\./, "");
+  if (pageDom === p || pageDom.endsWith("." + p)) return true;
+  const pa = pageDom.split(".");
+  const pb = p.split(".");
+  return pa.length >= 2 && pb.length >= 2 && pa.slice(-2).join(".") === pb.slice(-2).join(".");
+}
+
+function isExcludedByBgPrefs(pageUrl, streamUrl, title) {
+  const dom = bgExtractDomain(pageUrl || streamUrl);
+  if (!dom || !Array.isArray(bgSitePrefs) || bgSitePrefs.length === 0) return false;
+  const lowS = String(streamUrl || "").toLowerCase();
+  const cleanS = lowS.split("?")[0];
+  const lowT = String(title || "").toLowerCase().trim();
+  for (const p of bgSitePrefs) {
+    if ((p.pref_mode || "prefer") !== "exclude") continue;
+    if (!bgDomainMatches(dom, p.domain || "")) continue;
+    const pv = String(p.video_url || "").trim().toLowerCase();
+    if (pv) {
+      const pvBase = pv.split("?")[0];
+      if (cleanS === pvBase || (pvBase.length >= 12 && lowS.includes(pvBase))) return true;
+    }
+    const vloc = String(p.video_locator || "").trim().toLowerCase();
+    if (vloc.startsWith("path:") && lowS.includes(vloc.slice(5))) return true;
+    const vpre = String(p.video_path_prefix || "").trim().toLowerCase();
+    if (vpre.length >= 4 && lowS.includes(vpre)) return true;
+    const pt = String(p.title || "").trim().toLowerCase();
+    if (pt.length >= 2 && lowT && lowT.includes(pt)) return true;
+  }
+  return false;
+}
+
+function hasActiveDomainPrefs(pageUrl) {
+  const dom = bgExtractDomain(pageUrl);
+  if (!dom || !Array.isArray(bgSitePrefs)) return false;
+  return bgSitePrefs.some((p) => (p.pref_mode || "prefer") !== "exclude" && bgDomainMatches(dom, p.domain || ""));
+}
+
 ensureMainWorldInjectScript();
 
 // 初始化存储
 chrome.runtime.onInstalled.addListener(() => {
-  ensureMainWorldInjectScript();
+  let bgSitePrefs = [];
+let bgSiteRules = {};
+try {
+  chrome.storage.local.get(["sitePreferences", "siteRules"], (res) => {
+    if (res && Array.isArray(res.sitePreferences)) bgSitePrefs = res.sitePreferences;
+    if (res && res.siteRules && typeof res.siteRules === "object") bgSiteRules = res.siteRules;
+  });
+} catch (e) {}
+
+function bgExtractDomain(u) {
+  try {
+    const h = new URL(String(u).includes("://") ? u : `https://${u}`).hostname.toLowerCase();
+    return h.startsWith("www.") && h.length > 4 ? h.slice(4) : h;
+  } catch (e) {
+    return "";
+  }
+}
+
+function bgDomainMatches(pageDom, prefDom) {
+  if (!pageDom || !prefDom) return false;
+  const p = String(prefDom).toLowerCase().replace(/^www\./, "");
+  if (pageDom === p || pageDom.endsWith("." + p)) return true;
+  const pa = pageDom.split(".");
+  const pb = p.split(".");
+  return pa.length >= 2 && pb.length >= 2 && pa.slice(-2).join(".") === pb.slice(-2).join(".");
+}
+
+function isExcludedByBgPrefs(pageUrl, streamUrl, title) {
+  const dom = bgExtractDomain(pageUrl || streamUrl);
+  if (!dom || !Array.isArray(bgSitePrefs) || bgSitePrefs.length === 0) return false;
+  const lowS = String(streamUrl || "").toLowerCase();
+  const cleanS = lowS.split("?")[0];
+  const lowT = String(title || "").toLowerCase().trim();
+  for (const p of bgSitePrefs) {
+    if ((p.pref_mode || "prefer") !== "exclude") continue;
+    if (!bgDomainMatches(dom, p.domain || "")) continue;
+    const pv = String(p.video_url || "").trim().toLowerCase();
+    if (pv) {
+      const pvBase = pv.split("?")[0];
+      if (cleanS === pvBase || (pvBase.length >= 12 && lowS.includes(pvBase))) return true;
+    }
+    const vloc = String(p.video_locator || "").trim().toLowerCase();
+    if (vloc.startsWith("path:") && lowS.includes(vloc.slice(5))) return true;
+    const vpre = String(p.video_path_prefix || "").trim().toLowerCase();
+    if (vpre.length >= 4 && lowS.includes(vpre)) return true;
+    const pt = String(p.title || "").trim().toLowerCase();
+    if (pt.length >= 2 && lowT && lowT.includes(pt)) return true;
+  }
+  return false;
+}
+
+function hasActiveDomainPrefs(pageUrl) {
+  const dom = bgExtractDomain(pageUrl);
+  if (!dom || !Array.isArray(bgSitePrefs)) return false;
+  return bgSitePrefs.some((p) => (p.pref_mode || "prefer") !== "exclude" && bgDomainMatches(dom, p.domain || ""));
+}
+
+ensureMainWorldInjectScript();
   chrome.storage.local.get(["mediaList", "settings"], (res) => {
     if (!res.mediaList) {
       chrome.storage.local.set({ mediaList: [] });
@@ -260,7 +374,64 @@ chrome.runtime.onInstalled.addListener(() => {
 
 // 浏览器启动时立即清理已关闭网页的残留爬取记录
 chrome.runtime.onStartup.addListener(() => {
-  ensureMainWorldInjectScript();
+  let bgSitePrefs = [];
+let bgSiteRules = {};
+try {
+  chrome.storage.local.get(["sitePreferences", "siteRules"], (res) => {
+    if (res && Array.isArray(res.sitePreferences)) bgSitePrefs = res.sitePreferences;
+    if (res && res.siteRules && typeof res.siteRules === "object") bgSiteRules = res.siteRules;
+  });
+} catch (e) {}
+
+function bgExtractDomain(u) {
+  try {
+    const h = new URL(String(u).includes("://") ? u : `https://${u}`).hostname.toLowerCase();
+    return h.startsWith("www.") && h.length > 4 ? h.slice(4) : h;
+  } catch (e) {
+    return "";
+  }
+}
+
+function bgDomainMatches(pageDom, prefDom) {
+  if (!pageDom || !prefDom) return false;
+  const p = String(prefDom).toLowerCase().replace(/^www\./, "");
+  if (pageDom === p || pageDom.endsWith("." + p)) return true;
+  const pa = pageDom.split(".");
+  const pb = p.split(".");
+  return pa.length >= 2 && pb.length >= 2 && pa.slice(-2).join(".") === pb.slice(-2).join(".");
+}
+
+function isExcludedByBgPrefs(pageUrl, streamUrl, title) {
+  const dom = bgExtractDomain(pageUrl || streamUrl);
+  if (!dom || !Array.isArray(bgSitePrefs) || bgSitePrefs.length === 0) return false;
+  const lowS = String(streamUrl || "").toLowerCase();
+  const cleanS = lowS.split("?")[0];
+  const lowT = String(title || "").toLowerCase().trim();
+  for (const p of bgSitePrefs) {
+    if ((p.pref_mode || "prefer") !== "exclude") continue;
+    if (!bgDomainMatches(dom, p.domain || "")) continue;
+    const pv = String(p.video_url || "").trim().toLowerCase();
+    if (pv) {
+      const pvBase = pv.split("?")[0];
+      if (cleanS === pvBase || (pvBase.length >= 12 && lowS.includes(pvBase))) return true;
+    }
+    const vloc = String(p.video_locator || "").trim().toLowerCase();
+    if (vloc.startsWith("path:") && lowS.includes(vloc.slice(5))) return true;
+    const vpre = String(p.video_path_prefix || "").trim().toLowerCase();
+    if (vpre.length >= 4 && lowS.includes(vpre)) return true;
+    const pt = String(p.title || "").trim().toLowerCase();
+    if (pt.length >= 2 && lowT && lowT.includes(pt)) return true;
+  }
+  return false;
+}
+
+function hasActiveDomainPrefs(pageUrl) {
+  const dom = bgExtractDomain(pageUrl);
+  if (!dom || !Array.isArray(bgSitePrefs)) return false;
+  return bgSitePrefs.some((p) => (p.pref_mode || "prefer") !== "exclude" && bgDomainMatches(dom, p.domain || ""));
+}
+
+ensureMainWorldInjectScript();
   purgeClosedTabsMedia();
 });
 
@@ -462,8 +633,13 @@ async function captureMediaRequest(details, respInfo) {
     } catch (e) {}
   }
 
+  if (isExcludedByBgPrefs(pageUrl, url, pageTitle)) {
+    return;
+  }
+
   let titleCandidates = Array.isArray(details.titleCandidates) ? details.titleCandidates.filter(Boolean) : [];
-  if (tabId > 0 && (!titleMatched || !pageTitle || isGenericSiteTitle(pageTitle) || titleCandidates.length === 0)) {
+  let prefMatched = Boolean(details.prefMatched);
+  if (tabId > 0 && (hasActiveDomainPrefs(pageUrl) || !titleMatched || !pageTitle || isGenericSiteTitle(pageTitle) || titleCandidates.length === 0)) {
     try {
       const titleRes = await new Promise((resolve) => {
         chrome.tabs.sendMessage(tabId, { action: "GET_ACTIVE_VIDEO_TITLE", streamUrl: url }, (res) => {
@@ -472,7 +648,16 @@ async function captureMediaRequest(details, respInfo) {
         });
       });
       if (titleRes) {
-        if (titleRes.matchedSpecific && titleRes.title && !isGenericSiteTitle(titleRes.title)) {
+        if (titleRes.prefMatched && titleRes.title) {
+          pageTitle = cleanSniffedTitle(titleRes.title) || titleRes.title;
+          titleMatched = true;
+          prefMatched = true;
+          if (Array.isArray(titleRes.candidates) && titleRes.candidates.length > 0) {
+            const mergedCands = [...titleRes.candidates];
+            titleCandidates.forEach((c) => { if (c && !mergedCands.includes(c)) mergedCands.push(c); });
+            titleCandidates = mergedCands.slice(0, 12);
+          }
+        } else if (titleRes.matchedSpecific && titleRes.title && !isGenericSiteTitle(titleRes.title)) {
           pageTitle = cleanSniffedTitle(titleRes.title) || titleRes.title;
           titleMatched = true;
           if (Array.isArray(titleRes.candidates) && titleRes.candidates.length > 0) {
@@ -801,6 +986,7 @@ async function captureMediaRequest(details, respInfo) {
     tabId: tabId,
     pageTitle: pageTitle,
     titleMatched: titleMatched,
+    prefMatched: prefMatched,
     titleCandidates: titleCandidates,
     pageUrl: pageUrl,
     mediaType: mediaType,
@@ -965,12 +1151,13 @@ async function insertIntoStorage(entry) {
     }
     if (entry.pageTitle && !isGenericSiteTitle(entry.pageTitle)) {
       const hasMuxTag = String(old.pageTitle || "").includes("音画合一");
-      if (entry.titleMatched) {
+      if (entry.prefMatched || (!old.prefMatched && entry.titleMatched)) {
         old.pageTitle = hasMuxTag && !entry.pageTitle.includes("音画合一")
           ? `${String(old.pageTitle).match(/^【.*?】/)?.[0] || "【音画合一】"}${entry.pageTitle.replace(/^【.*?】\s*/, "")}`
           : entry.pageTitle;
         old.titleMatched = true;
-      } else if (!old.titleMatched && (!old.pageTitle || old.pageTitle.includes("未命名") || old.pageTitle === "B站视频" || isGenericSiteTitle(old.pageTitle) || entry.sourceType === "event_play")) {
+        if (entry.prefMatched) old.prefMatched = true;
+      } else if (!old.titleMatched && !old.prefMatched && (!old.pageTitle || old.pageTitle.includes("未命名") || old.pageTitle === "B站视频" || isGenericSiteTitle(old.pageTitle) || entry.sourceType === "event_play")) {
         old.pageTitle = entry.pageTitle;
       }
     }
@@ -1140,10 +1327,18 @@ async function purgeClosedTabsMedia() {
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.mediaList) {
-    const list = changes.mediaList.newValue || [];
-    if (list.length === 0) {
-      chrome.action.setBadgeText({ text: "" });
+  if (area === "local") {
+    if (changes.mediaList) {
+      const list = changes.mediaList.newValue || [];
+      if (list.length === 0) {
+        chrome.action.setBadgeText({ text: "" });
+      }
+    }
+    if (changes.sitePreferences) {
+      bgSitePrefs = Array.isArray(changes.sitePreferences.newValue) ? changes.sitePreferences.newValue : [];
+    }
+    if (changes.siteRules) {
+      bgSiteRules = changes.siteRules.newValue && typeof changes.siteRules.newValue === "object" ? changes.siteRules.newValue : {};
     }
   }
 });

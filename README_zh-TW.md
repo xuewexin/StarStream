@@ -31,20 +31,20 @@
 <br>
 
 <p align="center">
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream_v3.3.4_Portable.zip">
-    <img src="https://img.shields.io/badge/桌面便攜全套包-StarStream_v3.3.4_Portable.zip-2563eb?style=for-the-badge" alt="下載便攜全套包">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream_v3.4.0_Portable.zip">
+    <img src="https://img.shields.io/badge/桌面便攜全套包-StarStream_v3.4.0_Portable.zip-2563eb?style=for-the-badge" alt="下載便攜全套包">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream.exe">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream.exe">
     <img src="https://img.shields.io/badge/獨立主程式-StarStream.exe-059669?style=for-the-badge" alt="下載獨立版">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream_Browser_Extension_v3.3.4.zip">
-    <img src="https://img.shields.io/badge/瀏覽器探測擴充-Extension_v3.3.4.zip-7c3aed?style=for-the-badge" alt="下載瀏覽器擴充">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream_Browser_Extension_v3.4.0.zip">
+    <img src="https://img.shields.io/badge/瀏覽器探測擴充-Extension_v3.4.0.zip-7c3aed?style=for-the-badge" alt="下載瀏覽器擴充">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.3.4/StarStream-Android-v3.3.4.apk">
-    <img src="https://img.shields.io/badge/Android%20手機端-StarStream--Android--v3.3.4.apk-0284c7?style=for-the-badge" alt="下載安卓版">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.0/StarStream-Android-v3.4.0.apk">
+    <img src="https://img.shields.io/badge/Android%20手機端-StarStream--Android--v3.4.0.apk-0284c7?style=for-the-badge" alt="下載安卓版">
   </a>
 </p>
 
@@ -117,6 +117,16 @@
 - **可折疊收藏資料夾**：支援建立自訂名稱收藏資料夾，書籤與最近訪問區塊可隨時折疊展開。
 - **邊下邊看 & 外部線上預覽**：下載中即可透過本地防盜鏈代理緩衝播放，探測到的影片可直接呼叫外部播放器線上預覽。
 - **彈性設定**：支援同時下載任務上限（1~6）、多執行緒（2~24）與系統自訂儲存目錄選擇。
+
+## ☕ 讚賞支持作者 (Donate)
+
+如果 **StarStream Pro** 對你有幫助，歡迎為專案點亮 ⭐ **Star**，或透過微信掃碼讚賞請作者喝杯咖啡！
+
+<p align="center">
+  <img src="docs/images/donate_wechat.jpg" width="220" alt="微信讚賞碼">
+</p>
+
+---
 
 ## 📬 聯繫作者與授權條款
 - 作者：`xuewexin` · 信箱：[2792893068@qq.com](mailto:2792893068@qq.com) / [lepa23216@gmail.com](mailto:lepa23216@gmail.com)

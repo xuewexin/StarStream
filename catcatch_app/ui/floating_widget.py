@@ -264,19 +264,19 @@ class FloatingDashboardPanel(QWidget):
 
         self.btn_start_all = QPushButton("全部开始")
         self.btn_start_all.setIcon(get_icon("play", "#94a3b8", 12))
-        self.btn_start_all.setFixedHeight(28)
+        self.btn_start_all.setMinimumHeight(30)
         self.btn_start_all.setStyleSheet(neutral_btn_qss)
         self.btn_start_all.clicked.connect(self._on_start_all)
 
         self.btn_pause_all = QPushButton("全部暂停")
         self.btn_pause_all.setIcon(get_icon("pause", "#94a3b8", 12))
-        self.btn_pause_all.setFixedHeight(28)
+        self.btn_pause_all.setMinimumHeight(30)
         self.btn_pause_all.setStyleSheet(neutral_btn_qss)
         self.btn_pause_all.clicked.connect(self._on_pause_all)
 
         self.btn_new_quick = QPushButton("新建")
         self.btn_new_quick.setIcon(get_icon("add", "#94a3b8", 12))
-        self.btn_new_quick.setFixedHeight(28)
+        self.btn_new_quick.setMinimumHeight(30)
         self.btn_new_quick.setStyleSheet(neutral_btn_qss)
         self.btn_new_quick.clicked.connect(lambda: (self.request_new_task.emit(), self.hide()))
 

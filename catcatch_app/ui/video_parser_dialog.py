@@ -258,6 +258,15 @@ class VideoParserDialog(QDialog):
         self.copy_b64_btn.setIcon(get_icon("code", th["accent"], 14))
         self.copy_b64_btn.clicked.connect(self._copy_parsed_b64_url)
 
+        self.edit_segs_btn = QPushButton("片段/去广告")
+        self.edit_segs_btn.setEnabled(False)
+        self.edit_segs_btn.setIcon(get_icon("stream", th["accent"], 14))
+        self.edit_segs_btn.clicked.connect(self._open_segment_editor)
+
+        self.save_pref_btn = QPushButton("记住网站偏好")
+        self.save_pref_btn.setIcon(get_icon("star", "#f5c518", 14))
+        self.save_pref_btn.clicked.connect(self._save_site_pref)
+
         self.download_btn = QPushButton(t("vp_add_download"))
         self.download_btn.setIcon(get_icon("download", th["accent_text"], 16))
         self.download_btn.setEnabled(False)
@@ -267,6 +276,8 @@ class VideoParserDialog(QDialog):
 
         btn_bar.addWidget(self.copy_link_btn)
         btn_bar.addWidget(self.copy_b64_btn)
+        btn_bar.addWidget(self.edit_segs_btn)
+        btn_bar.addWidget(self.save_pref_btn)
         btn_bar.addStretch()
         btn_bar.addWidget(self.download_btn)
         res_layout.addLayout(btn_bar)
@@ -284,22 +295,24 @@ class VideoParserDialog(QDialog):
         self.series_title_lbl.setStyleSheet(f"color: {th['accent']}; font-weight: 600; font-size: 12px;")
         ser_top.addWidget(self.series_title_lbl, 1)
 
+        ser_btn_qss = "QPushButton { padding: 4px 10px; font-size: 11.5px; min-height: 22px; }"
         btn_sel_all = QPushButton(t("vp_sel_all"))
-        btn_sel_all.setFixedHeight(26)
+        btn_sel_all.setStyleSheet(ser_btn_qss)
         btn_sel_all.clicked.connect(lambda: self._series_toggle_all(True))
         btn_sel_none = QPushButton(t("vp_sel_none"))
-        btn_sel_none.setFixedHeight(26)
+        btn_sel_none.setStyleSheet(ser_btn_qss)
         btn_sel_none.clicked.connect(lambda: self._series_toggle_all(False))
         btn_sel_after = QPushButton(t("vp_sel_after"))
-        btn_sel_after.setFixedHeight(26)
+        btn_sel_after.setStyleSheet(ser_btn_qss)
         btn_sel_after.clicked.connect(self._series_select_from_current)
 
         self.range_input = QLineEdit()
         self.range_input.setPlaceholderText(t("vp_range_ph"))
-        self.range_input.setFixedWidth(96)
-        self.range_input.setFixedHeight(26)
+        self.range_input.setMinimumWidth(88)
+        self.range_input.setMaximumWidth(120)
+        self.range_input.setMinimumHeight(28)
         btn_range_apply = QPushButton(t("vp_range_apply"))
-        btn_range_apply.setFixedHeight(26)
+        btn_range_apply.setStyleSheet(ser_btn_qss)
         btn_range_apply.clicked.connect(self._series_apply_range)
 
         ser_top.addWidget(btn_sel_all)
@@ -434,6 +447,7 @@ class VideoParserDialog(QDialog):
         has_single_url = bool(res.get("success") and res.get("url"))
         self.copy_link_btn.setEnabled(has_single_url)
         self.copy_b64_btn.setEnabled(has_single_url)
+        self.edit_segs_btn.setEnabled(has_single_url and (res.get("media_type") == "m3u8" or ".m3u8" in u))
         self.download_btn.setEnabled(has_single_url)
 
         # 同系列 / 合集列表自动展开
@@ -605,6 +619,37 @@ class VideoParserDialog(QDialog):
         import threading
         threading.Thread(target=_fetch, daemon=True).start()
 
+    def _open_segment_editor(self):
+        url = self.url_display.text().strip() or (self._current_result or {}).get("url", "")
+        if not url or ".m3u8" not in url.lower():
+            QMessageBox.information(self, t("notice"), "当前解析结果不是 M3U8 流媒体，无需片段编辑。")
+            return
+        from catcatch_app.ui.m3u8_segment_editor_dialog import M3u8SegmentEditorDialog
+        dlg = M3u8SegmentEditorDialog(
+            m3u8_url=url,
+            headers=(self._current_result or {}).get("headers") or {},
+            proxy=config.get_effective_proxy(),
+            excluded_segments=getattr(self, "_excluded_segments", []),
+            keep_all=getattr(self, "_keep_all_segments", False),
+            parent=self,
+        )
+        if dlg.exec_() == QDialog.Accepted:
+            self._excluded_segments = list(dlg.excluded_segments)
+            self._keep_all_segments = bool(dlg.keep_all_segments)
+
+    def _save_site_pref(self):
+        raw_page = self.input_edit.toPlainText().strip()
+        m = re.search(r'https?://[^\s<>"]+', raw_page)
+        page_u = m.group(0) if m else raw_page
+        title = self.title_edit.text().strip()
+        v_url = self.url_display.text().strip()
+        if not page_u:
+            QMessageBox.information(self, t("notice"), "请先输入或解析网站地址")
+            return
+        from catcatch_app.ui.site_prefs_dialog import SiteConfigAndPrefsDialog
+        dlg = SiteConfigAndPrefsDialog(self, initial_url=page_u, initial_title=title, initial_video_url=v_url, initial_tab=1)
+        dlg.exec_()
+
     def _copy_parsed_url(self):
         url = self.url_display.text().strip()
         if url:
@@ -643,9 +688,13 @@ class VideoParserDialog(QDialog):
             "resolution": self._current_result.get("resolution", ""),
             "duration": self._current_result.get("duration", 0),
             "format": fmt,
+            "target_format": self._current_result.get("target_format", ""),
             "headers": headers,
+            "pageUrl": self.input_edit.toPlainText().strip(),
+            "excluded_segments": getattr(self, "_excluded_segments", []),
+            "keep_all_segments": getattr(self, "_keep_all_segments", False),
             "thread_count": config.get("max_threads_per_task", 16),
-            "proxy": config.get_effective_proxy()
+            "proxy": self._current_result.get("preferred_proxy") or config.get_effective_proxy()
         }
 
         task_manager.add_task(task_info, auto_start=True)
