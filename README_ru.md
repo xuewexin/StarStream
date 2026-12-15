@@ -105,5 +105,10 @@
 ## ☕ Support / Donate
 
 <p align="center">
-  <img src="docs/images/donate_wechat.jpg" width="210" alt="WeChat Sponsor QR">
+  <img src="docs/images/donate_alipay.jpg" width="210" alt="Alipay QR">
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/images/donate_wechat.jpg" width="210" alt="WeChat Pay QR">
+</p>
+<p align="center">
+  <b>Alipay</b> &nbsp;·&nbsp; <b>WeChat Pay</b>
 </p>

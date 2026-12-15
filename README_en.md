@@ -137,10 +137,15 @@
 
 ## ☕ Support the Author (Donate)
 
-If **StarStream Pro** helps your workflow, please consider giving us a ⭐ **Star** or buying the author a coffee via WeChat Pay:
+If **StarStream Pro** helps your workflow, please consider giving us a ⭐ **Star** or buying the author a coffee via Alipay or WeChat Pay:
 
 <p align="center">
-  <img src="docs/images/donate_wechat.jpg" width="220" alt="WeChat Sponsor QR">
+  <img src="docs/images/donate_alipay.jpg" width="220" alt="Alipay QR">
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/images/donate_wechat.jpg" width="220" alt="WeChat Pay QR">
+</p>
+<p align="center">
+  <b>Alipay</b> &nbsp;·&nbsp; <b>WeChat Pay</b>
 </p>
 
 ---

@@ -120,10 +120,15 @@
 
 ## ☕ 讚賞支持作者 (Donate)
 
-如果 **StarStream Pro** 對你有幫助，歡迎為專案點亮 ⭐ **Star**，或透過微信掃碼讚賞請作者喝杯咖啡！
+如果 **StarStream Pro** 對你有幫助，歡迎為專案點亮 ⭐ **Star**，或透過支付寶 / 微信掃碼讚賞請作者喝杯咖啡！
 
 <p align="center">
-  <img src="docs/images/donate_wechat.jpg" width="220" alt="微信讚賞碼">
+  <img src="docs/images/donate_alipay.jpg" width="220" alt="支付寶收款碼">
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/images/donate_wechat.jpg" width="220" alt="微信支付收款碼">
+</p>
+<p align="center">
+  <b>支付寶 (Alipay)</b> &nbsp;·&nbsp; <b>微信支付 (WeChat Pay)</b>
 </p>
 
 ---
