@@ -89,50 +89,71 @@
 
 ## 📸 实机运行展示
 
-### 🖥️ 桌面端主下载控制中心
-> 采用纯矢量图标与无间隙深色暗夜面板设计，实时统筹所有任务序号、画质规格、时长、协议类型、文件大小、下载进度、瞬时网速、剩余耗时与本地引擎就绪状态。
+### 🖥️ 桌面端实机展示
 
-<p align="center">
-  <img src="docs/images/showcase_1_pc_main.png" width="94%" alt="StarStream 桌面端主下载控制中心">
-</p>
+> 深色暗夜风格统一视觉：下载控制中心、网页悬浮胶囊、扩展嗅探面板、并发调度配置、FFmpeg 工具箱与全局画质增强。
 
 <table>
-  <tr>
-    <td width="50%" align="center">
-      <b>网页视频悬浮嗅探与一键推送</b><br>
-      <sub>页面播放媒体时自动浮现操作胶囊并对齐代理推流</sub><br><br>
-      <img src="docs/images/web_capsule_youtube.png" width="95%" alt="网页端悬浮嗅探下载">
-    </td>
-    <td width="50%" align="center">
-      <b>FFmpeg 专业多媒体处理工具箱</b><br>
-      <sub>集格式转换、音视频混流、提取音频与无损剪辑于一体</sub><br><br>
-      <img src="docs/images/app_ffmpeg_toolbox.png" width="95%" alt="FFmpeg 多媒体工具箱">
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <b>新建任务与多线程代理配置</b><br>
-      <sub>支持直链/合集解析与单任务独立并发、代理设置</sub><br><br>
-      <img src="docs/images/app_new_task.png" width="95%" alt="新建任务配置">
-    </td>
-    <td width="50%" align="center">
-      <b>系统全局设置与本地画质增强</b><br>
-      <sub>支持下载路径、多线程数、代理网络池与可选清晰增强设置</sub><br><br>
-      <img src="docs/images/showcase_5_pc_settings.png" width="95%" alt="全局设置与画质增强中心">
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <b>桌面即时监控微面板</b><br>
-      <sub>随点随开，掌握当前下载速率与快捷工具入口</sub><br><br>
-      <img src="docs/images/app_floating_panel.png" width="92%" alt="桌面悬浮监控面板">
-    </td>
-    <td width="50%" align="center">
-      <b>极简星球悬浮监控挂件</b><br>
-      <sub>支持拖拽贴边、网速呼吸显示与拖入直链触发下载</sub><br><br>
-      <img src="docs/images/app_floating_widget.png" width="46%" alt="桌面悬浮球挂件">
-    </td>
-  </tr>
+<tr>
+<td width="50%" align="center" valign="top">
+<b>主下载控制中心</b><br>
+<sub>任务进度、网速与剩余耗时一屏统筹，本地引擎状态实时就绪</sub><br><br>
+<img src="docs/images/showcase_tile_main.png" width="98%" alt="StarStream 桌面端主下载控制中心">
+</td>
+<td width="50%" align="center" valign="top">
+<b>网页悬浮胶囊 · 一键推送</b><br>
+<sub>自动识别 M3U8 画质与时长，支持倍速、代理跟随与一键推送</sub><br><br>
+<img src="docs/images/showcase_tile_web_capsule.png" width="98%" alt="网页悬浮嗅探胶囊">
+</td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top">
+<b>浏览器扩展嗅探面板</b><br>
+<sub>列出当前网页全部媒体流，支持加密分片识别、分片下载与预览</sub><br><br>
+<img src="docs/images/showcase_tile_extension_popup.png" width="98%" alt="浏览器扩展嗅探面板">
+</td>
+<td width="50%" align="center" valign="top">
+<b>并发调度与端口自由配置</b><br>
+<sub>并发任务/线程、监听端口、自动清理分片与广告过滤集中开关</sub><br><br>
+<img src="docs/images/showcase_tile_scheduler.png" width="98%" alt="并发调度与端口设置">
+</td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top">
+<b>FFmpeg 专业多媒体处理工具箱</b><br>
+<sub>格式转换、音视频混流、提取音频与无损剪辑于一体</sub><br><br>
+<img src="docs/images/showcase_tile_ffmpeg.png" width="98%" alt="FFmpeg 多媒体工具箱">
+</td>
+<td width="50%" align="center" valign="top">
+<b>全局设置 · 路径与画质增强</b><br>
+<sub>下载/分片目录、引擎探测、自动转码封装与超分辨率画质增强</sub><br><br>
+<img src="docs/images/showcase_tile_settings.png" width="98%" alt="全局设置与画质增强">
+</td>
+</tr>
+</table>
+
+### 📱 Android 移动端实机展示
+
+> 原生 Kotlin 客户端：极简无痕嗅探浏览器、实时下载列表与本地在线预览，支持边下边看。
+
+<table>
+<tr>
+<td width="33%" align="center" valign="top">
+<img src="docs/images/showcase_android_browser.jpg" width="88%" style="display:block;margin:0 auto 14px;" alt="Android 极简浏览器">
+<b>星流极简浏览器</b><br>
+<sub>多内核切换、身份刷新与纯净影音入口</sub>
+</td>
+<td width="33%" align="center" valign="top">
+<img src="docs/images/showcase_android_downloads.jpg" width="88%" style="display:block;margin:0 auto 14px;" alt="Android 下载列表">
+<b>下载列表 · 边下边看</b><br>
+<sub>进度、速度与体积一屏掌握，支持边下边看</sub>
+</td>
+<td width="33%" align="center" valign="top">
+<img src="docs/images/showcase_android_player.jpg" width="88%" style="display:block;margin:0 auto 14px;" alt="Android 在线预览播放">
+<b>本地播放器 · 在线预览</b><br>
+<sub>已落盘分片秒开播放，支持倍速与全屏</sub>
+</td>
+</tr>
 </table>
 
 ---
@@ -185,6 +206,7 @@ Android 原生客户端源码位于 [android_app/](android_app/)，编译产物�
 ## 🚀 开发者源码构建与启动
 
 ### 桌面客户端 (Python)
+
 ```bash
 git clone https://github.com/xuewexin/StarStream.git
 cd StarStream
@@ -193,6 +215,7 @@ python run_app.py
 ```
 
 ### Android 移动端 (Gradle)
+
 ```bash
 cd android_app
 gradle assembleDebug --no-daemon
