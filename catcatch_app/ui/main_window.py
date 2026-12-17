@@ -515,26 +515,26 @@ class MainWindow(QMainWindow):
             t("col_id"), t("col_title"), t("col_quality"), t("col_duration"), t("col_type"),
             t("col_size"), t("col_progress"), t("col_speed"), t("col_eta"), t("col_status"), t("col_created")
         ])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Fixed)
-        self.table.horizontalHeader().setMinimumSectionSize(36)
-        self.table.horizontalHeader().setStretchLastSection(False)
-        self.table.horizontalHeader().sectionClicked.connect(self._on_header_section_clicked)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.Fixed)
+        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        hdr.setMinimumSectionSize(36)
+        hdr.setStretchLastSection(False)
+        hdr.sectionClicked.connect(self._on_header_section_clicked)
         if self.table.horizontalHeaderItem(0):
             self.table.horizontalHeaderItem(0).setToolTip(t("mw_hdr_id_tip"))
         if self.table.horizontalHeaderItem(9):
             self.table.horizontalHeaderItem(9).setToolTip(t("mw_hdr_status_tip"))
-        self.table.setColumnWidth(0, 62)
-        self.table.setColumnWidth(2, 82)
-        self.table.setColumnWidth(3, 64)
-        self.table.setColumnWidth(4, 60)
-        self.table.setColumnWidth(5, 76)
-        self.table.setColumnWidth(6, 135)
-        self.table.setColumnWidth(7, 78)
-        self.table.setColumnWidth(8, 64)
-        self.table.setColumnWidth(9, 76)
-        self.table.setColumnWidth(10, 108)
+        self.table.setColumnWidth(0, 56)
+        self.table.setColumnWidth(2, 98)
+        self.table.setColumnWidth(3, 82)
+        self.table.setColumnWidth(4, 86)
+        self.table.setColumnWidth(5, 102)
+        self.table.setColumnWidth(6, 144)
+        self.table.setColumnWidth(7, 92)
+        self.table.setColumnWidth(8, 80)
+        self.table.setColumnWidth(9, 86)
+        self.table.setColumnWidth(10, 142)
 
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(46)
@@ -589,6 +589,18 @@ class MainWindow(QMainWindow):
         self.lbl_stats = QLabel(t("mw_task_count", count=0))
         self.lbl_stats.setStyleSheet("color: #94a3b8; margin-left: 10px; font-size: 11.5px;")
         self.status_bar.addWidget(self.lbl_stats)
+
+        btn_sb_all = QPushButton("全选")
+        btn_sb_all.setCursor(Qt.PointingHandCursor)
+        btn_sb_all.setStyleSheet("QPushButton { border: 1px solid rgba(148,163,184,0.35); border-radius: 4px; background: transparent; color: #94a3b8; padding: 1px 8px; font-size: 11px; margin-left: 6px; } QPushButton:hover { color: #e2e8f0; border-color: #38bdf8; }")
+        btn_sb_all.clicked.connect(lambda: self._on_batch_select_all_clicked(True))
+        self.status_bar.addWidget(btn_sb_all)
+
+        btn_sb_none = QPushButton("全不选")
+        btn_sb_none.setCursor(Qt.PointingHandCursor)
+        btn_sb_none.setStyleSheet("QPushButton { border: 1px solid rgba(148,163,184,0.35); border-radius: 4px; background: transparent; color: #94a3b8; padding: 1px 8px; font-size: 11px; margin-left: 4px; } QPushButton:hover { color: #e2e8f0; border-color: #38bdf8; }")
+        btn_sb_none.clicked.connect(lambda: self._on_batch_select_all_clicked(False))
+        self.status_bar.addWidget(btn_sb_none)
 
         self.status_bar.addPermanentWidget(QLabel())
 
@@ -1226,19 +1238,29 @@ class MainWindow(QMainWindow):
         dur = t_task.get("duration", "")
         self._set_cell_item(row, 3, dur if dur else "-", color=text_sec_col, align=Qt.AlignCenter)
 
-        # 4. 类型
-        mtype = t_task.get("media_type", "file").upper()
+        # 4. 类型：已完成时优先显示真实输出文件扩展名（如 MP4/MKV/MP3），避免显示截断的 [M...
+        out_f = t_task.get("output_file") or ""
+        out_ext = os.path.splitext(out_f)[1].lstrip(".").upper() if out_f else ""
+        raw_mtype = (t_task.get("media_type") or t_task.get("format") or "file").upper()
+        if t_task.get("status") == "completed" and out_ext:
+            mtype_disp = out_ext
+        elif raw_mtype in ("BILI_DASH", "DUAL_DASH", "DASH"):
+            mtype_disp = t("mw_type_dual")
+        elif raw_mtype == "VIDEO":
+            mtype_disp = (t_task.get("target_format") or t_task.get("format") or "MP4").upper()
+        else:
+            mtype_disp = raw_mtype
+
         type_col = text_sec_col
-        if mtype == "M3U8":
-            type_col = QColor("#a78bfa" if not is_light else "#6366f1")
-        elif mtype in ["VIDEO", "MP4"]:
-            type_col = QColor("#3875f6" if not is_light else "#2563eb")
-        elif mtype in ["BILI_DASH", "DASH"]:
-            mtype = t("mw_type_dual")
-            type_col = QColor("#ec4899" if not is_light else "#db2777")
-        elif mtype in ["AUDIO", "MP3"]:
-            type_col = QColor("#34d399" if not is_light else "#059669")
-        self._set_cell_item(row, 4, f"[{mtype}]", color=type_col, align=Qt.AlignCenter)
+        if mtype_disp == "M3U8":
+            type_col = QColor("#a78bfa" if not is_light else "#5B21B6")
+        elif mtype_disp in ("VIDEO", "MP4", "MKV", "MOV", "TS", "FLV"):
+            type_col = QColor("#3875f6" if not is_light else "#28594B")
+        elif raw_mtype in ("BILI_DASH", "DUAL_DASH", "DASH"):
+            type_col = QColor("#ec4899" if not is_light else "#28594B")
+        elif mtype_disp in ("AUDIO", "MP3", "M4A", "FLAC", "WAV"):
+            type_col = QColor("#34d399" if not is_light else "#15803D")
+        self._set_cell_item(row, 4, mtype_disp, color=type_col, align=Qt.AlignCenter)
 
         # 5. 文件大小
         tot = t_task.get("total_bytes", 0)
@@ -1713,9 +1735,8 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         act_sel_all = menu.addAction(get_icon("check", "#d4d4d8", 14), t("mw_ctx_sel_all"))
         act_sel_all.triggered.connect(lambda: self._on_batch_select_all_clicked(True))
-        if self._checked_task_ids:
-            act_unsel = menu.addAction(get_icon("clean", "#d4d4d8", 14), t("mw_ctx_sel_none"))
-            act_unsel.triggered.connect(lambda: self._on_batch_select_all_clicked(False))
+        act_unsel = menu.addAction(get_icon("clean", "#d4d4d8", 14), "全不选 (取消全部勾选)")
+        act_unsel.triggered.connect(lambda: self._on_batch_select_all_clicked(False))
 
         menu.addSeparator()
 
@@ -1769,6 +1790,9 @@ class MainWindow(QMainWindow):
 
         act_ff = menu.addAction(get_icon("toolbox", "#d4d4d8", 14), t("ctx_ffmpeg"))
         act_ff.triggered.connect(self._action_ffmpeg_toolbox_for_selected)
+
+        act_dm = menu.addAction(get_icon("code", get_current_theme()["accent"], 14), "爬取现有弹幕 / 合并到视频")
+        act_dm.triggered.connect(self._action_danmaku_for_selected)
 
         act_batch = menu.addAction(get_icon("refresh", "#38bdf8", 14), t("ctx_convert"))
         act_batch.triggered.connect(self._action_batch_convert_for_selected)
@@ -2168,6 +2192,19 @@ class MainWindow(QMainWindow):
             if t and t.get("output_file") and os.path.exists(t.get("output_file")):
                 preset = t.get("output_file")
         dlg = FFmpegToolboxDialog(self, preset_file=preset)
+        dlg.exec_()
+
+    def _action_danmaku_for_selected(self):
+        ids = self._get_selected_task_ids()
+        preset = ""
+        dm_src = ""
+        if ids:
+            t = task_manager.get_task(ids[0])
+            if t:
+                if t.get("output_file") and os.path.exists(t.get("output_file")):
+                    preset = t.get("output_file")
+                dm_src = t.get("pageUrl") or t.get("referer") or t.get("url") or ""
+        dlg = FFmpegToolboxDialog(self, preset_file=preset, preset_danmaku_source=dm_src, initial_tab="danmaku")
         dlg.exec_()
 
     def _action_batch_convert(self):

@@ -21,10 +21,28 @@ class SniffedAdapter(
     private val onInspect: (SniffedMedia) -> Unit,
     private val onPreview: (SniffedMedia) -> Unit,
     private val onDownload: (SniffedMedia) -> Unit,
-    private val onSegments: ((SniffedMedia) -> Unit)? = null
+    private val onSegments: ((SniffedMedia) -> Unit)? = null,
+    private val showSelectionBoxes: Boolean = false,
+    private val onSelectionChanged: ((Int) -> Unit)? = null
 ) : RecyclerView.Adapter<SniffedAdapter.VH>() {
 
+    val selectedUrls = linkedSetOf<String>()
+
+    fun selectAll() {
+        selectedUrls.clear()
+        items.forEach { selectedUrls.add(it.url) }
+        notifyDataSetChanged()
+        onSelectionChanged?.invoke(selectedUrls.size)
+    }
+
+    fun deselectAll() {
+        selectedUrls.clear()
+        notifyDataSetChanged()
+        onSelectionChanged?.invoke(0)
+    }
+
     class VH(v: View) : RecyclerView.ViewHolder(v) {
+        val cbSelect: CheckBox = v.findViewById(R.id.cb_sniff_select)
         val icon: ImageView = v.findViewById(R.id.iv_sniff_type)
         val title: TextView = v.findViewById(R.id.tv_sniff_title)
         val tag: TextView = v.findViewById(R.id.tv_sniff_tag)
@@ -70,6 +88,18 @@ class SniffedAdapter(
         holder.tag.text = parts.joinToString(" · ")
 
         holder.url.text = m.url
+        if (showSelectionBoxes) {
+            holder.cbSelect.visibility = View.VISIBLE
+            holder.cbSelect.setOnCheckedChangeListener(null)
+            holder.cbSelect.isChecked = selectedUrls.contains(m.url)
+            holder.cbSelect.setOnCheckedChangeListener { _, checked ->
+                if (checked) selectedUrls.add(m.url) else selectedUrls.remove(m.url)
+                onSelectionChanged?.invoke(selectedUrls.size)
+            }
+        } else {
+            holder.cbSelect.visibility = View.GONE
+            holder.cbSelect.setOnCheckedChangeListener(null)
+        }
         holder.itemView.setOnClickListener { onInspect(m) }
         val isM3u8 = m.mediaType == "m3u8" || m.url.lowercase().contains(".m3u8")
         holder.btnSegments.visibility = if (isM3u8 && onSegments != null) View.VISIBLE else View.GONE
@@ -174,6 +204,12 @@ class DownloadTaskAdapter(
         items.forEach { selectedIds.add(it.id) }
         notifyDataSetChanged()
         onSelectionChanged?.invoke(selectedIds.size)
+    }
+
+    fun deselectAllShown() {
+        selectedIds.clear()
+        notifyDataSetChanged()
+        onSelectionChanged?.invoke(0)
     }
 
     class VH(v: View) : RecyclerView.ViewHolder(v) {

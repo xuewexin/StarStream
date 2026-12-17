@@ -181,6 +181,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.btn_sel_all).setOnClickListener {
             adapter.selectAllShown()
         }
+        findViewById<View>(R.id.btn_sel_none).setOnClickListener {
+            adapter.deselectAllShown()
+        }
         findViewById<View>(R.id.btn_sel_done).setOnClickListener {
             adapter.setSelectionMode(false)
         }
@@ -1011,6 +1014,9 @@ class MainActivity : AppCompatActivity() {
         if (isMulti) {
             actions += IconMenuItem(R.drawable.ic_info, "全选当前列表", "勾选全部可见任务") to {
                 adapter.selectAllShown()
+            }
+            actions += IconMenuItem(R.drawable.ic_close, "全不选当前列表", "取消勾选全部可见任务") to {
+                adapter.deselectAllShown()
             }
             actions += IconMenuItem(R.drawable.ic_close, "退出多选模式", "返回普通单任务视图") to {
                 adapter.setSelectionMode(false)

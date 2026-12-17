@@ -267,6 +267,16 @@ class VideoParserDialog(QDialog):
         self.save_pref_btn.setIcon(get_icon("star", "#f5c518", 14))
         self.save_pref_btn.clicked.connect(self._save_site_pref)
 
+        self.crawl_dm_btn = QPushButton("单独爬弹幕")
+        self.crawl_dm_btn.setIcon(get_icon("code", th["accent"], 14))
+        self.crawl_dm_btn.setToolTip("爬取当前页面视频已有原生弹幕文件 (XML + ASS)")
+        self.crawl_dm_btn.clicked.connect(self._crawl_danmaku_only)
+
+        self.dm_mode_combo = QComboBox()
+        self.dm_mode_combo.setToolTip("下载视频时是否同步保存站内原生弹幕文件（不强制重新封装视频）")
+        self.dm_mode_combo.addItem("弹幕: 暂不爬取", "")
+        self.dm_mode_combo.addItem("弹幕: 同步下载原生弹幕 (XML+ASS，不封装)", "save_only")
+
         self.download_btn = QPushButton(t("vp_add_download"))
         self.download_btn.setIcon(get_icon("download", th["accent_text"], 16))
         self.download_btn.setEnabled(False)
@@ -278,6 +288,8 @@ class VideoParserDialog(QDialog):
         btn_bar.addWidget(self.copy_b64_btn)
         btn_bar.addWidget(self.edit_segs_btn)
         btn_bar.addWidget(self.save_pref_btn)
+        btn_bar.addWidget(self.crawl_dm_btn)
+        btn_bar.addWidget(self.dm_mode_combo)
         btn_bar.addStretch()
         btn_bar.addWidget(self.download_btn)
         res_layout.addLayout(btn_bar)
@@ -691,6 +703,8 @@ class VideoParserDialog(QDialog):
             "target_format": self._current_result.get("target_format", ""),
             "headers": headers,
             "pageUrl": self.input_edit.toPlainText().strip(),
+            "danmaku_merge_mode": self.dm_mode_combo.currentData() or "",
+            "danmaku_source": self.input_edit.toPlainText().strip() or url,
             "excluded_segments": getattr(self, "_excluded_segments", []),
             "keep_all_segments": getattr(self, "_keep_all_segments", False),
             "thread_count": config.get("max_threads_per_task", 16),
@@ -704,3 +718,41 @@ class VideoParserDialog(QDialog):
         task_manager.add_task(task_info, auto_start=True)
         QMessageBox.information(self, t("notice"), f"{t('pushed_queue')}:\n{title}")
         self.accept()
+
+    def _crawl_danmaku_only(self):
+        raw_page = self.input_edit.toPlainText().strip()
+        m = re.search(r'https?://[^\s<>"]+', raw_page)
+        src = m.group(0) if m else (raw_page or self.url_display.text().strip())
+        if not src:
+            QMessageBox.information(self, t("notice"), "请先输入或解析视频网页链接（支持 B站 / AcFun / XML 链接）")
+            return
+        self.crawl_dm_btn.setEnabled(False)
+        self.status_lbl.setText("正在爬取视频现有弹幕并生成 ASS+XML...")
+        title = re.sub(r'[\\/*?:"<>|]', "_", (self.title_edit.text().strip() or "danmaku")).strip() or "danmaku"
+        headers = (self._current_result or {}).get("headers") or {}
+
+        def _work():
+            try:
+                from catcatch_app.core.danmaku_engine import crawl_danmaku_auto, save_danmaku_xml, convert_danmaku_to_ass
+                items, meta = crawl_danmaku_auto(src, headers=headers)
+                if not items:
+                    raise ValueError("未抓取到任何弹幕数据")
+                base = os.path.join(config.get("save_dir"), re.sub(r'[\\/*?:"<>|]', "_", meta.get("title") or title) or title)
+                xml_p = save_danmaku_xml(items, f"{base}.xml")
+                ass_p = convert_danmaku_to_ass(items, f"{base}.ass")
+                QTimer.singleShot(0, lambda: self._on_dm_crawl_done(True, f"成功爬取 {len(items)} 条弹幕！\nASS: {ass_p}\nXML: {xml_p}"))
+            except Exception as ex:
+                msg = str(ex)
+                QTimer.singleShot(0, lambda: self._on_dm_crawl_done(False, msg))
+
+        import threading
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_dm_crawl_done(self, ok: bool, msg: str):
+        self.crawl_dm_btn.setEnabled(True)
+        if ok:
+            self.status_lbl.setText("弹幕爬取完成")
+            QMessageBox.information(self, "弹幕爬取完成", msg)
+        else:
+            self.status_lbl.setText(f"弹幕爬取失败: {msg}")
+            QMessageBox.warning(self, t("notice"), f"弹幕爬取失败:\n{msg}")

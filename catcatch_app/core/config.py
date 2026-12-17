@@ -10,7 +10,7 @@ import uuid
 import re
 import urllib.request
 
-APP_VERSION = "v3.4.0"
+APP_VERSION = "v3.4.1"
 
 if getattr(sys, 'frozen', False):
     ROOT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -70,7 +70,7 @@ DEFAULT_CONFIG = {
     "realesrgan_path": "",
     
     # 界面设置
-    "theme": "dark",
+    "theme": "editorial",
     "custom_background_image": "",
     "background_opacity": 0.45,
     "close_to_tray": True,

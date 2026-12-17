@@ -23,9 +23,12 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.view.WindowCompat
 import androidx.core.widget.ImageViewCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
@@ -52,6 +55,20 @@ data class ThemePalette(
 object ThemeManager {
 
     val PRESETS = listOf(
+        ThemePalette(
+            key = "editorial",
+            label = "海鸥极简 · 米白森绿 (同款UI)",
+            isLight = true,
+            bgMain = Color.parseColor("#F5F3EE"),
+            bgPanel = Color.parseColor("#FAF9F5"),
+            bgCard = Color.parseColor("#FFFFFF"),
+            bgInput = Color.parseColor("#EAE7DF"),
+            border = Color.parseColor("#E2DFD7"),
+            accent = Color.parseColor("#28594B"),
+            textPrimary = Color.parseColor("#1E2421"),
+            textSecondary = Color.parseColor("#4F5753"),
+            textMuted = Color.parseColor("#7B827E")
+        ),
         ThemePalette(
             key = "obsidian",
             label = "深海曜石 (默认深色)",
@@ -136,11 +153,18 @@ object ThemeManager {
         roleCache[view]?.let { return it }
         val role = when (view) {
             is Button -> {
-                val cs = view.background?.constantState
-                if (cs != null && cs == context.getDrawable(com.starstream.downloader.R.drawable.bg_btn_primary)?.constantState) {
-                    "primary_btn"
+                val txt = view.text?.toString()?.trim().orEmpty()
+                if (view.id == com.starstream.downloader.R.id.btn_task_del || txt == "删除" || txt == "清空") {
+                    "danger_btn"
                 } else {
-                    "secondary_btn"
+                    val cs = view.background?.constantState
+                    val primaryDrawCs = context.getDrawable(com.starstream.downloader.R.drawable.bg_btn_primary)?.constantState
+                    val pillCs = context.getDrawable(com.starstream.downloader.R.drawable.bg_pill_series)?.constantState
+                    if ((cs != null && (cs == primaryDrawCs || cs == pillCs)) || view.id in primaryButtonIds) {
+                        "primary_btn"
+                    } else {
+                        "secondary_btn"
+                    }
                 }
             }
             is EditText -> {
@@ -161,7 +185,15 @@ object ThemeManager {
                     when (cs) {
                         context.getDrawable(com.starstream.downloader.R.drawable.bg_card)?.constantState -> "card"
                         context.getDrawable(com.starstream.downloader.R.drawable.bg_input)?.constantState -> "input"
-                        else -> "none"
+                        context.getDrawable(com.starstream.downloader.R.drawable.bg_btn_primary)?.constantState,
+                        context.getDrawable(com.starstream.downloader.R.drawable.bg_pill_series)?.constantState -> "pill_accent"
+                        else -> when (view.id) {
+                            com.starstream.downloader.R.id.btn_sniffed_sheet,
+                            com.starstream.downloader.R.id.btn_series_crawl -> "pill_accent"
+                            com.starstream.downloader.R.id.drawer_tabs_panel,
+                            com.starstream.downloader.R.id.drawer_bookmarks_panel -> "panel"
+                            else -> "none"
+                        }
                     }
                 }
             }
@@ -169,6 +201,17 @@ object ThemeManager {
         roleCache[view] = role
         return role
     }
+
+    private val primaryButtonIds = setOf(
+        com.starstream.downloader.R.id.btn_task_action,
+        com.starstream.downloader.R.id.btn_save_settings,
+        com.starstream.downloader.R.id.btn_home_search,
+        com.starstream.downloader.R.id.btn_new_tab,
+        com.starstream.downloader.R.id.btn_add_ext,
+        com.starstream.downloader.R.id.btn_parse,
+        com.starstream.downloader.R.id.btn_download_single,
+        com.starstream.downloader.R.id.btn_download_series
+    )
 
     fun hasCustomBackground(): Boolean {
         val p = AppConfig.customBgPath
@@ -337,7 +380,12 @@ object ThemeManager {
         val lum = colorLum(cur)
         if (p.isLight) {
             return when (cur) {
-                Color.parseColor("#38BDF8") -> Color.parseColor("#0284C7")
+                Color.parseColor("#38BDF8"),
+                Color.parseColor("#00B4D8"),
+                Color.parseColor("#2196F3"),
+                Color.parseColor("#5C6BC0"),
+                Color.parseColor("#AB47BC"),
+                Color.parseColor("#EC407A") -> p.accent
                 Color.parseColor("#00E676"), Color.parseColor("#4ADE80") -> Color.parseColor("#15803D")
                 Color.parseColor("#FFB300"), Color.parseColor("#FBBF24") -> Color.parseColor("#B45309")
                 Color.parseColor("#A78BFA") -> Color.parseColor("#6D28D9")
@@ -455,16 +503,68 @@ object ThemeManager {
         val role = resolveRole(context, view)
 
         when (view) {
+            is com.google.android.material.floatingactionbutton.FloatingActionButton -> {
+                view.backgroundTintList = ColorStateList.valueOf(p.accent)
+                view.imageTintList = ColorStateList.valueOf(contrastOn(p.accent))
+            }
             is Button -> {
-                if (role == "primary_btn") {
-                    view.background = makeRoundedBg(p.accent, 8f, 0, 0f, context)
-                    view.setTextColor(contrastOn(p.accent))
-                } else {
-                    view.background = makeRoundedBg(inputFill, 8f, p.border, 1f, context)
-                    val curColor = view.currentTextColor
-                    val isDanger = curColor == Color.parseColor("#FF5252") || curColor == Color.parseColor("#EF4444") || view.text.toString().contains("删")
-                    view.setTextColor(if (isDanger) Color.parseColor("#EF4444") else p.textPrimary)
+                view.backgroundTintList = null
+                try { view.stateListAnimator = null } catch (_: Throwable) {}
+                when (role) {
+                    "primary_btn" -> {
+                        view.background = makeRoundedBg(p.accent, 8f, 0, 0f, context)
+                        view.setTextColor(contrastOn(p.accent))
+                    }
+                    "danger_btn" -> {
+                        val fill = if (p.isLight) Color.parseColor("#FEF2F2") else Color.parseColor("#2B161B")
+                        val bdr = if (p.isLight) Color.parseColor("#FECACA") else Color.parseColor("#5C242B")
+                        val fg = if (p.isLight) Color.parseColor("#DC2626") else Color.parseColor("#F87171")
+                        view.background = makeRoundedBg(fill, 8f, bdr, 1f, context)
+                        view.setTextColor(fg)
+                    }
+                    else -> {
+                        view.background = makeRoundedBg(inputFill, 8f, p.border, 1f, context)
+                        val curColor = view.currentTextColor
+                        val isDanger = curColor == Color.parseColor("#FF5252") || curColor == Color.parseColor("#EF4444") || view.text.toString().contains("删")
+                        val isCyanAccent = curColor == Color.parseColor("#00B4D8") || curColor == Color.parseColor("#38BDF8")
+                        view.setTextColor(when {
+                            isDanger -> Color.parseColor("#DC2626")
+                            isCyanAccent && p.isLight -> p.accent
+                            else -> p.textPrimary
+                        })
+                    }
                 }
+            }
+            is SwitchCompat -> {
+                val thumbStates = ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(p.accent, if (p.isLight) Color.parseColor("#9CA3AF") else p.textMuted)
+                )
+                val trackStates = ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(withAlpha(p.accent, 0.35f), p.border)
+                )
+                view.thumbTintList = thumbStates
+                view.trackTintList = trackStates
+                view.setTextColor(p.textPrimary)
+            }
+            is Switch -> {
+                val thumbStates = ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(p.accent, if (p.isLight) Color.parseColor("#9CA3AF") else p.textMuted)
+                )
+                val trackStates = ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(withAlpha(p.accent, 0.35f), p.border)
+                )
+                view.thumbTintList = thumbStates
+                view.trackTintList = trackStates
+                view.setTextColor(p.textPrimary)
+            }
+            is SeekBar -> {
+                view.progressTintList = ColorStateList.valueOf(p.accent)
+                view.thumbTintList = ColorStateList.valueOf(p.accent)
+                view.progressBackgroundTintList = ColorStateList.valueOf(p.border)
             }
             is EditText -> {
                 if (role == "input") {
@@ -475,9 +575,6 @@ object ThemeManager {
             }
             is CheckBox -> {
                 styleCheckBox(view, p)
-            }
-            is Switch -> {
-                view.setTextColor(p.textPrimary)
             }
             is TextView -> {
                 if (role != "primary_btn") {
@@ -507,7 +604,31 @@ object ThemeManager {
                 when (view.id) {
                     in primaryChromeIconIds -> ImageViewCompat.setImageTintList(view, ColorStateList.valueOf(p.textPrimary))
                     in secondaryChromeIconIds -> ImageViewCompat.setImageTintList(view, ColorStateList.valueOf(p.textSecondary))
+                    else -> {
+                        val tintCol = ImageViewCompat.getImageTintList(view)?.defaultColor
+                        val isKnownAccent = tintCol != null && (
+                            tintCol == Color.parseColor("#00B4D8") ||
+                            tintCol == Color.parseColor("#38BDF8") ||
+                            tintCol == Color.parseColor("#2196F3") ||
+                            tintCol == Color.parseColor("#5C6BC0") ||
+                            tintCol == Color.parseColor("#AB47BC") ||
+                            tintCol == Color.parseColor("#28594B") ||
+                            tintCol == Color.parseColor("#3B82F6") ||
+                            tintCol == Color.parseColor("#A78BFA") ||
+                            PRESETS.any { it.accent == tintCol }
+                        )
+                        if (isKnownAccent) {
+                            ImageViewCompat.setImageTintList(view, ColorStateList.valueOf(p.accent))
+                        }
+                    }
                 }
+            }
+            is ProgressBar -> {
+                try {
+                    view.progressTintList = ColorStateList.valueOf(p.accent)
+                    view.indeterminateTintList = ColorStateList.valueOf(p.accent)
+                    view.progressBackgroundTintList = ColorStateList.valueOf(p.border)
+                } catch (_: Throwable) {}
             }
         }
 
@@ -518,6 +639,7 @@ object ThemeManager {
                 "divider" -> view.setBackgroundColor(p.border)
                 "card" -> view.background = makeRoundedBg(cardFill, 12f, p.border, 1f, context)
                 "input" -> view.background = makeRoundedBg(inputFill, 8f, p.border, 1f, context)
+                "pill_accent" -> view.background = makeRoundedBg(p.accent, 14f, 0, 0f, context)
             }
 
             for (i in 0 until view.childCount) {
@@ -548,6 +670,8 @@ object ThemeManager {
         val neuBtn = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
 
         posBtn?.let { b ->
+            b.backgroundTintList = null
+            try { b.stateListAnimator = null } catch (_: Throwable) {}
             b.isAllCaps = false
             b.includeFontPadding = false
             b.minWidth = 0
@@ -560,6 +684,8 @@ object ThemeManager {
             b.setPadding(padH, padV, padH, padV)
         }
         negBtn?.let { b ->
+            b.backgroundTintList = null
+            try { b.stateListAnimator = null } catch (_: Throwable) {}
             b.isAllCaps = false
             b.includeFontPadding = false
             b.minWidth = 0
@@ -573,6 +699,8 @@ object ThemeManager {
             b.setPadding(padH, padV, padH, padV)
         }
         neuBtn?.let { b ->
+            b.backgroundTintList = null
+            try { b.stateListAnimator = null } catch (_: Throwable) {}
             b.isAllCaps = false
             b.includeFontPadding = false
             b.minWidth = 0
@@ -606,7 +734,17 @@ object ThemeManager {
 
     private fun applyThemeToDialogTree(context: Context, view: View, p: ThemePalette) {
         when (view) {
-            is Button -> return // 底部标准 DialogButton 单独美化
+            is Button -> {
+                if (view.id == android.R.id.button1 || view.id == android.R.id.button2 || view.id == android.R.id.button3) {
+                    return // 底部标准 DialogButton 单独美化
+                }
+                view.backgroundTintList = null
+                try { view.stateListAnimator = null } catch (_: Throwable) {}
+                view.background = makeRoundedBg(p.bgInput, 8f, p.border, 1f, context)
+                readableOnSurface(view.currentTextColor, p)?.let { view.setTextColor(it) }
+                    ?: view.setTextColor(p.textPrimary)
+                return
+            }
             is EditText -> {
                 view.background = makeRoundedBg(p.bgInput, 8f, p.border, 1f, context)
                 view.setTextColor(p.textPrimary)
@@ -618,6 +756,12 @@ object ThemeManager {
                 styleCheckBox(view, p)
             }
             is TextView -> {
+                val role = resolveRole(context, view)
+                if (role == "card") {
+                    view.background = makeRoundedBg(p.bgCard, 12f, p.border, 1f, context)
+                } else if (role == "input") {
+                    view.background = makeRoundedBg(p.bgInput, 8f, p.border, 1f, context)
+                }
                 val idName = try {
                     if (view.id != View.NO_ID) context.resources.getResourceEntryName(view.id) else ""
                 } catch (_: Exception) { "" }
@@ -634,6 +778,13 @@ object ThemeManager {
             }
         }
         if (view is ViewGroup) {
+            val role = resolveRole(context, view)
+            when (role) {
+                "panel" -> view.setBackgroundColor(p.bgPanel)
+                "main_bg" -> view.setBackgroundColor(p.bgMain)
+                "card" -> view.background = makeRoundedBg(p.bgCard, 12f, p.border, 1f, context)
+                "input" -> view.background = makeRoundedBg(p.bgInput, 8f, p.border, 1f, context)
+            }
             for (i in 0 until view.childCount) {
                 applyThemeToDialogTree(context, view.getChildAt(i), p)
             }

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="editorial">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=450, initial-scale=1.0">
@@ -132,6 +132,7 @@
       <label class="select-all-label">
         <input type="checkbox" id="selectAllCheckbox"> 全选
       </label>
+      <button type="button" id="btnDeselectAll" class="btn-mini" title="一键取消全部勾选">全不选</button>
       <label class="select-all-label" title="自动识别并过滤网站片头/片尾广告切片流 (5~45秒)">
         <input type="checkbox" id="filterAdsCheckbox" checked> 智能过滤广告
       </label>
@@ -144,6 +145,7 @@
     <div id="batchBar" class="batch-bar hidden">
       <span id="batchCountText">已选 0 项</span>
       <div class="batch-actions">
+        <button id="btnBatchClear" class="btn-sm btn-secondary">全不选</button>
         <button id="btnBatchPush" class="btn-sm btn-primary">批量推送到客户端</button>
         <button id="btnBatchCopy" class="btn-sm btn-secondary">复制原链</button>
         <button id="btnBatchCopyB64" class="btn-sm btn-secondary">复制Base64</button>
@@ -286,12 +288,13 @@
               <button id="btnSegApplyTime" class="btn-mini">定位</button>
             </div>
             <div class="seg-presets">
-              <button id="btnSegAll" class="btn-mini">全部</button>
+              <button id="btnSegAll" class="btn-mini">全选</button>
               <button id="btnSegFirst25" class="btn-mini">前 25%</button>
               <button id="btnSegLast25" class="btn-mini">后 25%</button>
               <button id="btnSegFirst50" class="btn-mini">前 50 片</button>
               <button id="btnSegLast50" class="btn-mini">后 50 片</button>
               <button id="btnSegExcludeAds" class="btn-mini" title="一键剔除疑似插入广告分片">🧹 剔除广告</button>
+              <button id="btnSegExcludeAll" class="btn-mini" title="一键全部标记剔除（全不选）">全不选</button>
               <button id="btnSegRestoreAll" class="btn-mini" title="不操作：保留全部分片">恢复全部</button>
               <button id="btnSegToggleList" class="btn-mini seg-list-toggle">展开列表</button>
             </div>
@@ -526,6 +529,13 @@
         </button>
       </div>
       <div class="drawer-body">
+        <div class="setting-item">
+          <label id="lblSettingTheme">界面视觉主题 (同款UI可切换):</label>
+          <select id="settingTheme" class="input-text" style="width:100%;margin-top:4px;">
+            <option value="editorial">海鸥极简 · 米白森绿 (同款UI)</option>
+            <option value="obsidian">曜石暗夜 · 极客深色</option>
+          </select>
+        </div>
         <div class="setting-item">
           <label id="lblSettingLang">扩展界面语言:</label>
           <select id="settingLang" class="input-text" style="background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:4px;padding:4px 6px;width:100%;outline:none;margin-top:4px;"></select>

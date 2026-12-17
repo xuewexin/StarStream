@@ -83,12 +83,16 @@ class M3u8SegmentEditorDialog(QDialog):
         layout.addWidget(banner)
 
         quick_row = QHBoxLayout()
+        self.btn_sel_all = QPushButton("全选")
+        self.btn_sel_all.clicked.connect(self._check_all)
+        quick_row.addWidget(self.btn_sel_all)
+
         self.btn_sel_ads = QPushButton("勾选全部疑似广告片段")
         self.btn_sel_ads.setIcon(get_icon("clean", "#f59e0b", 15))
         self.btn_sel_ads.clicked.connect(self._check_all_ads)
         quick_row.addWidget(self.btn_sel_ads)
 
-        self.btn_clear_checks = QPushButton("取消全部勾选")
+        self.btn_clear_checks = QPushButton("全不选")
         self.btn_clear_checks.clicked.connect(self._uncheck_all)
         quick_row.addWidget(self.btn_clear_checks)
 
@@ -230,6 +234,15 @@ class M3u8SegmentEditorDialog(QDialog):
             if it and it.checkState() == Qt.Checked:
                 cnt += 1
         self.lbl_checked.setText(f"已勾选删除: {cnt} 片")
+
+    def _check_all(self):
+        self.table.blockSignals(True)
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it:
+                it.setCheckState(Qt.Checked)
+        self.table.blockSignals(False)
+        self._update_checked_count()
 
     def _check_all_ads(self):
         ad_set = set(self._analysis.get("ad_indices") or [])

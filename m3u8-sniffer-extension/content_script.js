@@ -18,9 +18,43 @@
   // 兜底通道：部分站点 CSP 会拦截 <script src="chrome-extension://...">，
   // 改由 background 用 scripting API 注入 MAIN world（含深层 iframe），
   // inject.js 自带幂等标志，双通道不会重复 hook。
+  const getBiliRouteKey = (href) => {
+    try {
+      const u = new URL(href || window.location.href);
+      if (!/(?:^|\.)bilibili\.com$/i.test(u.hostname)) return '';
+      const bv = (u.pathname || '').match(/\/video\/(BV[a-zA-Z0-9]+)/i);
+      if (bv) return `bv:${bv[1]}:${u.searchParams.get('p') || '1'}`;
+      const ep = (u.pathname || '').match(/\/bangumi\/play\/((?:ep|ss)\d+)/i);
+      if (ep) return `pgc:${ep[1]}`;
+    } catch (e) {}
+    return '';
+  };
+  let lastBiliRouteKey = '';
+
   try {
     if (window === window.top) {
-      chrome.runtime.sendMessage({ action: 'PAGE_RELOADED', pageUrl: window.location.href }).catch(() => {});
+      const topHref = window.location.href;
+      lastBiliRouteKey = getBiliRouteKey(topHref);
+      chrome.runtime.sendMessage({ action: 'PAGE_RELOADED', pageUrl: topHref }).catch(() => {});
+      if (lastBiliRouteKey) {
+        chrome.runtime.sendMessage({ action: 'BILI_RESOLVE_TAB', data: { pageUrl: topHref, force: false } }).catch(() => {});
+      }
+      if (/(?:^|\.)bilibili\.com$/i.test(window.location.hostname || '')) {
+        const checkBiliSpaNav = () => {
+          const curHref = window.location.href;
+          const curKey = getBiliRouteKey(curHref);
+          if (curKey && curKey !== lastBiliRouteKey) {
+            lastBiliRouteKey = curKey;
+            chrome.runtime.sendMessage({ action: 'BILI_RESOLVE_TAB', data: { pageUrl: curHref, force: true } }).catch(() => {});
+            try { window.postMessage({ action: 'CATCATCH_DO_RESNIFF' }, '*'); } catch (e) {}
+          } else if (!curKey) {
+            lastBiliRouteKey = '';
+          }
+        };
+        window.addEventListener('popstate', () => setTimeout(checkBiliSpaNav, 80));
+        window.addEventListener('hashchange', () => setTimeout(checkBiliSpaNav, 80));
+        setInterval(checkBiliSpaNav, 450);
+      }
     }
     chrome.runtime.sendMessage({ action: 'ENSURE_MAIN_INJECT' }).catch(() => {});
   } catch (e) {}
@@ -412,9 +446,13 @@
   // 精确分片识别：清单 (m3u8/mpd) 永不被当作切片丢弃
   const PLAYLIST_REGEX = /\.(m3u8|mpd)(\?|#|$)/i;
   const SEGMENT_REGEX = /\.(ts|m4s|m4v|mp2t|cmfv|cmfa|vtt|srt|ass|key)(\?|#|$)/i;
+  const NON_MEDIA_EXT_REGEX = /\.(html?|php|asp|aspx|jsp|json|xml|css|js|jsx|mjs|tsx?|jpg|jpeg|png|webp|avif|gif|svg|ico|bmp|woff2?|ttf|eot|otf|wasm)(\?|#|$)/i;
   function isBiliDashUrl(url) {
-    if (!url) return false;
-    return /(bilivideo\.(com|cn)|hdslb\.com|\/upgcxcode\/|\bgen=playurlv3\b|\b\d{6,14}-\d+-\d+\.m4s\b)/i.test(url);
+    if (!url || typeof url !== 'string') return false;
+    const clean = url.split('#')[0];
+    const pathPart = clean.split('?')[0];
+    if (NON_MEDIA_EXT_REGEX.test(pathPart)) return false;
+    return /(?:(?:bilivideo\.(?:com|cn)|mountaintoys\.cn|szbdyd\.com|hdslb\.com).*?(?:\.(?:m4s|mp4|flv)(?:\?|#|$)|\/upgcxcode\/|\bgen=playurlv3\b)|\/upgcxcode\/\d+\/\d+\/\d+.*?\.(?:m4s|mp4|flv)|\b\d{6,14}(?:_[a-z0-9]+)?(?:-\d+)?-\d{2,6}\.m4s(?:\?|#|$))/i.test(clean);
   }
   function isDouyinSite() {
     const host = (window.location.hostname || '').toLowerCase();
@@ -532,6 +570,25 @@
   // 2. 接收来自 inject.js 的深层嗅探消息与抖音目录/活跃视频状态
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data) return;
+    if (event.data.source === 'CATCATCH_BILI_ACTIVE' && event.data.payload) {
+      chrome.runtime.sendMessage({
+        action: 'BILI_ACTIVE_VIDEO',
+        data: event.data.payload
+      }).catch(() => {});
+      return;
+    }
+    if (event.data.source === 'CATCATCH_BILI_ROUTE' && event.data.payload) {
+      const rUrl = event.data.payload.pageUrl || window.location.href;
+      const rKey = getBiliRouteKey(rUrl);
+      if (rKey) {
+        lastBiliRouteKey = rKey;
+        chrome.runtime.sendMessage({
+          action: 'BILI_RESOLVE_TAB',
+          data: { pageUrl: rUrl, force: true }
+        }).catch(() => {});
+      }
+      return;
+    }
     if (event.data.source === 'CATCATCH_DOUYIN_CATALOG' && event.data.payload) {
       chrome.runtime.sendMessage({
         action: 'DOUYIN_CATALOG',

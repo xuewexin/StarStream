@@ -243,6 +243,22 @@ object TaskDetailAndPrefsDialogs {
         }
 
         inner.addView(Button(activity).apply {
+            text = "爬取现有弹幕 / 合并到此视频"
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.accent, pal.border, 8f, 12f, 12f, 9f, 38f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 10 }
+            setOnClickListener {
+                val it = Intent(activity, ToolboxActivity::class.java).apply {
+                    putExtra("initial_tab", 3)
+                    putExtra("preset_danmaku_source", task.pageUrl.ifBlank { task.url })
+                    if (task.outputPath.isNotBlank() && File(task.outputPath).isFile) {
+                        putExtra("preset_video_path", task.outputPath)
+                    }
+                }
+                activity.startActivity(it)
+            }
+        })
+
+        inner.addView(Button(activity).apply {
             text = "记录为该网站下载偏好 (正确名称 + 视频位置)"
             ThemeManager.styleCompactButton(this, pal.bgInput, pal.accent, pal.border, 8f, 12f, 12f, 9f, 38f)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 10 }
@@ -386,18 +402,27 @@ object TaskDetailAndPrefsDialogs {
             setPadding(0, 12, 0, 0)
         }
         btnBar.addView(Button(activity).apply {
+            text = "全选"
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.textPrimary, pal.border, 8f, 11.5f, 8f, 8f, 36f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.75f).apply { marginEnd = 6 }
+            setOnClickListener {
+                segRows.forEach { it.checked = true }
+                renderRows()
+            }
+        })
+        btnBar.addView(Button(activity).apply {
             text = "全选疑似广告"
-            ThemeManager.styleCompactButton(this, pal.bgInput, Color.parseColor("#F59E0B"), pal.border, 8f, 11.5f, 10f, 8f, 36f)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8 }
+            ThemeManager.styleCompactButton(this, pal.bgInput, Color.parseColor("#F59E0B"), pal.border, 8f, 11.5f, 8f, 8f, 36f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply { marginEnd = 6 }
             setOnClickListener {
                 segRows.forEach { if (it.isAd) it.checked = true }
                 renderRows()
             }
         })
         btnBar.addView(Button(activity).apply {
-            text = "全部不选(不操作)"
-            ThemeManager.styleCompactButton(this, pal.bgInput, pal.textSecondary, pal.border, 8f, 11.5f, 10f, 8f, 36f)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "全不选"
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.textSecondary, pal.border, 8f, 11.5f, 8f, 8f, 36f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f)
             setOnClickListener {
                 segRows.forEach { it.checked = false }
                 renderRows()

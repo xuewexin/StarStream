@@ -43,7 +43,9 @@ data class DownloadTask(
     var tokenRefreshEnabled: Boolean? = null,
     var excludedSegments: List<Int> = emptyList(),
     var keepAllSegments: Boolean = false,
-    var autoFilterAds: Boolean? = null
+    var autoFilterAds: Boolean? = null,
+    var danmakuMergeMode: String = "",   // "", "save_only", "burn", "soft"
+    var danmakuSource: String = ""
 )
 
 data class SniffedMedia(
@@ -223,7 +225,7 @@ object AppConfig {
         set(v) = prefs.edit().putBoolean("auto_convert_mp4", v).apply()
 
     var themeKey: String
-        get() = prefs.getString("app_theme_key", "obsidian") ?: "obsidian"
+        get() = prefs.getString("app_theme_key", "editorial") ?: "editorial"
         set(v) = prefs.edit().putString("app_theme_key", v.trim()).apply()
 
     var customBgPath: String

@@ -244,6 +244,14 @@ class BatchConvertDialog(QDialog):
         self.btn_add_dir.clicked.connect(self._on_add_dir)
         top_bar.addWidget(self.btn_add_dir)
 
+        self.btn_select_all = QPushButton("全选")
+        self.btn_select_all.clicked.connect(lambda: self.table.selectAll())
+        top_bar.addWidget(self.btn_select_all)
+
+        self.btn_deselect_all = QPushButton("全不选")
+        self.btn_deselect_all.clicked.connect(lambda: self.table.clearSelection())
+        top_bar.addWidget(self.btn_deselect_all)
+
         self.btn_remove_sel = QPushButton(t("bc_remove_sel"))
         self.btn_remove_sel.setIcon(get_icon("delete", th["text_muted"], 14))
         self.btn_remove_sel.clicked.connect(self._on_remove_selected)

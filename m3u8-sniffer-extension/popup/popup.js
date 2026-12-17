@@ -6,13 +6,36 @@
   // 精确分片识别：m3u8/mpd 清单永远放行，避免误杀深层高画质地址
   const PLAYLIST_REGEX = /\.(m3u8|mpd)(\?|#|$)/i;
   const SEGMENT_REGEX = /\.(ts|m4s|m4v|mp2t|cmfv|cmfa|vtt|srt|ass|key)(\?|#|$)/i;
+  const NON_MEDIA_EXT_REGEX = /\.(html?|php|asp|aspx|jsp|json|xml|css|js|jsx|mjs|tsx?|jpg|jpeg|png|webp|avif|gif|svg|ico|bmp|woff2?|ttf|eot|otf|wasm)(\?|#|$)/i;
   function isBiliDashUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    const clean = url.split('#')[0];
+    const pathPart = clean.split('?')[0];
+    if (NON_MEDIA_EXT_REGEX.test(pathPart)) return false;
+    return /(?:(?:bilivideo\.(?:com|cn)|mountaintoys\.cn|szbdyd\.com|hdslb\.com).*?(?:\.(?:m4s|mp4|flv)(?:\?|#|$)|\/upgcxcode\/|\bgen=playurlv3\b)|\/upgcxcode\/\d+\/\d+\/\d+.*?\.(?:m4s|mp4|flv)|\b\d{6,14}(?:_[a-z0-9]+)?(?:-\d+)?-\d{2,6}\.m4s(?:\?|#|$))/i.test(clean);
+  }
+  function isBiliPreviewUrl(url) {
     if (!url) return false;
-    return /(bilivideo\.(com|cn)|hdslb\.com|\/upgcxcode\/|\bgen=playurlv3\b|\b\d{6,14}-\d+-\d+\.m4s\b)/i.test(url);
+    const clean = String(url).split('#')[0].split('?')[0];
+    return /_qe\d+(?:-\d+)?-\d+\.m4s$/i.test(clean) || /\/(?:bvc_preview|cm_preview)\b/i.test(clean);
   }
   function isDouyinVodUrl(url) {
     if (!url) return false;
-    return /(douyinvod\.com|bytevcloudvod\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play)/i.test(url);
+    return /(douyinvod\.com|bytevcloudvod\.com|bytevod\.com|bytecdn\.cn|zjcdn\.com|amemv\.com|dy\.ixigua\.com|(?:douyin|iesdouyin|snssdk)\.com\/aweme\/v\d+\/play)/i.test(url);
+  }
+  function isSignedDouyinLink(url) {
+    if (!url || typeof url !== 'string') return false;
+    try {
+      const p = new URL(url);
+      if (/(?:^|-)prime\./i.test(p.hostname)) return true;
+      return /(?:^|&)(?:signature|tk|is_ssr)=/i.test(p.search);
+    } catch (e) {
+      return false;
+    }
+  }
+  function isDouyinMediaItem(item) {
+    if (!item) return false;
+    return isDouyinVodUrl(item.url) || /(?:^|\.)(?:douyin|iesdouyin)\.com/i.test(String(item.pageUrl || item.referer || '')) || Boolean(item.awemeId);
   }
   function isFragmentUrl(url) {
     if (!url) return true;
@@ -39,6 +62,9 @@
   let currentMinSizeKB = 0;
   let activeHls = null;
   let currentPreviewItem = null;
+  let currentPreviewProxyUrl = '';
+  let currentPreviewAudioProxyUrl = '';
+  let currentPreviewBlobUrl = '';
   const PREVIEW_RULE_ID = 20001;
   const expandedConfigState = new Map();
   let detectedProxy = { mode: 'system', proxyUrl: '', label: '跟随系统代理' };
@@ -70,8 +96,8 @@
   const batchBar = document.getElementById('batchBar');
   const batchCountText = document.getElementById('batchCountText');
   const previewModal = document.getElementById('previewModal');
-  const previewVideo = document.getElementById('previewVideo');
-  const previewAudio = document.getElementById('previewAudio');
+  let previewVideo = document.getElementById('previewVideo');
+  let previewAudio = document.getElementById('previewAudio');
   const previewTitle = document.getElementById('previewTitle');
   const settingsPanel = document.getElementById('settingsPanel');
   const fragmentsModal = document.getElementById('fragmentsModal');
@@ -280,6 +306,9 @@
       if (currentActiveTabId >= 0 && /(?:douyin|iesdouyin)\.com/i.test(currentActiveTabUrl || '')) {
         chrome.tabs.sendMessage(currentActiveTabId, { action: 'RESNIFF_ACTIVE_TAB' }, () => { void chrome.runtime.lastError; });
       }
+      if (currentActiveTabId >= 0 && /bilibili\.com\/(?:video\/BV|bangumi\/play\/)/i.test(currentActiveTabUrl || '')) {
+        chrome.runtime.sendMessage({ action: 'BILI_RESOLVE_TAB', data: { tabId: currentActiveTabId, pageUrl: currentActiveTabUrl } }, () => { void chrome.runtime.lastError; });
+      }
     } catch (e) {}
 
     chrome.storage.onChanged.addListener((changes, area) => {
@@ -327,6 +356,12 @@
     });
 
     chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+      if (tabId === currentActiveTabId && changeInfo.url) {
+        currentActiveTabUrl = changeInfo.url;
+        await refreshLiveTabs();
+        loadAndRenderMedia();
+        return;
+      }
       if (changeInfo.status === 'loading') {
         await refreshLiveTabs();
         loadAndRenderMedia();
@@ -395,6 +430,15 @@
       renderList();
       updateBatchBar();
     });
+
+    const clearAllSelection = () => {
+      selectedIds.clear();
+      selectAllCheckbox.checked = false;
+      renderList();
+      updateBatchBar();
+    };
+    document.getElementById('btnDeselectAll')?.addEventListener('click', clearAllSelection);
+    document.getElementById('btnBatchClear')?.addEventListener('click', clearAllSelection);
 
     document.getElementById('filterAdsCheckbox').addEventListener('change', () => {
       renderList();
@@ -598,8 +642,16 @@
     const previewRawBtn = document.getElementById('previewRawBtn');
     if (previewRawBtn) {
       previewRawBtn.addEventListener('click', () => {
-        if (currentPreviewItem && currentPreviewItem.url) {
-          window.open(currentPreviewItem.url, '_blank');
+        if (!currentPreviewItem) return;
+        let directTarget = '';
+        if (isDouyinMediaItem(currentPreviewItem)) {
+          const allDy = [currentPreviewItem.url, ...(Array.isArray(currentPreviewItem.videoUrlList) ? currentPreviewItem.videoUrlList : [])].filter(Boolean);
+          directTarget = allDy.find((u) => !isSignedDouyinLink(u)) || allDy[0] || '';
+        } else {
+          directTarget = (currentPreviewItem.previewUrlList && currentPreviewItem.previewUrlList[0]) || currentPreviewItem.url || currentPreviewProxyUrl || '';
+        }
+        if (directTarget) {
+          window.open(directTarget, '_blank');
         }
       });
     }
@@ -1470,6 +1522,9 @@
             } catch (e) {}
           }
         });
+        if (/bilibili\.com\/(?:video\/BV|bangumi\/play\/)/i.test(tabs[0].url || '')) {
+          chrome.runtime.sendMessage({ action: 'BILI_RESOLVE_TAB', data: { tabId: tabs[0].id, pageUrl: tabs[0].url, force: true } }, () => { void chrome.runtime.lastError; });
+        }
       }
     } catch (e) {}
 
@@ -1720,6 +1775,10 @@
   async function loadSettings() {
     const res = await chrome.storage.local.get('settings');
     const settings = res.settings || {};
+    const theme = settings.theme || 'editorial';
+    document.documentElement.setAttribute('data-theme', theme);
+    const themeEl = document.getElementById('settingTheme');
+    if (themeEl) themeEl.value = theme;
     clientPort = settings.serverPort || 18910;
     currentMinSizeKB = parseInt(settings.minSizeKB, 10) || 0;
     document.getElementById('settingPort').value = clientPort;
@@ -1730,6 +1789,9 @@
   }
 
   async function saveSettings() {
+    const themeEl = document.getElementById('settingTheme');
+    const theme = (themeEl && themeEl.value) || 'editorial';
+    document.documentElement.setAttribute('data-theme', theme);
     const port = parseInt(document.getElementById('settingPort').value, 10) || 18910;
     const filterFragments = document.getElementById('settingFilterFragments').checked;
     const onlyLiveTabs = document.getElementById('settingAutoPurge').checked;
@@ -1739,6 +1801,7 @@
     clientPort = port;
     currentMinSizeKB = minSizeKB;
     const settings = {
+      theme,
       serverPort: port,
       filterFragments,
       onlyLiveTabs,
@@ -1763,7 +1826,7 @@
 
   async function loadAndRenderMedia() {
     const res = await chrome.storage.local.get('mediaList');
-    mediaList = (res.mediaList || []).filter((it) => !isFragmentUrl(it.url));
+    mediaList = (res.mediaList || []).filter((it) => !isFragmentUrl(it.url) && !isBiliPreviewUrl(it.url) && !NON_MEDIA_EXT_REGEX.test(String(it.url || '').split('#')[0].split('?')[0]));
     requestAnimationFrame(() => {
       renderList();
       updateCategoryCounts();
@@ -1995,16 +2058,28 @@
     document.getElementById('countOther').textContent = counts.other;
   }
 
+  function extractBiliCid(u) {
+    const s = String(u || '').split('#')[0].split('?')[0];
+    const m = s.match(/(\d{6,14})(?:_[a-z0-9]+)?(?:-\d+)?-\d{2,6}\.m4s$/i) || s.match(/\/upgcxcode\/\d+\/\d+\/(\d{6,14})\//i);
+    return m ? m[1] : '';
+  }
+
   function pairDualAudioIfNeeded(item) {
     if (!item || item.audioUrl) return;
-    if (!(item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || item.mediaType === 'video' || (item.url && /bilivideo|douyinvod|googlevideo/i.test(item.url)))) {
+    if (!(item.mediaType === 'bili_dash' || item.mediaType === 'dual_dash' || item.mediaType === 'video' || (item.url && /bilivideo|mountaintoys|szbdyd|\/upgcxcode\/|douyinvod|googlevideo/i.test(item.url)))) {
       return;
     }
-    const isDy = isDouyinVodUrl(item.url) || /(?:douyin|iesdouyin)\.com/i.test(item.pageUrl || '') || Boolean(item.awemeId);
+    const isBili = isBiliDashUrl(item.url) || /bilibili\.com/i.test(item.pageUrl || '') || item.mediaType === 'bili_dash';
+    const itemCid = item.biliCid || (isBili ? extractBiliCid(item.url) : '');
+    const isDy = !isBili && (isDouyinVodUrl(item.url) || /(?:douyin|iesdouyin)\.com/i.test(item.pageUrl || '') || Boolean(item.awemeId));
     const pairedAudio = (mediaList || []).find((other) => {
       if (other.mediaType !== 'audio') return false;
       const sameTab = other.tabId === item.tabId || (other.pageUrl && other.pageUrl === item.pageUrl);
       if (!sameTab) return false;
+      if (isBili && itemCid) {
+        const otherCid = other.biliCid || extractBiliCid(other.url);
+        if (otherCid && otherCid !== itemCid) return false;
+      }
       if (isDy) {
         if (item.awemeId && other.awemeId) return item.awemeId === other.awemeId;
         if (item.vid && other.vid) return item.vid === other.vid;
@@ -2015,7 +2090,7 @@
     });
     if (pairedAudio) {
       item.audioUrl = pairedAudio.url;
-      item.mediaType = (item.url && /bilivideo|hdslb/i.test(item.url)) ? 'bili_dash' : 'dual_dash';
+      item.mediaType = isBili ? 'bili_dash' : 'dual_dash';
     }
   }
 
@@ -2218,12 +2293,17 @@
       <div class="card-actions">
         <button class="btn-sm btn-primary action-push">${isDualMux ? '一键合并下载' : t('btn_push')}</button>
         ${segBtnHtml}
-        <button class="btn-sm btn-secondary action-pref" title="设为当前网站视频偏好（全站生效）">★ 设为偏好</button>
         <button class="btn-sm btn-secondary action-config" title="${t('btn_config')}">${t('btn_config')}</button>
-        <button class="btn-sm btn-secondary action-copy-cmd" title="${t('btn_copy_cmd')}">${t('btn_copy_cmd')}</button>
-        <button class="btn-sm btn-secondary action-preview">${t('btn_preview')}</button>
-        <button class="btn-sm btn-secondary action-copy" title="${t('tip_copy_url', '点击复制完整直链')}">${t('btn_copy')}</button>
-        <button class="btn-sm btn-secondary action-copy-b64" title="${t('tip_copy_b64', '点击复制Base64编码链接')}">${t('btn_copy_b64')}</button>
+        <div class="card-more-wrap">
+          <button type="button" class="btn-sm btn-secondary action-more-toggle" title="更多操作">更多 ▾</button>
+          <div class="card-more-menu hidden">
+            <button type="button" class="card-more-item action-preview">${t('btn_preview')}</button>
+            <button type="button" class="card-more-item action-pref">★ 设为网站偏好</button>
+            <button type="button" class="card-more-item action-copy-cmd">${t('btn_copy_cmd')}</button>
+            <button type="button" class="card-more-item action-copy">${t('btn_copy')}</button>
+            <button type="button" class="card-more-item action-copy-b64">${t('btn_copy_b64')}</button>
+          </div>
+        </div>
         <button class="btn-sm btn-danger action-del">${t('btn_delete')}</button>
       </div>
       <div class="card-config-panel ${isExpanded ? '' : 'hidden'}">
@@ -2250,6 +2330,13 @@
         <div class="config-row cfg-custom-proxy-row ${savedCfg.proxy === 'custom' ? '' : 'hidden'}">
           <span class="config-label">${t('cfg_proxy_addr', '代理地址:')}</span>
           <input type="text" class="config-input cfg-custom-proxy" placeholder="${t('cfg_custom_proxy_placeholder')}" value="${escapeHtml(savedCfg.customProxy || '')}">
+        </div>
+        <div class="config-row">
+          <span class="config-label">弹幕:</span>
+          <select class="config-select cfg-danmaku">
+            <option value="" ${!savedCfg.danmakuMode ? 'selected' : ''}>暂不下载弹幕</option>
+            <option value="save_only" ${savedCfg.danmakuMode === 'save_only' ? 'selected' : ''}>同时保存原生弹幕文件 (XML + ASS，不封装视频)</option>
+          </select>
         </div>
         <div class="config-tip cfg-proxy-tip">${proxyTipText}</div>
         <button class="btn-copy-cli-inside">${t('btn_copy_cli')}</button>
@@ -2297,6 +2384,7 @@
     const customProxyInput = configPanel.querySelector('.cfg-custom-proxy');
     const saveDirInput = configPanel.querySelector('.cfg-savedir');
     const threadsSelect = configPanel.querySelector('.cfg-threads');
+    const danmakuSelect = configPanel.querySelector('.cfg-danmaku');
 
     if (savedCfg.proxy) {
       proxySelect.value = savedCfg.proxy;
@@ -2308,9 +2396,11 @@
         saveDir: saveDirInput.value.trim(),
         threadCount: threadsSelect.value,
         proxy: proxySelect.value,
-        customProxy: customProxyInput.value.trim()
+        customProxy: customProxyInput.value.trim(),
+        danmakuMode: danmakuSelect ? danmakuSelect.value : ''
       });
     }
+    if (danmakuSelect) danmakuSelect.addEventListener('change', syncState);
 
     configBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2342,7 +2432,12 @@
       } else {
         finalProxy = pVal;
       }
-      return { saveDir, threadCount, proxy: finalProxy };
+      return {
+        saveDir,
+        threadCount,
+        proxy: finalProxy,
+        danmakuMode: danmakuSelect ? danmakuSelect.value : ''
+      };
     }
 
     function copyCliCommand(btnSource) {
@@ -2451,6 +2546,8 @@
         saveDir: cfg.saveDir,
         threadCount: cfg.threadCount,
         proxy: cfg.proxy || (siteRule && siteRule.proxy) || 'auto',
+        danmakuMergeMode: cfg.danmakuMode || '',
+        danmakuSource: item.pageUrl || ref || item.url,
         // 抖音：视频 ID 与候选直链（普通直链排前），供客户端在嗅探链接被 CDN 拒绝时自动切换
         awemeId: item.awemeId || '',
         videoUrlList: Array.isArray(item.videoUrlList) ? item.videoUrlList.filter(Boolean).slice(0, 12) : [],
@@ -2530,6 +2627,40 @@
       });
     }
 
+    const moreWrap = card.querySelector('.card-more-wrap');
+    const moreToggle = card.querySelector('.action-more-toggle');
+    const moreMenu = card.querySelector('.card-more-menu');
+    if (moreToggle && moreMenu) {
+      moreToggle.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const willOpen = moreMenu.classList.contains('hidden');
+        document.querySelectorAll('.card-more-menu').forEach((m) => m.classList.add('hidden'));
+        document.querySelectorAll('.media-card.more-menu-open').forEach((c) => c.classList.remove('more-menu-open'));
+        if (willOpen) {
+          moreMenu.classList.remove('hidden');
+          card.classList.add('more-menu-open');
+          setTimeout(() => {
+            try { moreMenu.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (err) {}
+          }, 10);
+        }
+      });
+      moreMenu.addEventListener('click', (e) => {
+        if (e.target.closest('.card-more-item')) {
+          setTimeout(() => {
+            moreMenu.classList.add('hidden');
+            card.classList.remove('more-menu-open');
+          }, 120);
+        }
+      });
+      if (moreWrap && !document.body.dataset.cardMoreOutsideBound) {
+        document.body.dataset.cardMoreOutsideBound = '1';
+        document.addEventListener('click', () => {
+          document.querySelectorAll('.card-more-menu').forEach((m) => m.classList.add('hidden'));
+          document.querySelectorAll('.media-card.more-menu-open').forEach((c) => c.classList.remove('more-menu-open'));
+        });
+      }
+    }
+
     const prefBtn = card.querySelector('.action-pref');
     if (prefBtn) {
       prefBtn.addEventListener('click', () => {
@@ -2574,42 +2705,82 @@
   }
 
   function setPreviewHeaders(item, callback) {
-    const ref = item.referer || item.pageUrl || '';
+    let ref = String((item && (item.referer || item.pageUrl)) || '').trim();
+    const uLow = String((item && item.url) || '').toLowerCase();
+    const isDyTarget = /(douyinvod|bytevcloudvod|bytevod|bytecdn|zjcdn|amemv|iesdouyin|ixigua)/i.test(uLow) || isDouyinMediaItem(item);
+    if (!ref) {
+      if (/(bilivideo|mountaintoys|szbdyd|hdslb|\/upgcxcode\/)/i.test(uLow)) ref = 'https://www.bilibili.com/';
+      else if (isDyTarget) ref = 'https://www.douyin.com/';
+      else if (/googlevideo\.com/i.test(uLow)) ref = 'https://www.youtube.com/';
+    }
     let origin = '';
-    if (ref) {
+    if (ref && !isDyTarget) {
       try { origin = new URL(ref).origin; } catch (e) {}
     }
     const headers = [
-      { header: 'Referer', operation: 'set', value: ref },
-      { header: 'User-Agent', operation: 'set', value: item.userAgent || navigator.userAgent }
+      { header: 'User-Agent', operation: 'set', value: (item && item.userAgent) || navigator.userAgent }
     ];
-    if (origin) {
+    if (ref) {
+      headers.push({ header: 'Referer', operation: 'set', value: ref });
+    }
+    if (origin && origin !== 'null' && !isDyTarget) {
       headers.push({ header: 'Origin', operation: 'set', value: origin });
     }
-    if (item.cookie) {
-      headers.push({ header: 'Cookie', operation: 'set', value: item.cookie });
+    if (item && item.cookie && String(item.cookie).trim() && !isDyTarget) {
+      headers.push({ header: 'Cookie', operation: 'set', value: String(item.cookie).trim() });
     }
 
     if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
-      chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [PREVIEW_RULE_ID],
-        addRules: [{
-          id: PREVIEW_RULE_ID,
+      const hostSet = new Set();
+      [
+        item && item.url,
+        item && item.audioUrl,
+        ...(Array.isArray(item && item.previewUrlList) ? item.previewUrlList : []),
+        ...(Array.isArray(item && item.videoUrlList) ? item.videoUrlList : []),
+        ...(Array.isArray(item && item.audioUrlList) ? item.audioUrlList : [])
+      ].forEach((cand) => {
+        if (!cand) return;
+        try {
+          const h = new URL(cand).hostname.toLowerCase();
+          if (h && h !== '127.0.0.1' && h !== 'localhost') hostSet.add(h);
+        } catch (e) {}
+      });
+      const rules = [{
+        id: PREVIEW_RULE_ID,
+        priority: 100,
+        action: {
+          type: 'modifyHeaders',
+          requestHeaders: headers
+        },
+        condition: {
+          resourceTypes: ['xmlhttprequest', 'media', 'image', 'other'],
+          initiatorDomains: [chrome.runtime.id]
+        }
+      }];
+      if (hostSet.size > 0) {
+        rules.push({
+          id: PREVIEW_RULE_ID + 1,
           priority: 100,
           action: {
             type: 'modifyHeaders',
             requestHeaders: headers
           },
           condition: {
-            resourceTypes: ['xmlhttprequest', 'media', 'image', 'other'],
-            initiatorDomains: [chrome.runtime.id]
+            resourceTypes: ['main_frame', 'sub_frame'],
+            requestDomains: Array.from(hostSet).slice(0, 20)
           }
-        }]
+        });
+      }
+      chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: [PREVIEW_RULE_ID, PREVIEW_RULE_ID + 1],
+        addRules: rules
       }, () => {
+        void chrome.runtime.lastError;
         if (callback) callback();
       });
     } else {
       chrome.runtime.sendMessage({ action: 'SET_PREVIEW_HEADERS', data: item }, () => {
+        void chrome.runtime.lastError;
         if (callback) callback();
       });
     }
@@ -2618,20 +2789,101 @@
   function clearPreviewHeaders(callback) {
     if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
       chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [PREVIEW_RULE_ID]
+        removeRuleIds: [PREVIEW_RULE_ID, PREVIEW_RULE_ID + 1]
       }, () => {
+        void chrome.runtime.lastError;
         if (callback) callback();
       });
     } else {
       chrome.runtime.sendMessage({ action: 'CLEAR_PREVIEW_HEADERS' }, () => {
+        void chrome.runtime.lastError;
         if (callback) callback();
       });
     }
   }
 
+  function resetPreviewMediaElement(el, isVideo) {
+    if (!el) return el;
+    el.onplay = null;
+    el.onpause = null;
+    el.onseeking = null;
+    el.onseeked = null;
+    el.onwaiting = null;
+    el.onplaying = null;
+    el.oncanplay = null;
+    el.onloadedmetadata = null;
+    el.onratechange = null;
+    el.onvolumechange = null;
+    el.onerror = null;
+    // 若先前绑定过 WebAudio GainNode，跨域视频会被静音（CORS zeroes），打开新预览时重置为原生干净节点
+    if (previewGainMap.has(el) && el.parentNode) {
+      try { el.pause(); } catch (e) {}
+      const fresh = el.cloneNode(false);
+      fresh.removeAttribute('src');
+      el.parentNode.replaceChild(fresh, el);
+      return fresh;
+    }
+    return el;
+  }
+
+  async function tryRegisterLocalPreviewProxy(item) {
+    try {
+      const ctrl = new AbortController();
+      const tmr = setTimeout(() => ctrl.abort(), 1400);
+      const resp = await fetch(`http://127.0.0.1:${clientPort}/api/preview/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: item.url,
+          audioUrl: item.audioUrl || '',
+          previewUrlList: Array.isArray(item.previewUrlList) ? item.previewUrlList : [],
+          videoUrlList: Array.isArray(item.videoUrlList) ? item.videoUrlList : [],
+          audioUrlList: Array.isArray(item.audioUrlList) ? item.audioUrlList : [],
+          mediaType: item.mediaType || '',
+          referer: item.referer || item.pageUrl || '',
+          pageUrl: item.pageUrl || '',
+          awemeId: item.awemeId || '',
+          userAgent: item.userAgent || navigator.userAgent,
+          cookie: item.cookie || ''
+        }),
+        signal: ctrl.signal
+      });
+      clearTimeout(tmr);
+      if (resp && resp.ok) {
+        const d = await resp.json();
+        if (d && d.success && d.playUrl) return d;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  async function tryFetchChunkBlobFallback(cands) {
+    for (const u of cands) {
+      if (!u || /\.m3u8(\?|#|$)/i.test(u)) continue;
+      try {
+        const ctrl = new AbortController();
+        const tmr = setTimeout(() => ctrl.abort(), 7000);
+        const r = await fetch(u, { headers: { Range: 'bytes=0-4194303' }, signal: ctrl.signal });
+        clearTimeout(tmr);
+        if (!r || (!r.ok && r.status !== 206)) continue;
+        const buf = await r.arrayBuffer();
+        if (!buf || buf.byteLength < 4096) continue;
+        const blob = new Blob([buf], { type: 'video/mp4' });
+        return URL.createObjectURL(blob);
+      } catch (e) {}
+    }
+    return '';
+  }
+
   function openPreviewModal(item) {
     const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     currentPreviewItem = item;
+    currentPreviewProxyUrl = '';
+    currentPreviewAudioProxyUrl = '';
+    if (currentPreviewBlobUrl) {
+      try { URL.revokeObjectURL(currentPreviewBlobUrl); } catch (e) {}
+      currentPreviewBlobUrl = '';
+    }
     const statusEl = document.getElementById('previewStatus');
     if (statusEl) {
       statusEl.textContent = t('preview_connecting');
@@ -2640,29 +2892,70 @@
     previewTitle.textContent = item.pageTitle || t('btn_preview');
     previewModal.classList.remove('hidden');
 
-    setPreviewHeaders(item, () => {
+    previewVideo = resetPreviewMediaElement(previewVideo, true);
+    previewAudio = resetPreviewMediaElement(previewAudio, false);
+    if (activeHls) {
+      try { activeHls.destroy(); } catch (e) {}
+      activeHls = null;
+    }
+    try { previewVideo.pause(); } catch (e) {}
+    try { previewAudio.pause(); } catch (e) {}
+
+    setPreviewHeaders(item, async () => {
+      if (currentPreviewItem !== item) return;
+      const isDyPreview = isDouyinMediaItem(item);
+      // 抖音优先尝试原生直链（保留原生会话），其余站点优先注册本地防盗链代理；若直链失败将自动回退本地代理与 FFmpeg 兼容转码流
+      let proxyInfo = isDyPreview ? null : await tryRegisterLocalPreviewProxy(item);
+      if (currentPreviewItem !== item) return;
+      let currentPreviewTranscodeUrl = '';
+      if (proxyInfo && proxyInfo.playUrl) {
+        currentPreviewProxyUrl = proxyInfo.playUrl;
+        currentPreviewAudioProxyUrl = proxyInfo.audioPlayUrl || '';
+        currentPreviewTranscodeUrl = proxyInfo.transcodeUrl || '';
+      }
+
       if (item.mediaType === 'audio') {
         previewVideo.classList.add('hidden');
         previewAudio.classList.remove('hidden');
-        previewAudio.src = item.url;
-        applyPreviewPlaybackUI();
-        previewAudio.play().catch(() => {});
-        if (statusEl) statusEl.textContent = `▶ ${t('preview_audio_playing')}`;
+        const rawAList = [item.url, ...(Array.isArray(item.audioUrlList) ? item.audioUrlList : [])].filter(Boolean);
+        const sortedDyA = isDyPreview
+          ? Array.from(new Set(rawAList)).sort((a, b) => (isSignedDouyinLink(a) ? 1 : 0) - (isSignedDouyinLink(b) ? 1 : 0))
+          : Array.from(new Set(rawAList));
+        const aList = Array.from(new Set((isDyPreview ? sortedDyA : [currentPreviewProxyUrl, ...sortedDyA]).filter(Boolean)));
+        let aIdx = 0;
+        const loadAudioIdx = (idx) => {
+          aIdx = idx;
+          previewAudio.src = aList[idx];
+          applyPreviewPlaybackUI();
+          previewAudio.play().catch(() => {});
+        };
+        previewAudio.onplaying = () => {
+          if (statusEl) statusEl.innerHTML = `<span style="color:#22c55e;">▶ ${t('preview_audio_playing')}</span>`;
+        };
+        previewAudio.onerror = () => {
+          if (aIdx + 1 < aList.length) {
+            loadAudioIdx(aIdx + 1);
+          } else if (statusEl) {
+            statusEl.innerHTML = `<span style="color:#ef4444;">❌ 音频预览加载失败，可点击「改用原链直连」测试</span>`;
+          }
+        };
+        loadAudioIdx(0);
       } else {
         previewAudio.classList.add('hidden');
         previewVideo.classList.remove('hidden');
 
-        if (item.mediaType === 'm3u8' && window.Hls && Hls.isSupported()) {
-          if (activeHls) activeHls.destroy();
+        const isHlsUrl = item.mediaType === 'm3u8' || /\.m3u8(\?|#|$)/i.test(item.url || '');
+        const startHlsPreview = (hlsUrl, fallbackDirectUrl = '') => {
+          if (activeHls) { try { activeHls.destroy(); } catch (e) {} }
           activeHls = new Hls({
             enableWorker: true,
             lowLatencyMode: false
           });
-          activeHls.loadSource(item.url);
+          activeHls.loadSource(hlsUrl);
           activeHls.attachMedia(previewVideo);
 
           let totalFragments = 0;
-          activeHls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
+          activeHls.on(Hls.Events.MANIFEST_PARSED, () => {
             if (statusEl) statusEl.textContent = `▶ ${t('preview_hls_probing')}`;
             applyPreviewPlaybackUI();
             previewVideo.play().catch(() => {});
@@ -2686,7 +2979,7 @@
             const dur = frag.duration || 0;
             if (!bytes || !dur) return;
             sampleFrags.push({ bytes, dur });
-            if (sampleFrags.length >= 3) {
+            if (sampleFrags.length >= 2) {
               const totBytes = sampleFrags.reduce((a, b) => a + b.bytes, 0);
               const totDur = sampleFrags.reduce((a, b) => a + b.dur, 0);
               const bps = (totBytes * 8) / totDur;
@@ -2707,33 +3000,197 @@
           activeHls.on(Hls.Events.FRAG_LOADED, onFragLoaded);
 
           activeHls.on(Hls.Events.ERROR, (event, data) => {
-            if (data.fatal) {
+            if (data && data.fatal) {
+              if (fallbackDirectUrl && fallbackDirectUrl !== hlsUrl) {
+                startHlsPreview(fallbackDirectUrl, '');
+                return;
+              }
               if (statusEl) {
-                statusEl.innerHTML = `<span style="color:#ef4444;">${t('preview_blocked')}</span>`;
+                statusEl.innerHTML = `<span style="color:#ef4444;">${t('preview_blocked')}（可点下方「在网页内播放」）</span>`;
               }
             }
           });
+        };
+
+        if (isHlsUrl && window.Hls && Hls.isSupported()) {
+          startHlsPreview(currentPreviewProxyUrl || item.url, currentPreviewProxyUrl ? item.url : '');
         } else {
-          previewVideo.src = item.url;
-          if (item.audioUrl) {
-            previewAudio.src = item.audioUrl;
-            previewAudio.currentTime = 0;
-            previewAudio.playbackRate = previewVideo.playbackRate || 1;
-            previewAudio.volume = previewVideo.volume;
-            previewAudio.muted = previewVideo.muted;
-            previewAudio.play().catch(() => {});
-            previewVideo.onplay = () => previewAudio.play().catch(() => {});
-            previewVideo.onpause = () => previewAudio.pause();
-            previewVideo.onseeking = () => { previewAudio.currentTime = previewVideo.currentTime; };
-            previewVideo.onratechange = () => { previewAudio.playbackRate = previewVideo.playbackRate; };
+          // 抖音优先尝试当前已捕捉到的直链（与已发布 v3.4 一致）及 H.264 兼容预览流，最后回退其他候选；其余站点优先本地代理流 + H.264 兼容流
+          const pUrls = Array.isArray(item.previewUrlList) ? item.previewUrlList : [];
+          const vUrls = Array.isArray(item.videoUrlList) ? item.videoUrlList : [];
+          const nonProxyRaw = isDyPreview
+            ? [item.url, ...pUrls, ...vUrls].filter(Boolean)
+            : [...pUrls, item.url, ...vUrls].filter(Boolean);
+          const sortedRemote = isDyPreview
+            ? Array.from(new Set(nonProxyRaw))
+            : Array.from(new Set(nonProxyRaw)).sort((a, b) => {
+                const cA = pUrls.includes(a) ? 0 : 1;
+                const cB = pUrls.includes(b) ? 0 : 1;
+                if (cA !== cB) return cA - cB;
+                const pA = /mcdn|mountaintoys\.cn|szbdyd\.com|:\d{4,5}\//i.test(a) ? 1 : 0;
+                const pB = /mcdn|mountaintoys\.cn|szbdyd\.com|:\d{4,5}\//i.test(b) ? 1 : 0;
+                return pA - pB;
+              });
+          const vList = Array.from(new Set((isDyPreview ? sortedRemote : [currentPreviewProxyUrl, ...sortedRemote]).filter(Boolean)));
+          const rawAList = [item.audioUrl, ...(Array.isArray(item.audioUrlList) ? item.audioUrlList : [])].filter(Boolean);
+          const sortedRemoteA = isDyPreview
+            ? Array.from(new Set(rawAList))
+            : Array.from(new Set(rawAList)).sort((a, b) => {
+                const pA = /mcdn|mountaintoys\.cn|szbdyd\.com|:\d{4,5}\//i.test(a) ? 1 : 0;
+                const pB = /mcdn|mountaintoys\.cn|szbdyd\.com|:\d{4,5}\//i.test(b) ? 1 : 0;
+                return pA - pB;
+              });
+          const aList = Array.from(new Set((isDyPreview ? sortedRemoteA : [currentPreviewAudioProxyUrl, ...sortedRemoteA]).filter(Boolean)));
+
+          let vIdx = 0;
+          let aIdx = 0;
+          let triedChunkFallback = false;
+          let triedProxyStreamFallback = false;
+          let triedTranscodeFallback = false;
+          let hasDualAudio = aList.length > 0;
+          if (hasDualAudio) {
+            const loadAudioCand = (idx) => {
+              aIdx = idx;
+              previewAudio.src = aList[idx];
+            };
+            previewAudio.onerror = () => {
+              if (aIdx + 1 < aList.length) loadAudioCand(aIdx + 1);
+            };
+            loadAudioCand(0);
+            previewVideo.onplay = () => {
+              try {
+                if (Math.abs(previewAudio.currentTime - previewVideo.currentTime) > 0.35) {
+                  previewAudio.currentTime = previewVideo.currentTime;
+                }
+                previewAudio.playbackRate = previewVideo.playbackRate || 1;
+                previewAudio.play().catch(() => {});
+              } catch (e) {}
+            };
+            previewVideo.onpause = () => { try { previewAudio.pause(); } catch (e) {} };
+            previewVideo.onwaiting = () => { try { previewAudio.pause(); } catch (e) {} };
+            previewVideo.onseeking = () => { try { previewAudio.currentTime = previewVideo.currentTime; } catch (e) {} };
+            previewVideo.onseeked = () => { try { previewAudio.currentTime = previewVideo.currentTime; } catch (e) {} };
+            previewVideo.onratechange = () => { try { previewAudio.playbackRate = previewVideo.playbackRate || 1; } catch (e) {} };
             previewVideo.onvolumechange = () => {
               previewAudio.volume = previewVideo.volume;
               previewAudio.muted = previewVideo.muted;
             };
           }
-          applyPreviewPlaybackUI();
-          previewVideo.play().catch(() => {});
-          if (statusEl) statusEl.textContent = item.audioUrl ? `▶ ${t('preview_dual_playing')}` : `▶ ${t('preview_playing')}`;
+
+          previewVideo.onloadedmetadata = () => {
+            const resText = (previewVideo.videoWidth && previewVideo.videoHeight)
+              ? `${previewVideo.videoWidth}x${previewVideo.videoHeight}`
+              : (item.resolution || '');
+            const durText = Number.isFinite(previewVideo.duration) && previewVideo.duration > 0
+              ? formatDurationLabel(previewVideo.duration)
+              : '';
+            if (statusEl) {
+              statusEl.innerHTML = `<span style="color:#22c55e;">● 就绪</span>${resText ? ` · ${resText}` : ''}${durText ? ` · ${durText}` : ''}${hasDualAudio ? ' · 双轨音画同步' : ''}`;
+            }
+          };
+
+          previewVideo.onplaying = () => {
+            if (hasDualAudio) {
+              try {
+                if (Math.abs(previewAudio.currentTime - previewVideo.currentTime) > 0.35) {
+                  previewAudio.currentTime = previewVideo.currentTime;
+                }
+                previewAudio.playbackRate = previewVideo.playbackRate || 1;
+                previewAudio.play().catch(() => {});
+              } catch (e) {}
+            }
+            if (statusEl) {
+              statusEl.innerHTML = hasDualAudio
+                ? `<span style="color:#22c55e;">▶ ${t('preview_dual_playing')}</span>`
+                : `<span style="color:#22c55e;">▶ ${t('preview_playing')}</span>`;
+            }
+          };
+
+          const loadVideoCand = (idx) => {
+            vIdx = idx;
+            const targetUrl = vList[idx];
+            if (/\.m3u8(\?|#|$)/i.test(targetUrl) && window.Hls && Hls.isSupported()) {
+              startHlsPreview(targetUrl);
+              return;
+            }
+            if (statusEl && idx > 0) {
+              statusEl.textContent = `主线路无法在弹窗解码，正切换备用线路 (${idx + 1}/${vList.length})…`;
+            }
+            previewVideo.src = targetUrl;
+            applyPreviewPlaybackUI();
+            previewVideo.play().catch(() => {});
+          };
+
+          const ensureProxyInfo = async () => {
+            if (!proxyInfo || !proxyInfo.playUrl) {
+              proxyInfo = await tryRegisterLocalPreviewProxy(item);
+              if (currentPreviewItem !== item) return null;
+              if (proxyInfo) {
+                currentPreviewProxyUrl = proxyInfo.playUrl || currentPreviewProxyUrl;
+                currentPreviewAudioProxyUrl = proxyInfo.audioPlayUrl || currentPreviewAudioProxyUrl;
+                currentPreviewTranscodeUrl = proxyInfo.transcodeUrl || '';
+              }
+            }
+            return proxyInfo;
+          };
+
+          previewVideo.onerror = async () => {
+            if (vIdx + 1 < vList.length) {
+              loadVideoCand(vIdx + 1);
+              return;
+            }
+            if (!triedChunkFallback) {
+              triedChunkFallback = true;
+              if (statusEl) statusEl.textContent = '直连通道受限，正在尝试扩展缓冲分块试看…';
+              const blobUrl = await tryFetchChunkBlobFallback(sortedRemote);
+              if (currentPreviewItem !== item) {
+                if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (e) {} }
+                return;
+              }
+              if (blobUrl) {
+                currentPreviewBlobUrl = blobUrl;
+                previewVideo.src = blobUrl;
+                applyPreviewPlaybackUI();
+                previewVideo.play().catch(() => {});
+                return;
+              }
+            }
+            if (!triedProxyStreamFallback) {
+              triedProxyStreamFallback = true;
+              const info = await ensureProxyInfo();
+              if (!info || currentPreviewItem !== item) return;
+              if (info.playUrl && !vList.includes(info.playUrl)) {
+                if (hasDualAudio && currentPreviewAudioProxyUrl) {
+                  previewAudio.src = currentPreviewAudioProxyUrl;
+                }
+                if (statusEl) statusEl.textContent = '浏览器直连受限，正切换本地防盗链代理通道预览…';
+                previewVideo.src = info.playUrl;
+                applyPreviewPlaybackUI();
+                previewVideo.play().catch(() => {});
+                return;
+              }
+            }
+            if (!triedTranscodeFallback) {
+              triedTranscodeFallback = true;
+              await ensureProxyInfo();
+              if (currentPreviewItem !== item) return;
+              if (currentPreviewTranscodeUrl) {
+                hasDualAudio = false;
+                try { previewAudio.pause(); previewAudio.removeAttribute('src'); } catch (e) {}
+                if (statusEl) statusEl.textContent = '直链编码不兼容 (如 HEVC/AV1)，正在由本地引擎实时转码推流预览…';
+                previewVideo.src = currentPreviewTranscodeUrl;
+                applyPreviewPlaybackUI();
+                previewVideo.play().catch(() => {});
+                return;
+              }
+            }
+            try { previewAudio.pause(); } catch (e) {}
+            if (statusEl) {
+              statusEl.innerHTML = `<span style="color:#ef4444;">❌ 弹窗预览失败（可能为 HEVC/AV1 编码或防盗链限制），请点下方「在网页内播放」或「改用原链直连」</span>`;
+            }
+          };
+
+          loadVideoCand(0);
         }
       }
     });
@@ -3017,17 +3474,29 @@
     const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
     previewModal.classList.add('hidden');
     currentPreviewItem = null;
+    currentPreviewProxyUrl = '';
+    currentPreviewAudioProxyUrl = '';
+    if (currentPreviewBlobUrl) {
+      try { URL.revokeObjectURL(currentPreviewBlobUrl); } catch (e) {}
+      currentPreviewBlobUrl = '';
+    }
     clearPreviewHeaders();
     if (activeHls) {
-      activeHls.destroy();
+      try { activeHls.destroy(); } catch (e) {}
       activeHls = null;
     }
-    previewVideo.pause();
-    previewVideo.removeAttribute('src');
-    previewVideo.load();
-    previewAudio.pause();
-    previewAudio.removeAttribute('src');
-    previewAudio.load();
+    previewVideo = resetPreviewMediaElement(previewVideo, true);
+    previewAudio = resetPreviewMediaElement(previewAudio, false);
+    try {
+      previewVideo.pause();
+      previewVideo.removeAttribute('src');
+      previewVideo.load();
+    } catch (e) {}
+    try {
+      previewAudio.pause();
+      previewAudio.removeAttribute('src');
+      previewAudio.load();
+    } catch (e) {}
     const statusEl = document.getElementById('previewStatus');
     if (statusEl) statusEl.textContent = t('preview_preparing');
   }
@@ -3249,6 +3718,12 @@
       currentSegSuspectedAds.forEach((idx) => currentSegExcludedSet.add(idx));
       syncSegmentRangeUI();
       showToast(`已标记剔除 ${currentSegExcludedSet.size} 个疑似广告分片`);
+    });
+    document.getElementById('btnSegExcludeAll')?.addEventListener('click', () => {
+      if (!currentSegList.length) return;
+      currentSegList.forEach((seg) => currentSegExcludedSet.add(seg.index));
+      syncSegmentRangeUI();
+      showToast('已全部取消勾选（可在列表单独恢复或点「恢复全部」）');
     });
     document.getElementById('btnSegRestoreAll')?.addEventListener('click', () => {
       currentSegExcludedSet.clear();

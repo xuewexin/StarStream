@@ -34,7 +34,8 @@ object LocalStreamProxy {
         val mediaType: String,
         val headers: Map<String, String>,
         val taskId: String = "",
-        val singleM3u8Override: String? = null
+        val singleM3u8Override: String? = null,
+        val backupUrls: List<String> = emptyList()
     )
 
     private val sources = ConcurrentHashMap<String, StreamSource>()
@@ -83,11 +84,12 @@ object LocalStreamProxy {
         url: String,
         mediaType: String,
         headers: Map<String, String>,
-        taskId: String = ""
+        taskId: String = "",
+        backupUrls: List<String> = emptyList()
     ): String {
         val port = ensureStarted()
         val token = UUID.randomUUID().toString().replace("-", "").take(12)
-        sources[token] = StreamSource(token, url, mediaType, HashMap(headers), taskId)
+        sources[token] = StreamSource(token, url, mediaType, HashMap(headers), taskId, null, backupUrls)
         val ext = when {
             mediaType == "m3u8" || url.lowercase().contains(".m3u8") -> ".m3u8"
             mediaType == "audio" -> ".m4a"
@@ -311,45 +313,64 @@ object LocalStreamProxy {
             }
         }
 
-        val reqB = Request.Builder().url(targetUrl)
+        val candidates = if (segIdx == null && src.backupUrls.isNotEmpty()) {
+            (listOf(targetUrl) + src.backupUrls).distinct()
+        } else {
+            listOf(targetUrl)
+        }
         val ua = src.headers["User-Agent"] ?: AppConfig.getUserAgentString()
-        reqB.header("User-Agent", ua)
-        src.headers.forEach { (k, v) ->
-            if (v.isNotBlank() && !k.equals("User-Agent", true)) reqB.header(k, v)
-        }
-        if (!rangeHeader.isNullOrBlank()) reqB.header("Range", rangeHeader)
-        if (method == "HEAD") reqB.head()
-
-        HttpClientProvider.getClient().newCall(reqB.build()).execute().use { resp ->
-            val code = resp.code
-            val statusMsg = if (code == 206) "Partial Content" else "OK"
-            val cType = resp.header("Content-Type") ?: if (segIdx != null) "video/mp2t" else "video/mp4"
-            val cLen = resp.header("Content-Length")
-            val cRange = resp.header("Content-Range")
-            val acceptRanges = resp.header("Accept-Ranges") ?: "bytes"
-
-            val h = StringBuilder("HTTP/1.1 $code $statusMsg\r\n")
-            h.append("Content-Type: $cType\r\n")
-            h.append("Accept-Ranges: $acceptRanges\r\n")
-            if (cLen != null) h.append("Content-Length: $cLen\r\n")
-            if (cRange != null) h.append("Content-Range: $cRange\r\n")
-            h.append("Access-Control-Allow-Origin: *\r\n")
-            h.append("Connection: close\r\n\r\n")
-            out.write(h.toString().toByteArray(Charsets.US_ASCII))
-
-            if (method != "HEAD") {
-                val body = resp.body ?: return
-                body.byteStream().use { stream ->
-                    val buf = ByteArray(32 * 1024)
-                    while (true) {
-                        val n = stream.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                    }
-                }
+        for ((cIdx, candUrl) in candidates.withIndex()) {
+            val reqB = Request.Builder().url(candUrl)
+            reqB.header("User-Agent", ua)
+            src.headers.forEach { (k, v) ->
+                if (v.isNotBlank() && !k.equals("User-Agent", true)) reqB.header(k, v)
             }
-            out.flush()
+            if (!rangeHeader.isNullOrBlank()) reqB.header("Range", rangeHeader)
+            if (method == "HEAD") reqB.head()
+
+            try {
+                HttpClientProvider.getClient().newCall(reqB.build()).execute().use { resp ->
+                    val code = resp.code
+                    if (!resp.isSuccessful && code != 206 && cIdx + 1 < candidates.size) {
+                        return@use
+                    }
+                    val statusMsg = if (code == 206) "Partial Content" else "OK"
+                    var cType = resp.header("Content-Type") ?: if (segIdx != null) "video/mp2t" else "video/mp4"
+                    if (cType.contains("octet-stream", ignoreCase = true) || cType.isBlank()) {
+                        cType = if (src.mediaType == "audio") "audio/mp4" else "video/mp4"
+                    }
+                    val cLen = resp.header("Content-Length")
+                    val cRange = resp.header("Content-Range")
+                    val acceptRanges = resp.header("Accept-Ranges") ?: "bytes"
+
+                    val h = StringBuilder("HTTP/1.1 $code $statusMsg\r\n")
+                    h.append("Content-Type: $cType\r\n")
+                    h.append("Accept-Ranges: $acceptRanges\r\n")
+                    if (cLen != null) h.append("Content-Length: $cLen\r\n")
+                    if (cRange != null) h.append("Content-Range: $cRange\r\n")
+                    h.append("Access-Control-Allow-Origin: *\r\n")
+                    h.append("Connection: close\r\n\r\n")
+                    out.write(h.toString().toByteArray(Charsets.US_ASCII))
+
+                    if (method != "HEAD") {
+                        val body = resp.body ?: return
+                        body.byteStream().use { stream ->
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    out.flush()
+                    return
+                }
+            } catch (_: Throwable) {
+                if (cIdx + 1 >= candidates.size) break
+            }
         }
+        sendSimpleError(out, 502, "Upstream Preview Failed")
     }
 
     private fun serveLocalFile(out: BufferedOutputStream, file: File, method: String, rangeHeader: String?) {
@@ -487,8 +508,9 @@ object LocalStreamProxy {
         url: String,
         mediaType: String,
         headers: Map<String, String>,
-        taskId: String = ""
+        taskId: String = "",
+        backupUrls: List<String> = emptyList()
     ): String = withContext(Dispatchers.IO) {
-        buildPreviewUrl(url, mediaType, headers, taskId)
+        buildPreviewUrl(url, mediaType, headers, taskId, backupUrls)
     }
 }

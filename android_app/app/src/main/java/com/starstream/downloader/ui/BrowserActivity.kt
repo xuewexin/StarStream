@@ -358,7 +358,7 @@ class BrowserActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         syncConfigFlags()
-        ThemeManager.applyTheme(this, findViewById(R.id.browser_main_root))
+        ThemeManager.applyTheme(this, findViewById(R.id.browser_drawer_layout))
         tabs.forEach { it.webView?.settings?.userAgentString = cachedUserAgent }
         if (currentTab().isStartPage) {
             renderStartPageHeaders()
@@ -1346,7 +1346,14 @@ class BrowserActivity : AppCompatActivity() {
 
     private fun isDouyinMediaUrl(url: String): Boolean {
         val low = url.lowercase()
-        return low.contains("douyinvod.com") || low.contains("bytevcloudvod.com") || low.contains("iesdouyin.com")
+        return low.contains("douyinvod.com") ||
+            low.contains("bytevcloudvod.com") ||
+            low.contains("bytevod.com") ||
+            low.contains("bytecdn.cn") ||
+            low.contains("zjcdn.com") ||
+            low.contains("amemv.com") ||
+            low.contains("dy.ixigua.com") ||
+            low.contains("iesdouyin.com")
     }
 
     private fun extractDouyinUrlKeys(url: String): List<String> {
@@ -1805,7 +1812,9 @@ class BrowserActivity : AppCompatActivity() {
         }
         if (ext == "ts" && "ts" !in customExts) return null
         if (path.endsWith("init.mp4") || path.endsWith("init.m4s")) return null
-        if (clean.contains("/bfs/") || clean.contains("bvc_preview") || clean.contains("sprite") || clean.contains("avatar") || Regex("thumb\\.(jpg|png|webp|gif)").containsMatchIn(clean)) {
+        if (clean.contains("/bfs/") || clean.contains("bvc_preview") || clean.contains("sprite") || clean.contains("avatar") ||
+            Regex("_qe\\d+(?:-\\d+)?-\\d+\\.m4s(\\?|#|$)", RegexOption.IGNORE_CASE).containsMatchIn(clean) ||
+            Regex("thumb\\.(jpg|png|webp|gif)").containsMatchIn(clean)) {
             return null
         }
 
@@ -1814,7 +1823,7 @@ class BrowserActivity : AppCompatActivity() {
         val videoExts = setOf("mp4", "flv", "webm", "mkv", "mov", "avi", "m4s", "ts", "rmvb", "m4v")
 
         if (hintType == "audio" ||
-            Regex("302\\d{2}\\.m4s|mime(?:_type)?=audio|/ies-music/|douyinstatic\\.com.*\\.(?:mp3|m4a|aac)", RegexOption.IGNORE_CASE).containsMatchIn(clean) ||
+            Regex("302\\d{2}\\.m4s|mime(?:_type)?(?:=|%3D)audio|(?:[?&]|^)itag=(?:139|140|141|249|250|251|599|600)(?:&|$)|/ies-music/|douyinstatic\\.com.*\\.(?:mp3|m4a|aac)", RegexOption.IGNORE_CASE).containsMatchIn(clean) ||
             (ext in audioExts && ext in customExts)
         ) {
             return "audio" to (ext.ifBlank { "m4a" })
@@ -1822,12 +1831,12 @@ class BrowserActivity : AppCompatActivity() {
         if ((ext in streamExts && ext in customExts) || clean.contains("/api/hls/")) {
             return "m3u8" to (ext.ifBlank { "m3u8" })
         }
-        if (Regex("(bilivideo\\.(com|cn)|hdslb\\.com|/upgcxcode/)", RegexOption.IGNORE_CASE).containsMatchIn(clean) &&
+        if (Regex("(bilivideo\\.(com|cn)|hdslb\\.com|mountaintoys\\.cn|szbdyd\\.com|/upgcxcode/)", RegexOption.IGNORE_CASE).containsMatchIn(clean) &&
             Regex("\\.(m4s|mp4|flv|m3u8)(\\?|#|$)|playurl", RegexOption.IGNORE_CASE).containsMatchIn(clean)
         ) {
             return "bili_dash" to (ext.ifBlank { "mp4" })
         }
-        if (Regex("(douyinvod\\.com|iesdouyin\\.com|bytevcloudvod\\.com|kwaicdn\\.com|xhscdn\\.com|googlevideo\\.com/videoplayback)", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+        if (Regex("(douyinvod\\.com|iesdouyin\\.com|bytevcloudvod\\.com|bytevod\\.com|bytecdn\\.cn|zjcdn\\.com|amemv\\.com|dy\\.ixigua\\.com|kwaicdn\\.com|xhscdn\\.com|googlevideo\\.com/videoplayback)", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
             return "video" to (ext.ifBlank { "mp4" })
         }
         if (ext.isNotEmpty() && ext in customExts) {
@@ -1845,6 +1854,20 @@ class BrowserActivity : AppCompatActivity() {
 
     private fun normalizeDedupKey(url: String): String {
         val noHash = url.substringBefore("#")
+        if (noHash.contains("googlevideo.com/videoplayback", ignoreCase = true)) {
+            return try {
+                val uri = android.net.Uri.parse(noHash)
+                val volatile = setOf("range", "rn", "rbuf", "cpn", "alr", "ump", "sabr", "rqh")
+                val kept = uri.queryParameterNames
+                    .filter { qn -> qn.lowercase() !in volatile }
+                    .sorted()
+                    .mapNotNull { k -> uri.getQueryParameter(k)?.let { v -> "$k=$v" } }
+                val base = "${uri.scheme ?: "https"}://${uri.host?.lowercase() ?: ""}${uri.path ?: ""}"
+                if (kept.isNotEmpty()) "$base?${kept.joinToString("&")}" else base
+            } catch (_: Exception) {
+                noHash.substringBefore("?")
+            }
+        }
         val path = noHash.substringBefore("?")
         return if (path.endsWith(".m4s") || path.endsWith(".mp4") || path.endsWith(".m3u8")) path else noHash
     }
@@ -1898,7 +1921,7 @@ class BrowserActivity : AppCompatActivity() {
         }
 
         val lower = url.lowercase()
-        val isBili = lower.contains("bilivideo") || lower.contains("hdslb.com")
+        val isBili = lower.contains("bilivideo") || lower.contains("hdslb.com") || lower.contains("/upgcxcode/") || lower.contains("mountaintoys.cn") || lower.contains("szbdyd.com")
         val isAudio = mType == "audio"
 
         val headers = mutableMapOf<String, String>()
@@ -1938,7 +1961,7 @@ class BrowserActivity : AppCompatActivity() {
                 )
                 if (samePage && isVideoTarget && dyMatch && (v.audioUrl.isBlank() || (!isDyUrl && isCompatAac))) {
                     v.audioUrl = url
-                    val vIsBili = v.url.lowercase().contains("bilivideo") || v.url.lowercase().contains("hdslb.com") || v.mediaType == "bili_dash"
+                    val vIsBili = v.url.lowercase().contains("bilivideo") || v.url.lowercase().contains("hdslb.com") || v.url.lowercase().contains("/upgcxcode/") || v.url.lowercase().contains("mountaintoys.cn") || v.mediaType == "bili_dash"
                     v.mediaType = if (vIsBili) "bili_dash" else "dual_dash"
                     val muxTag = if (isDyUrl) "[抖音音画合一] " else "[音画合一] "
                     if (!v.title.contains("音画合一")) {
@@ -2103,7 +2126,10 @@ class BrowserActivity : AppCompatActivity() {
         } else {
             tab.sniffedList.toMutableList()
         }
+        val pal = ThemeManager.current()
         lateinit var sniffAdapter: SniffedAdapter
+        lateinit var btnBatchDl: Button
+        val enableBatch = sortedSniffed.size > 1
         sniffAdapter = SniffedAdapter(
             sortedSniffed,
             onInspect = { item ->
@@ -2147,8 +2173,50 @@ class BrowserActivity : AppCompatActivity() {
                     else "已开始分片下载（停留在当前页面）: ${cfg.resolvedTitle}"
                     Toast.makeText(this@BrowserActivity, msg, Toast.LENGTH_SHORT).show()
                 }
+            },
+            showSelectionBoxes = enableBatch,
+            onSelectionChanged = { cnt ->
+                if (enableBatch) {
+                    btnBatchDl.text = "批量下载选中 ($cnt)"
+                    btnBatchDl.isEnabled = cnt > 0
+                }
             }
         )
+
+        if (enableBatch) {
+            val batchBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, 14)
+            }
+            batchBar.addView(Button(this).apply {
+                text = "全选"
+                ThemeManager.styleCompactButton(this, pal.bgInput, pal.textPrimary, pal.border, 8f, 11.5f, 10f, 6f, 34f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = 8 }
+                setOnClickListener { sniffAdapter.selectAll() }
+            })
+            batchBar.addView(Button(this).apply {
+                text = "全不选"
+                ThemeManager.styleCompactButton(this, pal.bgInput, pal.textSecondary, pal.border, 8f, 11.5f, 10f, 6f, 34f)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = 8 }
+                setOnClickListener { sniffAdapter.deselectAll() }
+            })
+            btnBatchDl = Button(this).apply {
+                text = "批量下载选中 (0)"
+                isEnabled = false
+                ThemeManager.styleCompactButton(this, pal.accent, ThemeManager.contrastOn(pal.accent), pal.accent, 8f, 11.5f, 12f, 6f, 34f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    val chosen = sortedSniffed.filter { sniffAdapter.selectedUrls.contains(it.url) }
+                    if (chosen.isEmpty()) return@setOnClickListener
+                    chosen.forEach { TaskManager.addFromSniffed(this@BrowserActivity, it) }
+                    Toast.makeText(this@BrowserActivity, "已批量加入下载队列 (${chosen.size} 项)", Toast.LENGTH_SHORT).show()
+                    dlg.dismiss()
+                }
+            }
+            batchBar.addView(btnBatchDl)
+            root.addView(batchBar)
+        }
 
         val rv = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@BrowserActivity)
@@ -2161,23 +2229,25 @@ class BrowserActivity : AppCompatActivity() {
 
     private fun showMediaDetailDialog(item: SniffedMedia, onMetadataUpdated: () -> Unit) {
         val box = LinearLayout(this).apply {
+            val p = ThemeManager.current()
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(getColor(R.color.bg_panel))
+            setBackgroundColor(p.bgPanel)
             setPadding(44, 34, 44, 24)
         }
+        val pal = ThemeManager.current()
 
         val etTitle = EditText(this).apply {
             setText(item.title)
             hint = "输入或修改保存标题..."
-            setTextColor(getColor(R.color.text_primary))
-            setHintTextColor(getColor(R.color.text_muted))
-            setBackgroundResource(R.drawable.bg_input)
+            setTextColor(pal.textPrimary)
+            setHintTextColor(pal.textMuted)
+            background = ThemeManager.makeRoundedBg(pal.bgInput, 8f, pal.border, 1f, this@BrowserActivity)
             setPadding(24, 18, 24, 18)
             textSize = 13.5f
         }
         box.addView(TextView(this).apply {
             text = "媒体标题 (可直接编辑或在下方切换网页候选标题)："
-            setTextColor(getColor(R.color.accent_cyan))
+            setTextColor(pal.accent)
             textSize = 11.5f
             setPadding(0, 0, 0, 8)
         })
@@ -2190,7 +2260,8 @@ class BrowserActivity : AppCompatActivity() {
         if (candList.size > 1) {
             val labels = candList.mapIndexed { idx, c -> if (idx == 0) "★ 当前/推荐: $c" else "备选 $idx: $c" }
             val spinner = Spinner(this).apply {
-                adapter = ArrayAdapter(this@BrowserActivity, android.R.layout.simple_spinner_dropdown_item, labels)
+                adapter = ThemeManager.makeThemedSpinnerAdapter(this@BrowserActivity, labels, pal)
+                background = ThemeManager.makeRoundedBg(pal.bgInput, 8f, pal.border, 1f, this@BrowserActivity)
                 var initSkipped = false
                 onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                     override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
@@ -2223,10 +2294,10 @@ class BrowserActivity : AppCompatActivity() {
         }
 
         val tvInfo = TextView(this).apply {
-            setTextColor(getColor(R.color.text_secondary))
+            setTextColor(pal.textSecondary)
             textSize = 13f
             setLineSpacing(8f, 1.15f)
-            setBackgroundResource(R.drawable.bg_card)
+            background = ThemeManager.makeRoundedBg(pal.bgCard, 12f, pal.border, 1f, this@BrowserActivity)
             setPadding(28, 24, 28, 24)
         }
 
@@ -2256,13 +2327,7 @@ class BrowserActivity : AppCompatActivity() {
         if (item.mediaType == "m3u8" || item.url.lowercase().contains(".m3u8")) {
             val btnSeg = Button(this).apply {
                 text = "分片下载 / 指定区间合成转码 MP4"
-                setBackgroundResource(R.drawable.bg_input)
-                setTextColor(getColor(R.color.accent_purple))
-                textSize = 12.5f
-                isAllCaps = false
-                includeFontPadding = false
-                minHeight = ThemeManager.dp(this@BrowserActivity, 40f)
-                setPadding(ThemeManager.dp(this@BrowserActivity, 12f), ThemeManager.dp(this@BrowserActivity, 9f), ThemeManager.dp(this@BrowserActivity, 12f), ThemeManager.dp(this@BrowserActivity, 9f))
+                ThemeManager.styleCompactButton(this, pal.bgInput, pal.accent, pal.border, 8f, 12.5f, 12f, 9f, 40f)
             }
             box.addView(btnSeg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = 14
@@ -2302,13 +2367,7 @@ class BrowserActivity : AppCompatActivity() {
 
         val btnSavePref = Button(this).apply {
             text = "记住为该网站偏好 (正确片名 + 视频位置)"
-            setBackgroundResource(R.drawable.bg_input)
-            setTextColor(getColor(R.color.accent_cyan))
-            textSize = 12f
-            isAllCaps = false
-            includeFontPadding = false
-            minHeight = ThemeManager.dp(this@BrowserActivity, 40f)
-            setPadding(ThemeManager.dp(this@BrowserActivity, 12f), ThemeManager.dp(this@BrowserActivity, 9f), ThemeManager.dp(this@BrowserActivity, 12f), ThemeManager.dp(this@BrowserActivity, 9f))
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.accent, pal.border, 8f, 12f, 12f, 9f, 40f)
             setOnClickListener {
                 val edited = etTitle.text.toString().trim().ifBlank { item.title }
                 val targetPage = item.pageUrl.ifBlank { currentTab().currentUrl }
@@ -2390,13 +2449,50 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun launchExternalPreview(item: SniffedMedia) {
+        val isDy = isDouyinMediaUrl(item.url) ||
+            item.pageUrl.contains("douyin.com", ignoreCase = true) ||
+            item.pageUrl.contains("iesdouyin.com", ignoreCase = true)
+        if (isDy && item.url.startsWith("http", ignoreCase = true)) {
+            val siblingDy = currentTab().sniffedList
+                .filter { it.mediaType == item.mediaType && it.url != item.url && (item.pageUrl.isBlank() || it.pageUrl == item.pageUrl) }
+                .map { it.url }
+            val allDy = (listOf(item.url) + siblingDy).filter { it.isNotBlank() }.distinct()
+            val directDyUrl = allDy.firstOrNull { u ->
+                val l = u.lowercase()
+                !l.contains("-prime.") && !Regex("(?:^|[?&])(?:signature|tk|is_ssr)=", RegexOption.IGNORE_CASE).containsMatchIn(l)
+            } ?: item.url
+            try {
+                val mime = if (item.mediaType == "audio") "audio/*" else "video/*"
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(android.net.Uri.parse(directDyUrl), mime)
+                }
+                startActivity(Intent.createChooser(intent, "选择外部播放器直链在线预览"))
+            } catch (_: Throwable) {
+                startActivity(
+                    Intent(this@BrowserActivity, PlayerActivity::class.java)
+                        .putExtra("play_url", directDyUrl)
+                        .putExtra("title", item.title)
+                )
+            }
+            return
+        }
         Toast.makeText(this, "正在建立本地防盗链代理通道...", Toast.LENGTH_SHORT).show()
         scope.launch {
+            val siblingUrls = currentTab().sniffedList
+                .filter { it.mediaType == item.mediaType && it.url != item.url && (item.pageUrl.isBlank() || it.pageUrl == item.pageUrl) }
+                .map { it.url }
+            val allCands = (listOf(item.url) + siblingUrls).filter { it.isNotBlank() }.distinct()
+            val primaryUrl = allCands.firstOrNull { u ->
+                val l = u.lowercase()
+                !l.contains("mountaintoys.cn") && !l.contains("szbdyd.com")
+            } ?: item.url
+            val backups = allCands.filter { it != primaryUrl }
             val proxyUrl = LocalStreamProxy.openExternalPreview(
                 this@BrowserActivity,
-                item.url,
+                primaryUrl,
                 item.mediaType,
-                item.headers
+                item.headers,
+                backupUrls = backups
             )
             if (isFinishing) return@launch
             try {
@@ -2535,6 +2631,112 @@ class BrowserActivity : AppCompatActivity() {
             dlBtn.text = "一键爬取选中 ($cnt 集)"
             dlBtn.isEnabled = cnt > 0
         }
+
+        val palSeries = ThemeManager.current()
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 12)
+        }
+        val updateSerUi = {
+            adapter.notifyDataSetChanged()
+            val cnt = series.episodes.count { it.selected }
+            dlBtn.text = "一键爬取选中 ($cnt 集)"
+            dlBtn.isEnabled = cnt > 0
+        }
+        quickRow.addView(Button(this).apply {
+            text = "全选"
+            ThemeManager.styleCompactButton(this, palSeries.bgInput, palSeries.textPrimary, palSeries.border, 8f, 11.5f, 10f, 6f, 34f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 6 }
+            setOnClickListener {
+                series.episodes.forEach { it.selected = true }
+                updateSerUi()
+            }
+        })
+        quickRow.addView(Button(this).apply {
+            text = "全不选"
+            ThemeManager.styleCompactButton(this, palSeries.bgInput, palSeries.textSecondary, palSeries.border, 8f, 11.5f, 10f, 6f, 34f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 6 }
+            setOnClickListener {
+                series.episodes.forEach { it.selected = false }
+                updateSerUi()
+            }
+        })
+        val openRangePicker = { autoDlAfter: Boolean ->
+            val palD = ThemeManager.current()
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(36, 20, 36, 12)
+            }
+            val etStart = EditText(this).apply {
+                hint = "起始集"
+                setText("1")
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                gravity = Gravity.CENTER
+                setTextColor(palD.textPrimary)
+                setHintTextColor(palD.textMuted)
+                background = ThemeManager.makeRoundedBg(palD.bgInput, 8f, palD.border, 1f, this@BrowserActivity)
+                setPadding(16, 14, 16, 14)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val tvDash = TextView(this).apply {
+                text = "  ~  "
+                textSize = 15f
+                setTextColor(palD.textPrimary)
+            }
+            val etEnd = EditText(this).apply {
+                hint = "结束集"
+                setText(series.episodes.size.toString())
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                gravity = Gravity.CENTER
+                setTextColor(palD.textPrimary)
+                setHintTextColor(palD.textMuted)
+                background = ThemeManager.makeRoundedBg(palD.bgInput, 8f, palD.border, 1f, this@BrowserActivity)
+                setPadding(16, 14, 16, 14)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(etStart)
+            row.addView(tvDash)
+            row.addView(etEnd)
+            ThemeManager.dialogBuilder(this)
+                .setTitle(if (autoDlAfter) "区间下载 (共 ${series.episodes.size} 集)" else "区间选择集数 (共 ${series.episodes.size} 集)")
+                .setView(row)
+                .setPositiveButton(if (autoDlAfter) "立即区间下载" else "确定选中") { _, _ ->
+                    val n = series.episodes.size
+                    val sNum = (etStart.text.toString().toIntOrNull() ?: 1).coerceIn(1, n)
+                    val eNum = (etEnd.text.toString().toIntOrNull() ?: n).coerceIn(sNum, n)
+                    series.episodes.forEachIndexed { idx, ep ->
+                        val epNo = idx + 1
+                        ep.selected = epNo in sNum..eNum
+                    }
+                    updateSerUi()
+                    if (autoDlAfter) {
+                        val chosen = series.episodes.filter { it.selected }
+                        if (chosen.isNotEmpty()) {
+                            VideoParser.submitSeriesDownloads(this@BrowserActivity, chosen, series.seriesTitle, true, true, extraHeaders) { msg ->
+                                if (!isFinishing) Toast.makeText(this@BrowserActivity, msg, Toast.LENGTH_SHORT).show()
+                            }
+                            dlg.dismiss()
+                        }
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+        quickRow.addView(Button(this).apply {
+            text = "区间选择"
+            ThemeManager.styleCompactButton(this, palSeries.bgInput, palSeries.accent, palSeries.border, 8f, 11.5f, 8f, 6f, 34f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply { marginEnd = 6 }
+            setOnClickListener { openRangePicker(false) }
+        })
+        quickRow.addView(Button(this).apply {
+            text = "区间下载"
+            ThemeManager.styleCompactButton(this, palSeries.accent, ThemeManager.contrastOn(palSeries.accent), palSeries.accent, 8f, 11.5f, 8f, 6f, 34f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f)
+            setOnClickListener { openRangePicker(true) }
+        })
+        root.addView(quickRow)
 
         val rv = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@BrowserActivity)

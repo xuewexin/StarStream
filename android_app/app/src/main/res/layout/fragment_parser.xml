@@ -109,7 +109,7 @@
         android:textStyle="bold"
         android:visibility="gone" />
 
-    <!-- 单集提取结果卡片 -->
+    <!-- 解析结果统一卡片（单资源与合集/图集列表合并展示） -->
     <LinearLayout
         android:id="@+id/card_single_result"
         android:layout_width="match_parent"
@@ -150,104 +150,138 @@
             android:textColor="@color/accent_green"
             android:textSize="11.5sp" />
 
-        <Button
-            android:id="@+id/btn_download_single"
-            android:layout_width="match_parent"
-            android:layout_height="38dp"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/bg_btn_primary"
-            android:text="立即下载到手机"
-            android:textColor="#FFFFFF"
-            android:textSize="13sp"
-            android:textStyle="bold" />
-
-        <Button
-            android:id="@+id/btn_download_segments"
-            android:layout_width="match_parent"
-            android:layout_height="36dp"
-            android:layout_marginTop="8dp"
-            android:background="@drawable/bg_input"
-            android:text="M3U8 分片下载 / 指定区间合成 MP4"
-            android:textColor="@color/accent_cyan"
-            android:textSize="12.5sp"
-            android:visibility="gone" />
-    </LinearLayout>
-
-    <!-- 同系列选集列表卡片 -->
-    <LinearLayout
-        android:id="@+id/card_series_result"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_marginTop="10dp"
-        android:layout_weight="1"
-        android:background="@drawable/bg_card"
-        android:orientation="vertical"
-        android:padding="12dp"
-        android:visibility="gone">
-
         <LinearLayout
+            android:id="@+id/layout_single_actions"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:orientation="vertical">
 
-            <ImageView
-                android:layout_width="16dp"
-                android:layout_height="16dp"
-                android:layout_marginEnd="6dp"
-                android:contentDescription="合集"
-                android:src="@drawable/ic_series"
-                app:tint="@color/accent_cyan" />
-
-            <TextView
-                android:id="@+id/tv_series_title"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:text="同系列合集"
-                android:textColor="@color/accent_cyan"
+            <Button
+                android:id="@+id/btn_download_single"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_btn_primary"
+                android:text="立即下载到手机"
+                android:textColor="#FFFFFF"
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
             <Button
-                android:id="@+id/btn_ser_all"
-                android:layout_width="56dp"
-                android:layout_height="28dp"
+                android:id="@+id/btn_download_segments"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginTop="8dp"
                 android:background="@drawable/bg_input"
-                android:padding="0dp"
-                android:text="全选"
-                android:textColor="@color/text_secondary"
-                android:textSize="11sp" />
-
-            <Button
-                android:id="@+id/btn_ser_none"
-                android:layout_width="56dp"
-                android:layout_height="28dp"
-                android:layout_marginStart="6dp"
-                android:background="@drawable/bg_input"
-                android:padding="0dp"
-                android:text="反选"
-                android:textColor="@color/text_secondary"
-                android:textSize="11sp" />
+                android:text="M3U8 分片下载 / 指定区间合成 MP4"
+                android:textColor="@color/accent_cyan"
+                android:textSize="12.5sp"
+                android:visibility="gone" />
         </LinearLayout>
 
-        <androidx.recyclerview.widget.RecyclerView
-            android:id="@+id/rv_series_episodes"
+        <View
+            android:id="@+id/divider_series_section"
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginVertical="10dp"
+            android:background="@color/bg_input"
+            android:visibility="gone" />
+
+        <!-- 同系列/图集批量选集区块（合并在同一结果卡片内） -->
+        <LinearLayout
+            android:id="@+id/card_series_result"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_marginVertical="8dp"
-            android:layout_weight="1" />
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:visibility="gone">
 
-        <Button
-            android:id="@+id/btn_download_series"
-            android:layout_width="match_parent"
-            android:layout_height="40dp"
-            android:background="@drawable/bg_pill_series"
-            android:text="一键爬取选中剧集"
-            android:textColor="#FFFFFF"
-            android:textSize="13sp"
-            android:textStyle="bold" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <ImageView
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:layout_marginEnd="6dp"
+                    android:contentDescription="合集"
+                    android:src="@drawable/ic_series"
+                    app:tint="@color/accent_cyan" />
+
+                <TextView
+                    android:id="@+id/tv_series_title"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="同系列合集"
+                    android:textColor="@color/accent_cyan"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btn_ser_all"
+                    android:layout_width="44dp"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_input"
+                    android:padding="0dp"
+                    android:text="全选"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btn_ser_none"
+                    android:layout_width="50dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="4dp"
+                    android:background="@drawable/bg_input"
+                    android:padding="0dp"
+                    android:text="全不选"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btn_ser_range"
+                    android:layout_width="60dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="4dp"
+                    android:background="@drawable/bg_input"
+                    android:padding="0dp"
+                    android:text="区间选择"
+                    android:textColor="@color/accent_cyan"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btn_ser_range_dl"
+                    android:layout_width="60dp"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="4dp"
+                    android:background="@drawable/bg_btn_primary"
+                    android:padding="0dp"
+                    android:text="区间下载"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/rv_series_episodes"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_marginVertical="8dp"
+                android:layout_weight="1" />
+
+            <Button
+                android:id="@+id/btn_download_series"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:background="@drawable/bg_pill_series"
+                android:text="一键爬取选中剧集"
+                android:textColor="#FFFFFF"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
     </LinearLayout>
 </LinearLayout>

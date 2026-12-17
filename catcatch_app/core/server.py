@@ -12,7 +12,10 @@ import glob
 import hashlib
 import zipfile
 import io
+import base64
+import uuid
 import shutil
+import subprocess
 import threading
 import socketserver
 import requests
@@ -84,6 +87,10 @@ def clear_access_abnormality(domain_or_task_id=""):
             for k, v in list(ABNORMAL_ACCESS_REPORTS.items()):
                 if v.get("task_id") == domain_or_task_id or v.get("domain") == domain_or_task_id:
                     del ABNORMAL_ACCESS_REPORTS[k]
+
+_PREVIEW_SOURCES = {}
+_PREVIEW_LOCK = threading.Lock()
+
 
 def get_active_abnormal_reports():
     with _TOKEN_LOCK:
@@ -348,8 +355,9 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
 
     def _send_cors_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS, PUT, DELETE")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, Range")
+        self.send_header("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type")
 
     def _send_json_response(self, code, data):
         self.send_response(code)
@@ -366,6 +374,28 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(html_text.encode("utf-8"))
 
     def do_OPTIONS(self):
+        self.send_response(200)
+        self._send_cors_headers()
+        self.end_headers()
+
+    def do_HEAD(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/api/preview/stream/"):
+            tok = path.split("/api/preview/stream/", 1)[1].split(".")[0].strip("/")
+            self._handle_preview_stream(tok, is_audio=False, head_only=True)
+            return
+        elif path.startswith("/api/preview/audio/"):
+            tok = path.split("/api/preview/audio/", 1)[1].split(".")[0].strip("/")
+            self._handle_preview_stream(tok, is_audio=True, head_only=True)
+            return
+        elif path.startswith("/api/preview/transcode/"):
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "none")
+            self.end_headers()
+            return
         self.send_response(200)
         self._send_cors_headers()
         self.end_headers()
@@ -507,6 +537,28 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/update/pc/latest.zip":
             self._serve_pc_latest_zip()
+            return
+
+        elif path.startswith("/api/preview/stream/"):
+            tok = path.split("/api/preview/stream/", 1)[1].split(".")[0].strip("/")
+            self._handle_preview_stream(tok, is_audio=False, head_only=False)
+            return
+
+        elif path.startswith("/api/preview/audio/"):
+            tok = path.split("/api/preview/audio/", 1)[1].split(".")[0].strip("/")
+            self._handle_preview_stream(tok, is_audio=True, head_only=False)
+            return
+
+        elif path.startswith("/api/preview/transcode/"):
+            tok = path.split("/api/preview/transcode/", 1)[1].split(".")[0].strip("/")
+            self._handle_preview_transcode(tok)
+            return
+
+        elif path == "/api/preview/seg":
+            qs_p = parse_qs(parsed.query)
+            tok = (qs_p.get("t", [""])[0] or "").strip()
+            enc_u = (qs_p.get("u", [""])[0] or "").strip()
+            self._handle_preview_segment(tok, enc_u)
             return
 
         self._send_json_response(404, {"error": "Not Found"})
@@ -956,6 +1008,18 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/fragments/merge":
             self._handle_fragment_folder_merge(data)
+            return
+
+        elif path == "/api/preview/register":
+            self._handle_preview_register(data)
+            return
+
+        elif path == "/api/danmaku/crawl":
+            self._handle_danmaku_crawl(data)
+            return
+
+        elif path == "/api/danmaku/merge":
+            self._handle_danmaku_merge(data)
             return
 
         self._send_json_response(404, {"error": "Not Found"})
@@ -1537,6 +1601,9 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             "auto_merge": not segments_only,
             "merge_scope": (item.get("mergeScope") or item.get("merge_scope") or "with_existing").strip(),
             "target_folder": target_folder,
+            "danmaku_merge_mode": str(item.get("danmakuMergeMode") or item.get("danmaku_merge_mode") or "").strip(),
+            "danmaku_source": str(item.get("danmakuSource") or item.get("danmaku_source") or page_url or ref_url or url).strip(),
+            "danmaku_cid": int(item.get("danmakuCid") or item.get("danmaku_cid") or 0),
             "aweme_id": str(item.get("awemeId") or item.get("aweme_id") or "").strip(),
             "video_url_list": [str(u).strip() for u in (item.get("videoUrlList") or item.get("video_url_list") or []) if isinstance(u, str) and u.strip()][:12],
             "audio_url_list": [str(u).strip() for u in (item.get("audioUrlList") or item.get("audio_url_list") or []) if isinstance(u, str) and u.strip()][:12],
@@ -1571,6 +1638,490 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         auto_start = bool(item.get("auto_start")) if "auto_start" in item else bool(config.get("auto_start_tasks", True))
         task_id = task_manager.add_task(task_info, auto_start=auto_start)
         return task_id
+
+    def _handle_danmaku_crawl(self, data):
+        """爬取指定视频网址/CID 的弹幕，保存 ASS+XML，或可选直接烧录/封装到已有视频文件"""
+        from .danmaku_engine import (
+            crawl_danmaku_auto, save_danmaku_xml, convert_danmaku_to_ass, merge_danmaku_with_video
+        )
+        src = str(data.get("url") or data.get("pageUrl") or data.get("source") or "").strip()
+        cid = int(data.get("cid") or 0)
+        title = clean_filename(str(data.get("title") or "danmaku").strip() or "danmaku")
+        save_dir = str(data.get("saveDir") or data.get("save_dir") or config.get("save_dir")).strip()
+        video_path = str(data.get("videoPath") or data.get("video_path") or "").strip()
+        merge_mode = str(data.get("mergeMode") or data.get("merge_mode") or "none").strip().lower()
+        fmt = str(data.get("format") or "ass").strip().lower()
+        if not src and cid <= 0:
+            self._send_json_response(400, {"success": False, "error": "缺少视频链接或 CID"})
+            return
+        try:
+            os.makedirs(save_dir, exist_ok=True)
+            items, meta = crawl_danmaku_auto(src, cid=cid, headers=dict(data.get("headers") or {}))
+            if not items:
+                self._send_json_response(404, {"success": False, "error": "未获取到任何弹幕数据"})
+                return
+            meta_title = clean_filename(str(meta.get("title") or title)) or title
+            base_path = os.path.join(save_dir, meta_title)
+            xml_path = save_danmaku_xml(items, f"{base_path}.xml")
+            ass_path = convert_danmaku_to_ass(items, f"{base_path}.ass")
+            merged_path = ""
+            if video_path and os.path.isfile(video_path) and merge_mode in ("burn", "soft"):
+                merged_path = merge_danmaku_with_video(
+                    video_path, ass_path, mode=merge_mode,
+                    ffmpeg_path=config.get("ffmpeg_path") or None
+                )
+            self._send_json_response(200, {
+                "success": True,
+                "count": len(items),
+                "title": meta_title,
+                "cid": meta.get("cid", 0),
+                "xml_path": xml_path,
+                "ass_path": ass_path,
+                "merged_path": merged_path,
+                "preferred_file": xml_path if fmt == "xml" else ass_path,
+                "message": f"成功爬取 {len(items)} 条弹幕"
+            })
+        except Exception as e:
+            self._send_json_response(500, {"success": False, "error": str(e)})
+
+    def _handle_danmaku_merge(self, data):
+        """将现有弹幕文件 (.ass/.xml/.json) 与本地视频合并 (硬压 MP4 或 无损封装 MKV)"""
+        from .danmaku_engine import merge_danmaku_with_video
+        video_path = str(data.get("videoPath") or data.get("video_path") or "").strip()
+        danmaku_path = str(data.get("danmakuPath") or data.get("danmaku_path") or "").strip()
+        output_path = str(data.get("outputPath") or data.get("output_path") or "").strip() or None
+        mode = str(data.get("mode") or data.get("mergeMode") or "burn").strip().lower()
+        if not video_path or not os.path.isfile(video_path):
+            self._send_json_response(400, {"success": False, "error": "视频文件不存在"})
+            return
+        if not danmaku_path or not os.path.isfile(danmaku_path):
+            self._send_json_response(400, {"success": False, "error": "弹幕文件不存在"})
+            return
+        try:
+            out = merge_danmaku_with_video(
+                video_path, danmaku_path, output_path=output_path,
+                mode=mode if mode in ("burn", "soft") else "burn",
+                ffmpeg_path=config.get("ffmpeg_path") or None
+            )
+            self._send_json_response(200, {"success": True, "output_path": out, "message": f"弹幕合并完成: {os.path.basename(out)}"})
+        except Exception as e:
+            self._send_json_response(500, {"success": False, "error": str(e)})
+
+    def _build_preview_requests_session(self, target_url, hdrs):
+        from .config import should_bypass_proxy, get_temp_segments_dir  # noqa: F401
+        sess = requests.Session()
+        try:
+            _h = (urlparse(str(target_url or "")).hostname or "").lower()
+            _is_loopback = _h in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or _h.startswith("127.")
+        except Exception:
+            _is_loopback = False
+        if _is_loopback or should_bypass_proxy(target_url):
+            sess.trust_env = False
+        else:
+            eff_p = _get_cached_effective_proxy()
+            if eff_p and eff_p not in ("direct", "none", "auto"):
+                sess.proxies = {"http": eff_p, "https": eff_p}
+        clean_h = {k: str(v) for k, v in (hdrs or {}).items() if v}
+        if clean_h:
+            sess.headers.update(clean_h)
+        return sess
+
+    def _handle_preview_register(self, data):
+        url = str(data.get("url") or "").strip()
+        if not url:
+            self._send_json_response(400, {"success": False, "error": "缺少预览地址"})
+            return
+        preview_list = [str(u).strip() for u in (data.get("previewUrlList") or []) if str(u or "").strip()]
+        video_list = [str(u).strip() for u in ((data.get("videoUrlList") or []) + (data.get("backupUrls") or [])) if str(u or "").strip()]
+        audio_url = str(data.get("audioUrl") or "").strip()
+        audio_list = [str(u).strip() for u in (data.get("audioUrlList") or []) if str(u or "").strip()]
+
+        def _is_pcdn(u):
+            low = u.lower()
+            return ("mcdn" in low or "mountaintoys.cn" in low or "szbdyd.com" in low or re.search(r":\d{4,5}/", low) is not None)
+
+        all_v = []
+        for cand in preview_list + [url] + video_list:
+            if cand and cand not in all_v:
+                all_v.append(cand)
+        all_v.sort(key=lambda u: (0 if u in preview_list else 1, 1 if _is_pcdn(u) else 0))
+
+        all_a = []
+        for cand in ([audio_url] if audio_url else []) + audio_list:
+            if cand and cand not in all_a:
+                all_a.append(cand)
+        all_a.sort(key=lambda u: 1 if _is_pcdn(u) else 0)
+
+        hdrs = dict(data.get("headers") or {})
+        ref = str(data.get("referer") or data.get("pageUrl") or hdrs.get("Referer") or "").strip()
+        ua = str(data.get("userAgent") or hdrs.get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36").strip()
+        ck = str(data.get("cookie") or hdrs.get("Cookie") or "").strip()
+        low_u = (all_v[0] if all_v else url).lower()
+        is_dy_cdn = any(k in low_u for k in ("douyinvod", "bytevcloudvod", "bytevod", "bytecdn", "zjcdn", "amemv", "iesdouyin"))
+        if not ref:
+            if any(k in low_u for k in ("bilivideo", "mountaintoys", "szbdyd", "hdslb", "/upgcxcode/")):
+                ref = "https://www.bilibili.com/"
+            elif is_dy_cdn:
+                ref = "https://www.douyin.com/"
+            elif "googlevideo.com" in low_u:
+                ref = "https://www.youtube.com/"
+        if ref:
+            hdrs["Referer"] = ref
+            if not is_dy_cdn:
+                try:
+                    rp = urlparse(ref)
+                    if rp.scheme and rp.netloc:
+                        hdrs["Origin"] = f"{rp.scheme}://{rp.netloc}"
+                except Exception:
+                    pass
+            else:
+                hdrs.pop("Origin", None)
+        if ua:
+            hdrs["User-Agent"] = ua
+        if ck and not is_dy_cdn:
+            hdrs["Cookie"] = ck
+        elif is_dy_cdn:
+            hdrs.pop("Cookie", None)
+
+        aweme_id = str(data.get("awemeId") or data.get("aweme_id") or "").strip()
+        page_url = str(data.get("pageUrl") or "").strip()
+        tok = uuid.uuid4().hex[:12]
+        m_type = str(data.get("mediaType") or "").lower()
+        is_hls = m_type == "m3u8" or ".m3u8" in (all_v[0] if all_v else url).lower().split("?")[0]
+        with _PREVIEW_LOCK:
+            if len(_PREVIEW_SOURCES) > 80:
+                oldest = sorted(_PREVIEW_SOURCES.items(), key=lambda kv: kv[1].get("ts", 0))[:20]
+                for ok_k, _ in oldest:
+                    _PREVIEW_SOURCES.pop(ok_k, None)
+            _PREVIEW_SOURCES[tok] = {
+                "token": tok,
+                "videos": all_v,
+                "audios": all_a,
+                "headers": hdrs,
+                "aweme_id": aweme_id,
+                "page_url": page_url,
+                "media_type": m_type,
+                "is_hls": is_hls,
+                "ts": time.time(),
+            }
+        host_hdr = self.headers.get("Host") or f"127.0.0.1:{int(config.get('server_port', 18910))}"
+        ext = "m3u8" if is_hls else ("m4a" if m_type == "audio" else "mp4")
+        play_url = f"http://{host_hdr}/api/preview/stream/{tok}.{ext}"
+        audio_play_url = f"http://{host_hdr}/api/preview/audio/{tok}.m4a" if all_a else ""
+        transcode_url = f"http://{host_hdr}/api/preview/transcode/{tok}.mp4"
+        self._send_json_response(200, {
+            "success": True,
+            "token": tok,
+            "playUrl": play_url,
+            "audioPlayUrl": audio_play_url,
+            "transcodeUrl": transcode_url,
+        })
+
+    def _handle_preview_stream(self, token, is_audio=False, head_only=False):
+        with _PREVIEW_LOCK:
+            src = _PREVIEW_SOURCES.get(token)
+        if not src:
+            self.send_error(404, "Preview token not found")
+            return
+        cands = src["audios"] if is_audio else src["videos"]
+        if not cands:
+            self.send_error(404, "No stream candidate")
+            return
+        hdrs = dict(src.get("headers") or {})
+        if not is_audio and src.get("is_hls"):
+            host_hdr = self.headers.get("Host") or f"127.0.0.1:{int(config.get('server_port', 18910))}"
+            for cu in cands:
+                try:
+                    sess = self._build_preview_requests_session(cu, hdrs)
+                    r = sess.get(cu, timeout=8)
+                    if r.status_code != 200:
+                        continue
+                    txt = r.text or ""
+                    cur_url = r.url or cu
+                    if "#EXT-X-STREAM-INF" in txt:
+                        best_sub = ""
+                        best_bw = -1
+                        lines = txt.splitlines()
+                        for i, ln in enumerate(lines):
+                            s = ln.strip()
+                            if s.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
+                                nxt = lines[i + 1].strip()
+                                if nxt and not nxt.startswith("#"):
+                                    bm = re.search(r"BANDWIDTH=(\d+)", s)
+                                    bw = int(bm.group(1)) if bm else 0
+                                    if bw >= best_bw:
+                                        best_bw = bw
+                                        best_sub = urljoin(cur_url, nxt)
+                        if best_sub:
+                            rs = sess.get(best_sub, timeout=8)
+                            if rs.status_code == 200 and "#EXTM3U" in (rs.text or ""):
+                                txt = rs.text
+                                cur_url = rs.url or best_sub
+                    out_lines = []
+                    for ln in txt.splitlines():
+                        s = ln.strip()
+                        if not s:
+                            continue
+                        if s.startswith("#EXT-X-KEY") or s.startswith("#EXT-X-MAP"):
+                            um = re.search(r'URI="([^"]+)"', s)
+                            if um:
+                                abs_u = urljoin(cur_url, um.group(1))
+                                enc = base64.urlsafe_b64encode(abs_u.encode("utf-8")).decode("ascii").rstrip("=")
+                                s = s.replace(um.group(0), f'URI="http://{host_hdr}/api/preview/seg?t={token}&u={enc}"')
+                            out_lines.append(s)
+                        elif s.startswith("#"):
+                            out_lines.append(s)
+                        else:
+                            abs_u = urljoin(cur_url, s)
+                            enc = base64.urlsafe_b64encode(abs_u.encode("utf-8")).decode("ascii").rstrip("=")
+                            out_lines.append(f"http://{host_hdr}/api/preview/seg?t={token}&u={enc}")
+                    payload = ("\n".join(out_lines) + "\n").encode("utf-8")
+                    self.send_response(200)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    if not head_only:
+                        self.wfile.write(payload)
+                    return
+                except Exception:
+                    continue
+            self.send_error(502, "Failed to proxy HLS playlist")
+            return
+
+        rng = self.headers.get("Range")
+        req_hdrs = dict(hdrs)
+        if rng:
+            req_hdrs["Range"] = rng
+        for cu in cands:
+            try:
+                sess = self._build_preview_requests_session(cu, req_hdrs)
+                if head_only:
+                    r = sess.head(cu, allow_redirects=True, timeout=8)
+                else:
+                    r = sess.get(cu, stream=True, allow_redirects=True, timeout=12)
+                if r.status_code not in (200, 206):
+                    r.close()
+                    continue
+                ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if not ct or "octet-stream" in ct or "binary" in ct:
+                    ct = "audio/mp4" if (is_audio or src.get("media_type") == "audio") else "video/mp4"
+                self.send_response(r.status_code)
+                self._send_cors_headers()
+                self.send_header("Content-Type", ct)
+                self.send_header("Accept-Ranges", r.headers.get("Accept-Ranges") or "bytes")
+                if r.headers.get("Content-Length"):
+                    self.send_header("Content-Length", r.headers["Content-Length"])
+                if r.headers.get("Content-Range"):
+                    self.send_header("Content-Range", r.headers["Content-Range"])
+                self.end_headers()
+                if not head_only:
+                    try:
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if chunk:
+                                self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
+                r.close()
+                return
+            except Exception:
+                continue
+        self.send_error(502, "Preview upstream failed")
+
+    def _handle_preview_transcode(self, token):
+        """使用本机 FFmpeg 将 HEVC/ByteVC1/AV1 或分轨媒体实时转码为浏览器兼容 H.264/AAC 分片 MP4 供弹窗预览"""
+        with _PREVIEW_LOCK:
+            src = _PREVIEW_SOURCES.get(token)
+        if not src:
+            self.send_error(404, "Preview token not found")
+            return
+        ffmpeg_bin = ""
+        try:
+            from .danmaku_engine import _resolve_ffmpeg, _ffmpeg_has_encoder
+            ffmpeg_bin = _resolve_ffmpeg(get_ffmpeg_path() or None)
+            has_x264 = _ffmpeg_has_encoder(ffmpeg_bin, "libx264")
+        except Exception:
+            ffmpeg_bin = get_ffmpeg_path()
+            has_x264 = False
+        if not ffmpeg_bin or not os.path.isfile(ffmpeg_bin):
+            self.send_error(500, "FFmpeg not available for preview transcode")
+            return
+
+        from .config import should_bypass_proxy
+        v_cands = list(src.get("videos") or [])
+        a_cands = list(src.get("audios") or [])
+        hdrs = dict(src.get("headers") or {})
+        aweme_id = str(src.get("aweme_id") or "").strip()
+
+        def _try_run_ffmpeg(v_url, a_url=None):
+            if not v_url:
+                return False
+            cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
+            ua_val = str(hdrs.get("User-Agent") or "").strip()
+            ref_val = str(hdrs.get("Referer") or "").strip()
+            ck_val = str(hdrs.get("Cookie") or "").strip()
+            hdr_lines = []
+            if ref_val:
+                hdr_lines.append(f"Referer: {ref_val}")
+            if ck_val:
+                hdr_lines.append(f"Cookie: {ck_val}")
+            hdr_blob = ("\r\n".join(hdr_lines) + "\r\n") if hdr_lines else ""
+
+            use_proxy = ""
+            if not should_bypass_proxy(v_url):
+                ep = _get_cached_effective_proxy()
+                if ep and ep not in ("direct", "none", "auto"):
+                    use_proxy = ep
+
+            for inp in ([v_url, a_url] if (a_url and a_url != v_url) else [v_url]):
+                if use_proxy and inp.lower().startswith("http"):
+                    cmd.extend(["-http_proxy", use_proxy])
+                if ua_val and inp.lower().startswith("http"):
+                    cmd.extend(["-user_agent", ua_val])
+                if hdr_blob and inp.lower().startswith("http"):
+                    cmd.extend(["-headers", hdr_blob])
+                cmd.extend(["-i", inp])
+
+            if a_url and a_url != v_url:
+                cmd.extend(["-map", "0:v:0", "-map", "1:a:0?"])
+            else:
+                cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
+
+            if has_x264:
+                cmd.extend([
+                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                    "-pix_fmt", "yuv420p", "-vf", "scale='min(1280,iw)':-2",
+                    "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+                    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                    "-f", "mp4", "pipe:1",
+                ])
+            else:
+                cmd.extend([
+                    "-c:v", "copy", "-c:a", "copy",
+                    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                    "-f", "mp4", "pipe:1",
+                ])
+
+            kwargs = {}
+            if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    bufsize=65536,
+                    **kwargs,
+                )
+                first_chunk = proc.stdout.read(16384)
+                if not first_chunk:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    return False
+
+                self.send_response(200)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(first_chunk)
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                return True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return True
+            except Exception:
+                return False
+            finally:
+                if proc is not None:
+                    try:
+                        if proc.poll() is None:
+                            proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        if proc.stdout:
+                            proc.stdout.close()
+                    except Exception:
+                        pass
+
+        # 先尝试已捕获候选链接（FFmpeg 直接兼容解码 HEVC/ByteVC1/AV1）
+        a_primary = a_cands[0] if a_cands else None
+        for v_u in v_cands:
+            if _try_run_ffmpeg(v_u, a_primary):
+                return
+
+        # 抖音直链若均签名受限且具备 aweme_id，按作品 ID 解析无签名直链再转码推流
+        if aweme_id:
+            try:
+                from .video_parser import resolve_douyin_by_aweme_id
+                dy_res = resolve_douyin_by_aweme_id(aweme_id, proxy=_get_cached_effective_proxy() or "")
+                if dy_res and dy_res.get("success"):
+                    extra_v = list(dy_res.get("video_urls") or [])
+                    extra_a = (list(dy_res.get("audio_urls") or [])[:1] or [None])[0]
+                    for ev in extra_v:
+                        if _try_run_ffmpeg(ev, extra_a):
+                            return
+            except Exception:
+                pass
+
+        try:
+            self.send_error(502, "Preview transcode failed")
+        except Exception:
+            pass
+
+    def _handle_preview_segment(self, token, enc_u):
+        with _PREVIEW_LOCK:
+            src = _PREVIEW_SOURCES.get(token)
+        if not src or not enc_u:
+            self.send_error(404, "Segment not found")
+            return
+        try:
+            pad = "=" * ((4 - len(enc_u) % 4) % 4)
+            target_u = base64.urlsafe_b64decode(enc_u + pad).decode("utf-8")
+        except Exception:
+            self.send_error(400, "Invalid URL")
+            return
+        hdrs = dict(src.get("headers") or {})
+        rng = self.headers.get("Range")
+        if rng:
+            hdrs["Range"] = rng
+        try:
+            sess = self._build_preview_requests_session(target_u, hdrs)
+            r = sess.get(target_u, timeout=12)
+            raw = r.content or b""
+            # 剥离常见图床伪装头 (PNG/GIF/JPG -> MPEG-TS)
+            if raw[:4] == b"\x89PNG":
+                idx = raw.find(b"IEND")
+                if idx != -1 and idx + 8 < len(raw):
+                    raw = raw[idx + 8:]
+            elif raw[:3] in (b"\xff\xd8\xff", b"GIF"):
+                lim = min(len(raw) - 377, 4096)
+                for p in range(2, max(2, lim)):
+                    if raw[p] == 0x47 and raw[p + 188] == 0x47 and raw[p + 376] == 0x47:
+                        raw = raw[p:]
+                        break
+            ct = (r.headers.get("Content-Type") or "video/mp2t").split(";")[0].strip().lower()
+            if "image/" in ct or "octet-stream" in ct:
+                ct = "video/mp2t"
+            self.send_response(r.status_code if r.status_code in (200, 206) else 200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(raw)))
+            if r.headers.get("Content-Range"):
+                self.send_header("Content-Range", r.headers["Content-Range"])
+            self.end_headers()
+            self.wfile.write(raw)
+        except Exception as e:
+            self.send_error(502, str(e))
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, HTTPServer):

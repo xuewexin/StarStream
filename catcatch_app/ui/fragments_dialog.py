@@ -99,6 +99,14 @@ class FragmentsDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
 
+        btn_sel_all = QPushButton("全选")
+        btn_sel_all.clicked.connect(self.table.selectAll)
+        btn_row.addWidget(btn_sel_all)
+
+        btn_sel_none = QPushButton("全不选")
+        btn_sel_none.clicked.connect(self.table.clearSelection)
+        btn_row.addWidget(btn_sel_none)
+
         self.btn_merge_mp4 = QPushButton("合成转码 MP4")
         self.btn_merge_mp4.setIcon(get_icon("video", "#ffffff", 16))
         self.btn_merge_mp4.setStyleSheet("background-color: #2563eb; color: #ffffff; font-weight: bold; padding: 6px 14px;")

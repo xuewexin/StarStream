@@ -32,7 +32,7 @@ _AWEME_ID_RES = (
     re.compile(r"[?&](?:modal_id|item_id|aweme_id|awemeId)=(\d{10,24})"),
 )
 _SITE_HOST_RE = re.compile(r"(?:^|\.)(?:douyin|iesdouyin)\.com$", re.I)
-_VOD_HOST_RE = re.compile(r"(?:^|\.)(?:douyinvod\.com|bytevcloudvod\.com|bytevod\.com|amemv\.com|snssdk\.com)$", re.I)
+_VOD_HOST_RE = re.compile(r"(?:(?:^|\.)(?:douyinvod\.com|bytevcloudvod\.com|bytevod\.com|bytecdn\.cn|zjcdn\.com|amemv\.com|snssdk\.com)|(?:^|[.-])dy\.ixigua\.com)$", re.I)
 _PLAY_PATH_RE = re.compile(r"/aweme/v\d+/play/?$", re.I)
 
 # 单个来源最多逐条探测的候选数量（每条仅一个 1 字节的 Range 请求）

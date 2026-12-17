@@ -309,9 +309,13 @@ def parse_video_url(url: str, proxy: str = "", extra_headers: dict = None) -> di
             out_res["cover"] = target_url
         return _apply_site_prefs_and_config(target_url, out_res)
 
-    # 1. 抖音 / TikTok 无水印解析
+    # 1. 抖音无水印解析
     if "douyin.com" in domain or "iesdouyin.com" in domain:
         res = _parse_douyin(target_url, session)
+
+    # 1.5 TikTok 无水印解析
+    elif any(d in domain for d in ("tiktok.com", "tiktokv.com", "musical.ly")):
+        res = _parse_tiktok(target_url, session)
 
     # 2. 哔哩哔哩 Bilibili 解析 (支持分P / 合集 / 番剧 / 音频歌单)
     elif "bilibili.com" in domain or "b23.tv" in domain:
@@ -393,30 +397,52 @@ def _find_douyin_item(obj):
 def _pick_best_douyin_image_url(img_node: dict) -> str:
     if not isinstance(img_node, dict):
         return ""
-    candidates = []
-    for k in ("download_url_list", "downloadUrlList", "url_list", "urlList"):
+    def _is_wm_img(u: str) -> bool:
+        lu = u.lower()
+        return any(k in lu for k in ("tplv-dy-water", "watermark=1", "is_watermark=1", "/watermark/"))
+
+    no_wm_cands = []
+    fallback_cands = []
+    # 严格优先 url_list / urlList（无水印原图）；绝不因扩展名过滤跨入带水印的 download_url_list
+    for k in ("url_list", "urlList"):
         lst = img_node.get(k)
         if isinstance(lst, list):
             for u in lst:
                 su = _decode_douyin_url(str(u))
                 if su and su.startswith("http"):
-                    candidates.append(su)
-    if not candidates:
+                    if _is_wm_img(su):
+                        fallback_cands.append(su)
+                    else:
+                        no_wm_cands.append(su)
+    if not no_wm_cands:
         for k in ("url", "uri", "src"):
             v = img_node.get(k)
             if isinstance(v, str) and v.startswith("http"):
-                candidates.append(v)
-    if not candidates:
+                su = _strip_douyin_watermark_url(v)
+                if _is_wm_img(su):
+                    fallback_cands.append(su)
+                else:
+                    no_wm_cands.append(su)
+    if not no_wm_cands:
+        for k in ("download_url_list", "downloadUrlList"):
+            lst = img_node.get(k)
+            if isinstance(lst, list):
+                for u in lst:
+                    su = _decode_douyin_url(str(u))
+                    if su and su.startswith("http") and not _is_wm_img(su):
+                        fallback_cands.append(su)
+
+    pool = no_wm_cands if no_wm_cands else fallback_cands
+    if not pool:
         return ""
-    # 优先挑选非 HEIC 的标准图片直链（兼容 Windows/Android 通用预览与保存）
-    for u in candidates:
+    for u in pool:
         low = u.lower().split("?")[0]
         if any(ext in low for ext in (".jpg", ".jpeg", ".png", ".webp")):
             return u
-    for u in candidates:
+    for u in pool:
         if ".heic" not in u.lower():
             return u
-    return candidates[-1]
+    return pool[0]
 
 
 def _extract_douyin_gallery(item: dict, fallback_title: str, req_ua: str):
@@ -521,21 +547,51 @@ def _extract_douyin_gallery(item: dict, fallback_title: str, req_ua: str):
     }
 
 
+def _strip_douyin_watermark_url(raw_url: str) -> str:
+    """将抖音/TikTok 播放链接统一净化为无水印直链（playwm -> play，并清理非签名链的水印参数）"""
+    if not raw_url or not isinstance(raw_url, str):
+        return ""
+    u = raw_url.strip().replace("\\u0026", "&").replace("\\u002F", "/").replace("\\/", "/").replace("playwm", "play")
+    if not u.startswith(("http://", "https://")):
+        return u
+    try:
+        p = urllib.parse.urlparse(u)
+        q_lower = (p.query or "").lower()
+        is_play_ep = bool(re.search(r"/aweme/v\d+/play/?$", p.path or "", re.I))
+        has_sig = any(k in q_lower for k in ("signature=", "x-expires=", "tk=", "is_ssr=", "x-signature="))
+        if is_play_ep or (not has_sig and ("watermark=" in q_lower or "logo_name=" in q_lower or "is_watermark=" in q_lower)):
+            pairs = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+            cleaned = []
+            for k, v in pairs:
+                kl = k.lower()
+                if kl == "logo_name":
+                    continue
+                if kl in ("watermark", "is_watermark"):
+                    cleaned.append((k, "0"))
+                else:
+                    cleaned.append((k, v))
+            new_q = urllib.parse.urlencode(cleaned, doseq=True)
+            u = urllib.parse.urlunparse((p.scheme, p.netloc, p.path, p.params, new_q, p.fragment))
+    except Exception:
+        pass
+    return u
+
+
 def _decode_douyin_url(raw_val: str) -> str:
     if not raw_val or not isinstance(raw_val, str):
         return ""
     s = raw_val.strip()
     if s.startswith(("http://", "https://")):
-        return s.replace("playwm", "play")
+        return _strip_douyin_watermark_url(s)
     if s.startswith("//"):
-        return "https:" + s.replace("playwm", "play")
+        return _strip_douyin_watermark_url("https:" + s)
     try:
         pad = "=" * (-len(s) % 4)
         decoded = base64.b64decode(s + pad).decode("utf-8", errors="ignore").strip()
         if decoded.startswith(("http://", "https://")):
-            return decoded.replace("playwm", "play")
+            return _strip_douyin_watermark_url(decoded)
         if decoded.startswith("//"):
-            return "https:" + decoded.replace("playwm", "play")
+            return _strip_douyin_watermark_url("https:" + decoded)
     except Exception:
         pass
     return ""
@@ -906,7 +962,12 @@ def _parse_douyin(url, session):
         resp = session.get(url, headers={"User-Agent": mob_ua}, allow_redirects=True, timeout=8)
         final_url = resp.url
 
-        m_vid = re.search(r'/(?:video|note)/(\d+)', final_url) or re.search(r'(?:item_ids|modal_id)=(\d+)', final_url)
+        m_vid = (
+            re.search(r'/(?:video|note)/(\d+)', final_url)
+            or re.search(r'(?:item_ids|modal_id|aweme_id)=(\d+)', final_url)
+            or re.search(r'/(?:video|note)/(\d+)', url)
+            or re.search(r'(?:item_ids|modal_id|aweme_id)=(\d+)', url)
+        )
         vid_hint = m_vid.group(1) if m_vid else ""
         html = resp.text
         m_title = re.search(r'<title>([^<]+)</title>', html)
@@ -979,22 +1040,29 @@ def _parse_douyin(url, session):
             if res_dict:
                 return res_dict
 
-        # 引擎 1: 从网页源码直接正则匹配视频直链 (支持 URL-Decode 深入解析 RENDER_DATA / _ROUTER_DATA)
-        m_play = re.search(r'"play_addr":\{"uri":"[^"]*","url_list":\["([^"]+)"', html)
-        if not m_play:
-            m_play = re.search(r'playAddr":\[\{"src":"([^"]+)"', html)
-        if not m_play:
-            m_play = re.search(r'"(https://[^\s"\'<>]+\.douyinvod\.com/[^\s"\'<>]+)"', html)
-        if not m_play:
-            unquoted_html = urllib.parse.unquote(html)
-            m_play = re.search(r'"play_addr":\{"uri":"[^"]*","url_list":\["([^"]+)"', unquoted_html)
-            if not m_play:
-                m_play = re.search(r'playAddr":\[\{"src":"([^"]+)"', unquoted_html)
-            if not m_play:
-                m_play = re.search(r'"(https://[^\s"\'<>]+\.douyinvod\.com/[^\s"\'<>]+)"', unquoted_html)
+        # 引擎 1b: 从网页源码直接正则匹配非 download_addr 的无水印视频直链
+        def _find_clean_play_regex(src_html: str) -> str:
+            for pat in (
+                r'"play_addr"\s*:\s*\{\s*"uri"\s*:\s*"[^"]*"\s*,\s*"url_list"\s*:\s*\[\s*"([^"]+)"',
+                r'playAddr"\s*:\s*\[\s*\{\s*"src"\s*:\s*"([^"]+)"',
+                r'"(https://[^\s"\'<>]+\.douyinvod\.com/[^\s"\'<>]+)"',
+            ):
+                for mr in re.finditer(pat, src_html):
+                    cand = mr.group(1)
+                    ctx = src_html[max(0, mr.start() - 80):mr.start()].lower()
+                    if "download_addr" in ctx or "downloadaddr" in ctx:
+                        continue
+                    cleaned = _strip_douyin_watermark_url(cand)
+                    if cleaned.startswith("http"):
+                        return cleaned
+            return ""
 
-        if m_play:
-            raw_video_url = m_play.group(1).replace("\\u0026", "&").replace("playwm", "play")
+        raw_video_url = _find_clean_play_regex(html)
+        if not raw_video_url:
+            unquoted_html = urllib.parse.unquote(html)
+            raw_video_url = _find_clean_play_regex(unquoted_html)
+
+        if raw_video_url:
             return {
                 "success": True,
                 "title": title,
@@ -1038,15 +1106,16 @@ def _parse_douyin(url, session):
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(final_url, download=False)
-                if info and info.get('url'):
+                picked_u, picked_hdrs, picked_res = _pick_clean_ytdlp_url(info)
+                if picked_u:
                     return {
                         "success": True,
                         "title": info.get("title") or title,
-                        "url": info.get("url"),
+                        "url": _strip_douyin_watermark_url(picked_u),
                         "media_type": "video",
                         "duration": int(info.get("duration") or 0),
-                        "resolution": "1080P",
-                        "headers": info.get("http_headers", {}),
+                        "resolution": picked_res or "1080P",
+                        "headers": picked_hdrs or info.get("http_headers", {}),
                         "error": ""
                     }
         except Exception:
@@ -1075,11 +1144,11 @@ def _parse_douyin(url, session):
 
 def _fetch_bili_playurl(session, bvid, cid, headers_bili, is_pgc=False, ep_id=0):
     """获取 B站 指定 bvid+cid (或番剧 ep_id+cid) 的最高画质视频与独立音频流"""
-    # 1. 优先请求 DASH 格式 (fnval=16)，获取最高画质视频流与独立音频流
+    # 1. 优先请求 DASH 格式 (fnval=4048，覆盖全编码/高帧率/高码率)，获取最高画质视频流与独立音频流
     if is_pgc and ep_id:
-        dash_api = f"https://api.bilibili.com/pgc/player/web/playurl?ep_id={ep_id}&cid={cid}&qn=80&fnval=16&fourk=1"
+        dash_api = f"https://api.bilibili.com/pgc/player/web/playurl?ep_id={ep_id}&cid={cid}&qn=80&fnval=4048&fourk=1"
     else:
-        dash_api = f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=80&fnval=16&fnver=0&fourk=1"
+        dash_api = f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=80&fnval=4048&fnver=0&fourk=1"
 
     try:
         dash_resp = session.get(dash_api, headers=headers_bili, timeout=8).json()
@@ -1109,7 +1178,14 @@ def _fetch_bili_playurl(session, bvid, cid, headers_bili, is_pgc=False, ep_id=0)
                     cands.sort(key=_tier)
                     return cands
 
-                best_video = max(videos, key=lambda v: v.get("id", 0))
+                def _bili_v_score(v_obj):
+                    qid = int(v_obj.get("id") or 0)
+                    cid_num = int(v_obj.get("codecid") or 0)
+                    # 同清晰度优先 H.264 (codecid=7) 兼容播放器与硬件解码
+                    c_rank = 2 if cid_num == 7 else (1 if cid_num == 12 else 0)
+                    return (qid, c_rank, int(v_obj.get("bandwidth") or 0))
+
+                best_video = max(videos, key=_bili_v_score)
                 v_cands = _rank_bili_urls(best_video)
                 v_url = v_cands[0] if v_cands else ""
                 a_url = ""
@@ -1570,6 +1646,15 @@ def _parse_bilibili(url, session):
             "Referer": "https://www.bilibili.com",
             "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36")
         }
+        try:
+            from catcatch_app.core.server import get_cached_browser_credentials
+            for _bdom in ("www.bilibili.com", "bilibili.com", "api.bilibili.com"):
+                _bcred = get_cached_browser_credentials(_bdom)
+                if _bcred and _bcred.get("cookie"):
+                    headers_bili["Cookie"] = _bcred["cookie"]
+                    break
+        except Exception:
+            pass
         view_resp = session.get(view_api, headers=headers_bili, timeout=8).json()
         if view_resp.get("code") != 0:
             return {"success": False, "title": "", "url": "", "error": f"B站接口错误: {view_resp.get('message')}"}
@@ -1676,59 +1761,543 @@ def _parse_youtube_or_ytdlp(url, session):
         return _parse_generic_web(url, session)
 
 
-def _parse_youtube_single(url, pre_info=None):
+def _pick_clean_ytdlp_url(info: dict):
+    """从 yt-dlp 解析结果中筛选无水印格式（显式避开 watermark / download_addr 标记流）"""
+    if not isinstance(info, dict):
+        return "", {}, ""
+    formats = info.get("formats") or []
+    clean_cands = []
+    for f in formats:
+        if not isinstance(f, dict) or not f.get("url"):
+            continue
+        f_desc = f"{f.get('format_id', '')} {f.get('format_note', '')} {f.get('format', '')}".lower()
+        if any(bad in f_desc for bad in ("watermark", "download_addr", "watermarked")):
+            continue
+        vcodec = (f.get("vcodec") or "").lower()
+        acodec = (f.get("acodec") or "").lower()
+        if vcodec == "none":
+            continue
+        has_both = 1 if (acodec and acodec != "none") else 0
+        ext_score = 2 if (f.get("ext") or "").lower() == "mp4" else 1
+        h = int(f.get("height") or 0)
+        tbr = float(f.get("tbr") or 0)
+        clean_cands.append(((has_both, ext_score, h, tbr), f))
+    if clean_cands:
+        clean_cands.sort(key=lambda x: x[0], reverse=True)
+        best = clean_cands[0][1]
+        bh = int(best.get("height") or 0)
+        return best["url"], (best.get("http_headers") or info.get("http_headers") or {}), (f"{bh}P" if bh > 0 else "高清")
+    u = info.get("url") or ""
+    bh = int(info.get("height") or 0)
+    return u, (info.get("http_headers") or {}), (f"{bh}P" if bh > 0 else "高清")
+
+
+def _extract_youtube_video_id(url: str) -> str:
+    s = str(url or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"(?:youtu\.be/|/shorts/|/embed/|/live/|/v/|[?&]v=)([A-Za-z0-9_-]{11})", s)
+    return m.group(1) if m else ""
+
+
+def _pick_youtube_ytdlp_streams(info: dict):
+    """从 yt-dlp 解析结果中同时提取最优画质视频轨与音轨，供 DASH 音画合一使用"""
+    if not isinstance(info, dict):
+        return "", "", {}, "", [], []
+    formats = info.get("formats") or []
+    base_hdrs = dict(info.get("http_headers") or {})
+    v_cands = []
+    a_cands = []
+    prog_cands = []
+    for f in formats:
+        if not isinstance(f, dict) or not f.get("url"):
+            continue
+        f_desc = f"{f.get('format_id', '')} {f.get('format_note', '')} {f.get('format', '')}".lower()
+        if any(bad in f_desc for bad in ("watermark", "download_addr", "watermarked", "storyboard")):
+            continue
+        vc = (f.get("vcodec") or "").lower()
+        ac = (f.get("acodec") or "").lower()
+        ext = (f.get("ext") or "").lower()
+        h = int(f.get("height") or 0)
+        tbr = float(f.get("tbr") or f.get("vbr") or f.get("abr") or 0)
+        if vc and vc != "none":
+            if ac and ac != "none":
+                ext_s = 2 if ext == "mp4" else 1
+                prog_cands.append(((ext_s, h, tbr), f))
+            else:
+                # 优先 H.264/MP4 以兼容多数播放器，其次高分辨率
+                c_s = 2 if ("avc" in vc or ext == "mp4") else 1
+                v_cands.append(((h, c_s, tbr), f))
+        elif ac and ac != "none":
+            ext_s = 2 if ext in ("m4a", "mp4") or "mp4a" in ac else 1
+            a_cands.append(((ext_s, tbr), f))
+
+    v_cands.sort(key=lambda x: x[0], reverse=True)
+    a_cands.sort(key=lambda x: x[0], reverse=True)
+    prog_cands.sort(key=lambda x: x[0], reverse=True)
+
+    # 若仅需标清直链或无独立音频，采用 progressive；若有更高画质自适应轨+音轨则返回 dual_dash
+    if v_cands and a_cands:
+        best_v = v_cands[0][1]
+        best_a = a_cands[0][1]
+        bh = int(best_v.get("height") or 0)
+        hdrs = dict(best_v.get("http_headers") or base_hdrs)
+        v_list = [c[1]["url"] for c in v_cands[:8]]
+        a_list = [c[1]["url"] for c in a_cands[:6]]
+        return best_v["url"], best_a["url"], hdrs, (f"{bh}P" if bh > 0 else "1080P"), v_list, a_list
+
+    if prog_cands:
+        best = prog_cands[0][1]
+        bh = int(best.get("height") or 0)
+        return best["url"], "", (best.get("http_headers") or base_hdrs), (f"{bh}P" if bh > 0 else "720P"), [c[1]["url"] for c in prog_cands[:6]], []
+
+    u, hdrs, res = _pick_clean_ytdlp_url(info)
+    return u, "", hdrs, res, ([u] if u else []), []
+
+
+def _parse_youtube_streaming_obj(player_obj: dict, page_url: str = ""):
+    if not isinstance(player_obj, dict):
+        return None
+    sd = player_obj.get("streamingData") or {}
+    vd = player_obj.get("videoDetails") or {}
+    title = str(vd.get("title") or "").strip() or "YouTube Video"
+    duration = int(float(vd.get("lengthSeconds") or 0))
+    thumbs = ((vd.get("thumbnail") or {}).get("thumbnails") or [])
+    cover = str(thumbs[-1].get("url") or "").strip() if thumbs else ""
+
+    vids = []
+    auds = []
+    prog = []
+    for f in (sd.get("adaptiveFormats") or []):
+        if not isinstance(f, dict):
+            continue
+        u = str(f.get("url") or "").strip()
+        if not u.startswith("http"):
+            continue
+        mt = str(f.get("mimeType") or "").lower()
+        br = int(f.get("bitrate") or 0)
+        if mt.startswith("video/"):
+            h = int(f.get("height") or 0)
+            c_s = 2 if ("avc1" in mt or "video/mp4" in mt) else 1
+            vids.append(((h, c_s, br), u, h))
+        elif mt.startswith("audio/"):
+            a_s = 2 if ("audio/mp4" in mt or "mp4a" in mt) else 1
+            auds.append(((a_s, br), u))
+    for f in (sd.get("formats") or []):
+        if not isinstance(f, dict):
+            continue
+        u = str(f.get("url") or "").strip()
+        if not u.startswith("http"):
+            continue
+        h = int(f.get("height") or 0)
+        br = int(f.get("bitrate") or 0)
+        prog.append(((h, br), u, h))
+
+    vids.sort(key=lambda x: x[0], reverse=True)
+    auds.sort(key=lambda x: x[0], reverse=True)
+    prog.sort(key=lambda x: x[0], reverse=True)
+
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer": page_url or "https://www.youtube.com/",
+    }
+    if vids and auds:
+        bh = vids[0][2]
+        return {
+            "success": True,
+            "title": title,
+            "url": vids[0][1],
+            "audio_url": auds[0][1],
+            "media_type": "dual_dash",
+            "duration": duration,
+            "resolution": f"{bh}P" if bh > 0 else "1080P",
+            "cover": cover,
+            "headers": hdrs,
+            "video_urls": [v[1] for v in vids[:8]],
+            "audio_urls": [a[1] for a in auds[:6]],
+            "error": "",
+        }
+    if prog:
+        bh = prog[0][2]
+        return {
+            "success": True,
+            "title": title,
+            "url": prog[0][1],
+            "audio_url": "",
+            "media_type": "video",
+            "duration": duration,
+            "resolution": f"{bh}P" if bh > 0 else "720P",
+            "cover": cover,
+            "headers": hdrs,
+            "video_urls": [p[1] for p in prog[:6]],
+            "audio_urls": [],
+            "error": "",
+        }
+    return None
+
+
+def _parse_youtube_innertube(video_id: str, session=None, page_url: str = ""):
+    if not video_id:
+        return None
+    sess = session or _build_session("https://www.youtube.com/")
+    clients = [
+        (
+            "ANDROID_VR",
+            "1.60.19",
+            "Mozilla/5.0 (Linux; Android 14; Quest 3) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/36.0.0.0 Chrome/131.0.0.0 VR Safari/537.36",
+            {"clientName": "ANDROID_VR", "clientVersion": "1.60.19", "osName": "Android", "osVersion": "14", "androidSdkVersion": 34},
+        ),
+        (
+            "IOS",
+            "19.45.4",
+            "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
+            {"clientName": "IOS", "clientVersion": "19.45.4", "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.1.0.22B83"},
+        ),
+    ]
+    for _, _, ua, ctx_client in clients:
+        try:
+            payload = {
+                "videoId": video_id,
+                "context": {"client": {**ctx_client, "hl": "zh-CN", "gl": "US"}},
+                "contentCheckOk": True,
+                "racyCheckOk": True,
+            }
+            resp = sess.post(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                json=payload,
+                headers={"User-Agent": ua, "Content-Type": "application/json", "Origin": "https://www.youtube.com"},
+                timeout=8,
+            )
+            if resp.status_code == 200:
+                parsed = _parse_youtube_streaming_obj(resp.json(), page_url=page_url)
+                if parsed:
+                    parsed["headers"]["User-Agent"] = ua
+                    return parsed
+        except Exception:
+            continue
+
+    # 兜底：抓 watch 页 ytInitialPlayerResponse JSON
+    try:
+        r_page, _ = _fetch_with_proxy_fallback(sess, page_url or f"https://www.youtube.com/watch?v={video_id}", timeout=8)
+        if r_page is not None and r_page.status_code == 200:
+            idx = r_page.text.find("ytInitialPlayerResponse")
+            if idx != -1:
+                brace = r_page.text.find("{", idx)
+                if brace != -1:
+                    player_obj, _ = json.JSONDecoder().raw_decode(r_page.text[brace:])
+                    parsed = _parse_youtube_streaming_obj(player_obj, page_url=page_url)
+                    if parsed:
+                        return parsed
+    except Exception:
+        pass
+    return None
+
+
+def _parse_youtube_single(url, pre_info=None, session=None):
     try:
         import yt_dlp
-        if pre_info and pre_info.get("url"):
+        if pre_info and (pre_info.get("url") or pre_info.get("formats")):
             info = pre_info
         else:
             with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 8}) as ydl:
                 info = ydl.extract_info(url, download=False)
-        if info and info.get("url"):
+        picked_u, picked_au, picked_hdrs, picked_res, v_list, a_list = _pick_youtube_ytdlp_streams(info)
+        if picked_u:
             return {
                 "success": True,
                 "title": info.get("title") or "YouTube Video",
-                "url": info.get("url"),
-                "media_type": "video",
+                "url": picked_u,
+                "audio_url": picked_au,
+                "media_type": "dual_dash" if picked_au else "video",
                 "duration": int(info.get("duration") or 0),
-                "resolution": f"{info.get('height')}P" if info.get("height") else "高清",
+                "resolution": picked_res or "高清",
                 "cover": info.get("thumbnail") or "",
-                "headers": info.get("http_headers", {}),
+                "headers": picked_hdrs,
+                "video_urls": v_list,
+                "audio_urls": a_list,
                 "error": "",
             }
     except Exception:
         pass
+
+    vid = _extract_youtube_video_id(url)
+    if vid:
+        it_res = _parse_youtube_innertube(vid, session=session, page_url=url)
+        if it_res:
+            return it_res
     return {"success": False, "url": ""}
 
 
-def _parse_kuaishou(url, session):
-    """快手短视频解析"""
+def _find_tiktok_item(obj):
+    if isinstance(obj, dict):
+        vid = obj.get("video")
+        if isinstance(vid, dict) and (vid.get("playAddr") or vid.get("bitrateInfo") or obj.get("imagePost")):
+            return obj
+        if "itemStruct" in obj and isinstance(obj["itemStruct"], dict):
+            return obj["itemStruct"]
+        for v in obj.values():
+            found = _find_tiktok_item(v)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_tiktok_item(v)
+            if found:
+                return found
+    return None
+
+
+def _parse_tiktok(url, session):
+    """TikTok 无水印视频与图集解析（提取 bitrateInfo / playAddr 原画流，规避带水印 downloadAddr）"""
+    desktop_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     try:
-        resp = session.get(url, allow_redirects=True, timeout=8)
-        html = resp.text
+        resp, _used_p = _fetch_with_proxy_fallback(session, url, headers={"User-Agent": desktop_ua, "Referer": "https://www.tiktok.com/"}, timeout=10)
+        final_url = resp.url or url
+        html = resp.text or ""
+        unesc = _unescape_web_html(html)
+        m_title = re.search(r'<title>([^<]+)</title>', html, re.I)
+        title = (m_title.group(1).replace(" | TikTok", "").strip() if m_title else "") or "TikTok Video"
 
-        m_title = re.search(r'<title>([^<]+)</title>', html)
-        title = m_title.group(1).split("-")[0].strip() if m_title else "快手视频"
+        item = None
+        for marker in ('<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"', '<script id="SIGI_STATE"', '"itemInfo"'):
+            obj = _extract_json_object(html, marker)
+            item = _find_tiktok_item(obj) if obj else None
+            if item:
+                break
 
-        m_video = re.search(r'"url":"(https?://[^"]+\.mp4[^"]*)"', html)
-        if not m_video:
-            m_video = re.search(r'src="(https?://[^"]+\.mp4[^"]*)"', html)
+        if isinstance(item, dict):
+            desc = re.sub(r'[\r\n\t]+', ' ', str(item.get("desc") or title)).strip()[:80]
+            img_post = item.get("imagePost") if isinstance(item.get("imagePost"), dict) else {}
+            imgs = img_post.get("images") or []
+            if isinstance(imgs, list) and imgs:
+                tk_imgs = []
+                for im in imgs:
+                    ul = (((im.get("imageURL") or {}).get("urlList")) if isinstance(im, dict) else None) or []
+                    if ul:
+                        tk_imgs.append({"url": _strip_douyin_watermark_url(str(ul[0])), "media_type": "image"})
+                gal = _build_gallery_or_files_result(tk_imgs, desc or title, {"User-Agent": desktop_ua, "Referer": "https://www.tiktok.com/"}, series_type="gallery")
+                if gal:
+                    return gal
 
-        if m_video:
-            video_url = m_video.group(1).replace("\\u0026", "&")
+            video = item.get("video") if isinstance(item.get("video"), dict) else {}
+            v_cands = []
+            for br in (video.get("bitrateInfo") or []):
+                if not isinstance(br, dict):
+                    continue
+                pa = br.get("PlayAddr") or br.get("playAddr") or {}
+                urls = pa.get("UrlList") or pa.get("urlList") or []
+                for u in urls:
+                    cu = _strip_douyin_watermark_url(str(u))
+                    if cu.startswith("http") and "watermark=1" not in cu.lower():
+                        h = int(pa.get("Height") or pa.get("height") or video.get("height") or 0)
+                        w = int(pa.get("Width") or pa.get("width") or video.get("width") or 0)
+                        b_rate = int(br.get("Bitrate") or br.get("bitrate") or 0)
+                        v_cands.append(((min(w, h) if (w and h) else max(w, h), b_rate), cu, h))
+            pa_direct = video.get("playAddr")
+            if not v_cands and isinstance(pa_direct, str) and pa_direct.startswith("http"):
+                cu = _strip_douyin_watermark_url(pa_direct)
+                h = int(video.get("height") or 0)
+                w = int(video.get("width") or 0)
+                ss = min(w, h) if (w and h) else max(w, h)
+                v_cands.append(((ss, 0), cu, h))
+            if v_cands:
+                v_cands.sort(key=lambda x: x[0], reverse=True)
+                best_u = v_cands[0][1]
+                best_h = v_cands[0][2]
+                return {
+                    "success": True,
+                    "title": desc or title,
+                    "url": best_u,
+                    "alternate_urls": [x[1] for x in v_cands[1:6] if x[1] != best_u],
+                    "media_type": "video",
+                    "duration": int(video.get("duration") or 0),
+                    "resolution": f"{best_h}P" if best_h > 0 else "1080P",
+                    "cover": str(video.get("originCover") or video.get("cover") or ""),
+                    "headers": {"User-Agent": desktop_ua, "Referer": "https://www.tiktok.com/"},
+                    "error": "",
+                }
+
+        # Regex 兜底抓取 playAddr（明确跳过 downloadAddr）
+        m_pa = re.search(r'"playAddr"\s*:\s*"(https?://[^"]+)"', unesc)
+        if m_pa:
+            clean_u = _strip_douyin_watermark_url(m_pa.group(1))
             return {
                 "success": True,
                 "title": title,
-                "url": video_url,
+                "url": clean_u,
                 "media_type": "video",
                 "duration": 0,
+                "resolution": "1080P",
+                "headers": {"User-Agent": desktop_ua, "Referer": "https://www.tiktok.com/"},
+                "error": "",
+            }
+
+        # yt-dlp 兜底并剔除带水印格式
+        try:
+            import yt_dlp
+            ydl_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 8}
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(final_url, download=False)
+                picked_u, picked_hdrs, picked_res = _pick_clean_ytdlp_url(info)
+                if picked_u:
+                    return {
+                        "success": True,
+                        "title": info.get("title") or title,
+                        "url": _strip_douyin_watermark_url(picked_u),
+                        "media_type": "video",
+                        "duration": int(info.get("duration") or 0),
+                        "resolution": picked_res or "1080P",
+                        "cover": info.get("thumbnail") or "",
+                        "headers": picked_hdrs or {"User-Agent": desktop_ua, "Referer": "https://www.tiktok.com/"},
+                        "error": "",
+                    }
+        except Exception:
+            pass
+
+        return {
+            "success": False,
+            "title": title,
+            "url": final_url,
+            "target_browser_url": final_url,
+            "need_browser": True,
+            "error": "TikTok 页面启用了访问验证或脚本渲染，请点击【在浏览器中打开并嗅探】自动捕获无水印原画流",
+        }
+    except Exception as e:
+        return {"success": False, "title": "", "url": "", "error": f"TikTok 解析失败: {e}"}
+
+
+def _strip_kuaishou_watermark_url(raw_u: str) -> str:
+    if not raw_u or not isinstance(raw_u, str):
+        return ""
+    u = raw_u.strip().replace("\\u0026", "&").replace("\\u002F", "/").replace("\\/", "/")
+    if u.startswith("//"):
+        u = "https:" + u
+    try:
+        p = urllib.parse.urlparse(u)
+        q_low = (p.query or "").lower()
+        if "watermark=1" in q_low or "watermark=true" in q_low:
+            pairs = [(k, ("0" if k.lower() == "watermark" else v)) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)]
+            u = urllib.parse.urlunparse((p.scheme, p.netloc, p.path, p.params, urllib.parse.urlencode(pairs, doseq=True), p.fragment))
+    except Exception:
+        pass
+    return u
+
+
+def _parse_kuaishou(url, session):
+    """快手无水印短视频与图集解析（支持网页版 short-video SSR + GraphQL visionVideoDetail + 移动端分享页）"""
+    try:
+        desk_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        mob_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+        is_web_detail = any(k in (url or "").lower() for k in ("www.kuaishou.com/short-video", "www.kuaishou.com/f/", "/fw/photo/"))
+        primary_ua = desk_ua if is_web_detail else mob_ua
+        resp = session.get(url, headers={"User-Agent": primary_ua, "Referer": "https://www.kuaishou.com/"}, allow_redirects=True, timeout=8)
+        html = resp.text or ""
+        final_u = resp.url or url
+        if "srcNoMark" not in html and "photoUrl" not in html and "mainMvUrls" not in html:
+            alt_ua = mob_ua if primary_ua == desk_ua else desk_ua
+            resp_alt = session.get(final_u, headers={"User-Agent": alt_ua, "Referer": "https://www.kuaishou.com/"}, allow_redirects=True, timeout=8)
+            if resp_alt.text and len(resp_alt.text) > len(html):
+                html = resp_alt.text
+                resp = resp_alt
+                final_u = resp_alt.url or final_u
+
+        unesc = _unescape_web_html(html)
+        m_cap = re.search(r'"(?:caption|shareDesc|title)"\s*:\s*"([^"\\]{2,120})"', unesc)
+        m_title = re.search(r'<title>([^<]+)</title>', html, re.I)
+        title = (m_cap.group(1).strip() if m_cap else "") or (m_title.group(1).split("-")[0].strip() if m_title else "") or "快手视频"
+        title = re.sub(r'[\r\n\t]+', ' ', title).strip()[:80]
+
+        # 1. 快手无水印字段提取：srcNoMark > photoUrl > h265Url/mainMvUrls > adaptationSet/representation > kwaicdn MP4
+        vid_cands = []
+        for prio, pat in (
+            (6, r'"srcNoMark"\s*:\s*"(https?:[^"]+)"'),
+            (5, r'"photoUrl"\s*:\s*"(https?:[^"]+)"'),
+            (4, r'"mainMvUrls"\s*:\s*\[\s*\{[^}]*?"url"\s*:\s*"(https?:[^"]+)"'),
+            (3, r'"representation"\s*:\s*\[[\s\S]{0,600}?"url"\s*:\s*"(https?:[^"]+)"'),
+            (2, r'"url"\s*:\s*"(https?://[^"]*(?:kwaicdn|kwimgs|yximgs)\.com[^"]*\.(?:mp4|m3u8)[^"]*)"'),
+            (1, r'"url"\s*:\s*"(https?://[^"]+\.mp4[^"]*)"'),
+            (0, r'src="(https?://[^"]+\.mp4[^"]*)"'),
+        ):
+            for m in re.finditer(pat, unesc):
+                cand = _strip_kuaishou_watermark_url(m.group(1))
+                low = cand.lower()
+                if not cand.startswith("http"):
+                    continue
+                if any(bad in low for bad in ("avatar", "thumb", "poster", "/watermark/", "watermark=1", "ad_video")):
+                    continue
+                ctx = unesc[max(0, m.start() - 60):m.start()].lower()
+                if "downloadurl" in ctx:
+                    continue
+                vid_cands.append((prio, cand))
+
+        # 2. 若快手网页版 (www.kuaishou.com/short-video/<photoId>) 为客户端渲染，主动调用 GraphQL visionVideoDetail
+        if not vid_cands:
+            m_pid = (
+                re.search(r'/(?:short-video|photo|fw/photo)/([A-Za-z0-9_-]{6,32})', final_u)
+                or re.search(r'/(?:short-video|photo|fw/photo)/([A-Za-z0-9_-]{6,32})', url)
+                or re.search(r'"photoId"\s*:\s*"([A-Za-z0-9_-]{6,32})"', unesc)
+            )
+            if m_pid:
+                pid = m_pid.group(1)
+                gql_hdrs = {
+                    "User-Agent": desk_ua,
+                    "Referer": final_u,
+                    "Origin": "https://www.kuaishou.com",
+                    "Content-Type": "application/json",
+                }
+                try:
+                    from catcatch_app.core.server import get_cached_browser_credentials
+                    _kcred = get_cached_browser_credentials("www.kuaishou.com") or get_cached_browser_credentials("kuaishou.com")
+                    if _kcred and _kcred.get("cookie"):
+                        gql_hdrs["Cookie"] = _kcred["cookie"]
+                except Exception:
+                    pass
+                gql_payload = {
+                    "operationName": "visionVideoDetail",
+                    "variables": {"photoId": pid, "page": "detail"},
+                    "query": (
+                        "query visionVideoDetail($photoId: String, $page: String, $webPageArea: String) {"
+                        " visionVideoDetail(photoId: $photoId, page: $page, webPageArea: $webPageArea) {"
+                        " status type photo { id caption photoUrl h265Url manifest { adaptationSet { representation { url backupUrl } } } } } }"
+                    ),
+                }
+                try:
+                    gr = session.post("https://www.kuaishou.com/graphql", json=gql_payload, headers=gql_hdrs, timeout=8)
+                    if gr.status_code == 200:
+                        gjson = gr.json() or {}
+                        p_obj = ((gjson.get("data") or {}).get("visionVideoDetail") or {}).get("photo") or {}
+                        if p_obj.get("caption"):
+                            title = re.sub(r'[\r\n\t]+', ' ', str(p_obj["caption"])).strip()[:80] or title
+                        for k in ("photoUrl", "h265Url"):
+                            u_cand = _strip_kuaishou_watermark_url(p_obj.get(k) or "")
+                            if u_cand.startswith("http"):
+                                vid_cands.append((6 if k == "photoUrl" else 4, u_cand))
+                        for aset in ((p_obj.get("manifest") or {}).get("adaptationSet") or []):
+                            for rep in (aset.get("representation") or []):
+                                for ru in ([rep.get("url")] + list(rep.get("backupUrl") or [])):
+                                    rclean = _strip_kuaishou_watermark_url(ru or "")
+                                    if rclean.startswith("http"):
+                                        vid_cands.append((5, rclean))
+                except Exception:
+                    pass
+
+        if vid_cands:
+            vid_cands.sort(key=lambda x: x[0], reverse=True)
+            best_u = vid_cands[0][1]
+            return {
+                "success": True,
+                "title": title,
+                "url": best_u,
+                "alternate_urls": [u for _p, u in vid_cands[1:6] if u != best_u],
+                "media_type": "m3u8" if ".m3u8" in best_u.lower() else "video",
+                "duration": 0,
                 "resolution": "高清",
-                "headers": {"Referer": "https://www.kuaishou.com/"},
+                "headers": {"Referer": "https://www.kuaishou.com/", "User-Agent": primary_ua},
                 "error": ""
             }
 
         # 快手图集 (atlas) 提取
-        atlas_obj = _extract_json_object(html, '"atlas"')
+        atlas_obj = _extract_json_object(unesc, '"atlas"') or _extract_json_object(html, '"atlas"')
         if isinstance(atlas_obj, dict) and isinstance(atlas_obj.get("list"), list) and atlas_obj["list"]:
             cdns = atlas_obj.get("cdn") or atlas_obj.get("cdnList") or []
             cdn_host = ""
@@ -1742,7 +2311,7 @@ def _parse_kuaishou(url, session):
                     continue
                 img_u = p_str if p_str.startswith("http") else (f"https://{cdn_host.rstrip('/')}/{p_str.lstrip('/')}" if cdn_host else "")
                 if img_u:
-                    ks_imgs.append({"url": img_u, "media_type": "image"})
+                    ks_imgs.append({"url": _strip_kuaishou_watermark_url(img_u), "media_type": "image"})
             ks_res = _build_gallery_or_files_result(ks_imgs, title or "快手图集", {"Referer": "https://www.kuaishou.com/"}, series_type="gallery")
             if ks_res:
                 return ks_res
@@ -1752,18 +2321,43 @@ def _parse_kuaishou(url, session):
         return {"success": False, "title": "", "url": "", "error": f"快手解析失败: {e}"}
 
 
+def _resolve_xhs_clean_image_url(raw_u: str, session=None, probe_cache: dict = None) -> str:
+    """将小红书带水印后缀 (!nd_dft_wlteh_... / !nd_prv_wlteh_...) 尝试安全替换为无水印原画后缀 (!nd_dft_wgth_...)"""
+    u = str(raw_u or "").strip().replace("\\u0026", "&").replace("\\u002F", "/").replace("\\/", "/")
+    if not u.startswith("http"):
+        return ""
+    clean_cand = re.sub(r'!nd_(?:dft|prv)_wlteh_', '!nd_dft_wgth_', u)
+    if clean_cand != u and session is not None:
+        key = clean_cand.split("?")[0]
+        if probe_cache is not None and key in probe_cache:
+            return clean_cand if probe_cache[key] else u
+        ok_probe = False
+        try:
+            hr = session.head(clean_cand, headers={"Referer": "https://www.xiaohongshu.com/"}, timeout=2.5, allow_redirects=True)
+            ok_probe = hr.status_code in (200, 206)
+        except Exception:
+            ok_probe = False
+        if probe_cache is not None:
+            probe_cache[key] = ok_probe
+        return clean_cand if ok_probe else u
+    return clean_cand
+
+
 def _parse_xiaohongshu(url, session):
-    """小红书视频笔记解析"""
+    """小红书无水印视频与原画图集解析"""
     try:
         resp = session.get(url, allow_redirects=True, timeout=8)
-        html = resp.text
+        html = resp.text or ""
+        unesc = _unescape_web_html(html)
 
-        m_title = re.search(r'<meta name="description" content="([^"]+)"', html)
-        title = m_title.group(1)[:50].strip() if m_title else "小红书视频"
+        m_title = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
+        title = m_title.group(1)[:60].strip() if m_title else "小红书视频"
 
-        m_video = re.search(r'originVideoKey":"([^"]+)"', html)
+        # 1. originVideoKey 原画无水印视频直链（在反转义后文本上匹配，避免 \/ 或 \u002F 截断）
+        m_video = re.search(r'"originVideoKey"\s*:\s*"([^"]+)"', unesc)
         if m_video:
-            video_url = f"https://sns-video-bd.xhscdn.com/{m_video.group(1)}"
+            v_key = m_video.group(1).lstrip("/")
+            video_url = f"https://sns-video-bd.xhscdn.com/{v_key}"
             return {
                 "success": True,
                 "title": title,
@@ -1775,25 +2369,45 @@ def _parse_xiaohongshu(url, session):
                 "error": ""
             }
 
-        # 小红书图文笔记解析 (window.__INITIAL_STATE__ imageList / og:image)
-        unesc = _unescape_web_html(html)
+        # 1b. stream.h264 / h265 masterUrl 无水印流提取
+        m_master = re.search(r'"masterUrl"\s*:\s*"(https?://[^"]+xhscdn\.com/[^"]+\.mp4[^"]*)"', unesc, re.I)
+        if m_master:
+            v_url = _strip_kuaishou_watermark_url(m_master.group(1))
+            return {
+                "success": True,
+                "title": title,
+                "url": v_url,
+                "media_type": "video",
+                "duration": 0,
+                "resolution": "高清",
+                "headers": {"Referer": "https://www.xiaohongshu.com/"},
+                "error": ""
+            }
+
+        # 2. 小红书图文笔记解析：优先 urlDefault 并按图片主干去重，避免重复抓取带水印缩略图 urlPre
         xhs_title = title
         m_xhs_t = re.search(r'<title>([^<]+)</title>', html, re.I)
         if m_xhs_t and (not xhs_title or xhs_title == "小红书视频"):
             xhs_title = m_xhs_t.group(1).replace("- 小红书", "").strip() or "小红书图文"
         xhs_imgs = []
-        seen_xhs = set()
+        seen_stems = set()
+        probe_cache = {}
         for pat in (
-            r'"(?:urlDefault|urlPre|url)"\s*:\s*"(https?://[^"]+(?:xhscdn\.com|xiaohongshu\.com)[^"]+)"',
+            r'"urlDefault"\s*:\s*"(https?://[^"]+(?:xhscdn\.com|xiaohongshu\.com)[^"]+)"',
+            r'"url"\s*:\s*"(https?://[^"]+(?:xhscdn\.com|xiaohongshu\.com)[^"]+)"',
             r'<meta[^>]+(?:name|property)=["\']og:image["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+            r'"urlPre"\s*:\s*"(https?://[^"]+(?:xhscdn\.com|xiaohongshu\.com)[^"]+)"',
         ):
             for m in re.finditer(pat, unesc, re.I):
                 u = m.group(1).strip()
                 if any(bad in u.lower() for bad in ("avatar", "favicon", "logo", "emoji")):
                     continue
-                if u not in seen_xhs:
-                    seen_xhs.add(u)
-                    xhs_imgs.append({"url": u, "media_type": "image"})
+                stem = u.split("!")[0].split("?")[0].rsplit("/", 1)[-1] or u
+                if stem in seen_stems:
+                    continue
+                seen_stems.add(stem)
+                clean_img = _resolve_xhs_clean_image_url(u, session=session, probe_cache=probe_cache)
+                xhs_imgs.append({"url": clean_img or u, "media_type": "image"})
         xhs_res = _build_gallery_or_files_result(xhs_imgs, xhs_title or "小红书图文", {"Referer": "https://www.xiaohongshu.com/"}, series_type="gallery")
         if xhs_res:
             return xhs_res

@@ -4,7 +4,9 @@ import android.content.Context
 import android.util.Base64
 import android.webkit.CookieManager
 import kotlinx.coroutines.*
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URL
@@ -295,6 +297,8 @@ object VideoParser {
         val rawRes = when {
             host.contains("bilibili.com") || host.contains("b23.tv") -> parseBilibili(targetUrl, extraHeaders)
             host.contains("douyin.com") || host.contains("iesdouyin.com") -> parseDouyin(targetUrl)
+            host.contains("youtube.com") || host.contains("youtu.be") || host.contains("youtube-nocookie.com") -> parseYouTube(targetUrl)
+            host.contains("tiktok.com") || host.contains("tiktokv.com") || host.contains("musical.ly") -> parseTikTok(targetUrl)
             host.contains("kuaishou.com") || host.contains("chenzhongtech.com") -> parseKuaishou(targetUrl)
             host.contains("xiaohongshu.com") || host.contains("xhslink.com") -> parseXiaohongshu(targetUrl)
             else -> parseGenericWeb(targetUrl, extraHeaders)
@@ -869,26 +873,47 @@ object VideoParser {
     }
 
     private fun pickBestDouyinImageUrl(imgNode: JSONObject): String {
-        val cands = mutableListOf<String>()
-        for (k in listOf("download_url_list", "downloadUrlList", "url_list", "urlList")) {
+        val noWmCands = mutableListOf<String>()
+        val fallbackCands = mutableListOf<String>()
+        fun isWatermarkedImg(u: String): Boolean {
+            val l = u.lowercase()
+            return l.contains("tplv-dy-water") || l.contains("watermark=1") || l.contains("is_watermark=1") || l.contains("/watermark/")
+        }
+        // 严格优先 url_list / urlList（无水印原图）；绝不因扩展名过滤跨入带水印的 download_url_list
+        for (k in listOf("url_list", "urlList")) {
             val arr = imgNode.optJSONArray(k) ?: continue
             for (i in 0 until arr.length()) {
                 val u = decodeDouyinUrl(arr.optString(i, ""))
-                if (u.startsWith("http")) cands.add(u)
+                if (u.startsWith("http")) {
+                    if (isWatermarkedImg(u)) fallbackCands.add(u) else noWmCands.add(u)
+                }
             }
         }
-        if (cands.isEmpty()) {
+        if (noWmCands.isEmpty()) {
             for (k in listOf("url", "uri", "src")) {
                 val v = imgNode.optString(k, "")
-                if (v.startsWith("http")) cands.add(v)
+                if (v.startsWith("http")) {
+                    val u = cleanResourceWatermarkUrl(v)
+                    if (isWatermarkedImg(u)) fallbackCands.add(u) else noWmCands.add(u)
+                }
             }
         }
-        if (cands.isEmpty()) return ""
-        cands.firstOrNull { u ->
+        val pool = if (noWmCands.isNotEmpty()) noWmCands else {
+            for (k in listOf("download_url_list", "downloadUrlList")) {
+                val arr = imgNode.optJSONArray(k) ?: continue
+                for (i in 0 until arr.length()) {
+                    val u = decodeDouyinUrl(arr.optString(i, ""))
+                    if (u.startsWith("http") && !isWatermarkedImg(u)) fallbackCands.add(u)
+                }
+            }
+            fallbackCands
+        }
+        if (pool.isEmpty()) return ""
+        pool.firstOrNull { u ->
             val p = u.lowercase().substringBefore("?")
             listOf(".jpg", ".jpeg", ".png", ".webp").any { p.endsWith(it) || p.contains(it) }
         }?.let { return it }
-        return cands.firstOrNull { !it.lowercase().contains(".heic") } ?: cands.last()
+        return pool.firstOrNull { !it.lowercase().contains(".heic") } ?: pool.first()
     }
 
     private fun extractDouyinGallery(item: JSONObject, fallbackTitle: String): ParseResult? {
@@ -982,16 +1007,54 @@ object VideoParser {
         )
     }
 
+    private fun stripDouyinWatermarkUrl(rawUrl: String): String {
+        var u = rawUrl.trim()
+            .replace("\\u0026", "&")
+            .replace("\\u002F", "/")
+            .replace("\\/", "/")
+            .replace("playwm", "play")
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return u
+        try {
+            val uri = android.net.Uri.parse(u)
+            val qLow = (uri.query ?: "").lowercase()
+            val isPlayEp = Regex("/aweme/v\\d+/play/?$", RegexOption.IGNORE_CASE).containsMatchIn(uri.path ?: "")
+            val hasSig = listOf("signature=", "x-expires=", "tk=", "is_ssr=", "x-signature=").any { qLow.contains(it) }
+            if (isPlayEp || (!hasSig && (qLow.contains("watermark=") || qLow.contains("logo_name=") || qLow.contains("is_watermark=")))) {
+                val b = uri.buildUpon().clearQuery()
+                for (name in uri.queryParameterNames) {
+                    val lowName = name.lowercase()
+                    if (lowName == "logo_name") continue
+                    val value = uri.getQueryParameter(name) ?: ""
+                    if (lowName == "watermark" || lowName == "is_watermark") {
+                        b.appendQueryParameter(name, "0")
+                    } else {
+                        b.appendQueryParameter(name, value)
+                    }
+                }
+                u = b.build().toString()
+            }
+        } catch (_: Exception) {}
+        return u
+    }
+
+    internal fun cleanResourceWatermarkUrl(rawUrl: String): String {
+        val s0 = stripDouyinWatermarkUrl(rawUrl)
+        if (!s0.startsWith("http://") && !s0.startsWith("https://")) return s0
+        val afterKs = stripKuaishouWatermarkUrl(s0)
+        // 小红书无水印图片模板后缀替换
+        return Regex("!nd_(?:dft|prv)_wlteh_").replace(afterKs, "!nd_dft_wgth_")
+    }
+
     private fun decodeDouyinUrl(rawVal: String): String {
         val s = rawVal.trim()
         if (s.isEmpty()) return ""
-        if (s.startsWith("http://") || s.startsWith("https://")) return s.replace("playwm", "play")
-        if (s.startsWith("//")) return "https:" + s.replace("playwm", "play")
+        if (s.startsWith("http://") || s.startsWith("https://")) return stripDouyinWatermarkUrl(s)
+        if (s.startsWith("//")) return stripDouyinWatermarkUrl("https:$s")
         return try {
             val decoded = String(android.util.Base64.decode(s, android.util.Base64.DEFAULT), Charsets.UTF_8).trim()
             when {
-                decoded.startsWith("http://") || decoded.startsWith("https://") -> decoded.replace("playwm", "play")
-                decoded.startsWith("//") -> "https:" + decoded.replace("playwm", "play")
+                decoded.startsWith("http://") || decoded.startsWith("https://") -> stripDouyinWatermarkUrl(decoded)
+                decoded.startsWith("//") -> stripDouyinWatermarkUrl("https:$decoded")
                 else -> ""
             }
         } catch (_: Exception) {
@@ -1181,11 +1244,24 @@ object VideoParser {
                 val built = buildDouyinParseResult(htmlItem, title, mobHeaders)
                 if (built != null) return built
             }
-            val mPlay = Regex("\"play_addr\":\\{\"uri\":\"[^\"]*\",\"url_list\":\\[\"([^\"]+)\"").find(decoded)
-                ?: Regex("\"(https://[^\\s\"'<>]+\\.douyinvod\\.com/[^\\s\"'<>]+)\"").find(decoded)
-            if (mPlay != null) {
-                val rawUrl = mPlay.groupValues[1].replace("\\u0026", "&").replace("playwm", "play")
-                ParseResult(true, title, rawUrl, mediaType = "video", resolution = "1080P", headers = mutableMapOf("User-Agent" to MOBILE_UA, "Referer" to "https://www.douyin.com/"))
+            var cleanPlayUrl = ""
+            for (pat in listOf(
+                Regex("\"play_addr\":\\{\"uri\":\"[^\"]*\",\"url_list\":\\[\"([^\"]+)\""),
+                Regex("\"(https://[^\\s\"'<>]+\\.douyinvod\\.com/[^\\s\"'<>]+)\"")
+            )) {
+                for (mr in pat.findAll(decoded)) {
+                    val ctx = decoded.substring((mr.range.first - 80).coerceAtLeast(0), mr.range.first).lowercase()
+                    if (ctx.contains("download_addr") || ctx.contains("downloadaddr")) continue
+                    val cand = stripDouyinWatermarkUrl(mr.groupValues[1])
+                    if (cand.startsWith("http")) {
+                        cleanPlayUrl = cand
+                        break
+                    }
+                }
+                if (cleanPlayUrl.isNotEmpty()) break
+            }
+            if (cleanPlayUrl.isNotEmpty()) {
+                ParseResult(true, title, cleanPlayUrl, mediaType = "video", resolution = "1080P", headers = mutableMapOf("User-Agent" to MOBILE_UA, "Referer" to "https://www.douyin.com/"))
             } else {
                 ParseResult(false, title = title, error = "NEED_WEBVIEW:抖音当前链接启用了动态 JS 验证")
             }
@@ -1194,16 +1270,376 @@ object VideoParser {
         }
     }
 
+    private fun findTikTokItem(obj: Any?): JSONObject? {
+        when (obj) {
+            is JSONObject -> {
+                val vid = obj.optJSONObject("video")
+                if (vid != null && (vid.optString("playAddr").isNotBlank() || vid.optJSONArray("bitrateInfo") != null || obj.optJSONObject("imagePost") != null)) {
+                    return obj
+                }
+                obj.optJSONObject("itemStruct")?.let { return it }
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val found = findTikTokItem(obj.opt(keys.next()))
+                    if (found != null) return found
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until obj.length()) {
+                    val found = findTikTokItem(obj.opt(i))
+                    if (found != null) return found
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseTikTok(url: String): ParseResult {
+        return try {
+            val hdrs = mutableMapOf("User-Agent" to UA, "Referer" to "https://www.tiktok.com/")
+            val pageRes = httpGetWithCookies(url, hdrs)
+            val html = pageRes.body
+            val unesc = unescapeWebHtml(html)
+            val title = Regex("<title>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+                ?.replace(" | TikTok", "")?.trim()?.ifBlank { "TikTok Video" } ?: "TikTok Video"
+
+            val item = listOf("<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\"", "<script id=\"SIGI_STATE\"", "\"itemInfo\"")
+                .firstNotNullOfOrNull { marker -> extractJsonVar(html, marker)?.let { findTikTokItem(it) } }
+            if (item != null) {
+                val desc = item.optString("desc").trim().ifBlank { title }.replace(Regex("[\\r\\n\\t]+"), " ").take(80)
+                val imgPost = item.optJSONObject("imagePost")?.optJSONArray("images")
+                if (imgPost != null && imgPost.length() > 0) {
+                    val imgs = mutableListOf<Triple<String, String, String>>()
+                    for (i in 0 until imgPost.length()) {
+                        val ul = imgPost.optJSONObject(i)?.optJSONObject("imageURL")?.optJSONArray("urlList")
+                        val u = if (ul != null && ul.length() > 0) stripDouyinWatermarkUrl(ul.optString(0)) else ""
+                        if (u.startsWith("http")) imgs.add(Triple(u, "image", ""))
+                    }
+                    buildGalleryOrFilesResult(imgs, desc, mutableMapOf("User-Agent" to UA, "Referer" to "https://www.tiktok.com/"), "gallery")?.let { return it }
+                }
+                val video = item.optJSONObject("video")
+                if (video != null) {
+                    var bestUrl = ""
+                    var bestScore = -1L
+                    var bestRes = "1080P"
+                    val brArr = video.optJSONArray("bitrateInfo")
+                    if (brArr != null) {
+                        for (i in 0 until brArr.length()) {
+                            val br = brArr.optJSONObject(i) ?: continue
+                            val pa = br.optJSONObject("PlayAddr") ?: br.optJSONObject("playAddr") ?: continue
+                            val ul = pa.optJSONArray("UrlList") ?: pa.optJSONArray("urlList") ?: continue
+                            val h = pa.optInt("Height", video.optInt("height", 0))
+                            val w = pa.optInt("Width", video.optInt("width", 0))
+                            val bRate = br.optLong("Bitrate", br.optLong("bitrate", 0L))
+                            val shortSide = if (w > 0 && h > 0) minOf(w, h) else maxOf(w, h)
+                            val score = shortSide * 10000000L + bRate
+                            for (j in 0 until ul.length()) {
+                                val cu = stripDouyinWatermarkUrl(ul.optString(j))
+                                if (cu.startsWith("http") && !cu.lowercase().contains("watermark=1") && score > bestScore) {
+                                    bestScore = score
+                                    bestUrl = cu
+                                    if (h > 0) bestRes = "${h}P"
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if (bestUrl.isBlank()) {
+                        val pa = stripDouyinWatermarkUrl(video.optString("playAddr"))
+                        if (pa.startsWith("http")) bestUrl = pa
+                    }
+                    if (bestUrl.startsWith("http")) {
+                        return ParseResult(
+                            success = true,
+                            title = desc,
+                            url = bestUrl,
+                            mediaType = "video",
+                            resolution = bestRes,
+                            durationSec = video.optInt("duration", 0),
+                            coverUrl = video.optString("originCover").ifBlank { video.optString("cover") },
+                            headers = mutableMapOf("User-Agent" to UA, "Referer" to "https://www.tiktok.com/")
+                        )
+                    }
+                }
+            }
+            val mPa = Regex("\"playAddr\"\\s*:\\s*\"(https?://[^\"]+)\"").find(unesc)
+            if (mPa != null) {
+                return ParseResult(true, title, stripDouyinWatermarkUrl(mPa.groupValues[1]), mediaType = "video", resolution = "1080P", headers = mutableMapOf("User-Agent" to UA, "Referer" to "https://www.tiktok.com/"))
+            }
+            parseGenericWeb(pageRes.finalUrl, hdrs)
+        } catch (e: Exception) {
+            ParseResult(false, error = "TikTok 解析失败: ${e.message}")
+        }
+    }
+
+    internal fun extractYouTubeVideoId(url: String): String {
+        val m = Regex("(?:youtu\\.be/|/shorts/|/embed/|/live/|/v/|[?&]v=)([A-Za-z0-9_-]{11})").find(url)
+        return m?.groupValues?.getOrNull(1) ?: ""
+    }
+
+    private fun parseYouTubeStreamingJson(playerObj: JSONObject, pageUrl: String, clientUa: String): ParseResult? {
+        val sd = playerObj.optJSONObject("streamingData") ?: return null
+        val vd = playerObj.optJSONObject("videoDetails") ?: JSONObject()
+        val title = vd.optString("title").trim().ifBlank { "YouTube Video" }
+            .replace(Regex("[\\r\\n\\t]+"), " ").take(90)
+        val duration = vd.optString("lengthSeconds").toIntOrNull() ?: 0
+        val thumbs = vd.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+        val cover = if (thumbs != null && thumbs.length() > 0) thumbs.optJSONObject(thumbs.length() - 1)?.optString("url") ?: "" else ""
+
+        data class YtTrack(val url: String, val score: Long, val height: Int)
+        val vids = mutableListOf<YtTrack>()
+        val auds = mutableListOf<YtTrack>()
+        val progs = mutableListOf<YtTrack>()
+
+        val af = sd.optJSONArray("adaptiveFormats")
+        if (af != null) {
+            for (i in 0 until af.length()) {
+                val f = af.optJSONObject(i) ?: continue
+                val u = f.optString("url").trim()
+                if (!u.startsWith("http")) continue
+                val mt = f.optString("mimeType").lowercase()
+                val br = f.optLong("bitrate", 0L)
+                if (mt.startsWith("video/")) {
+                    val h = f.optInt("height", 0)
+                    val cScore = if (mt.contains("avc1") || mt.contains("video/mp4")) 2L else 1L
+                    vids.add(YtTrack(u, h * 100000000L + cScore * 10000000L + br, h))
+                } else if (mt.startsWith("audio/")) {
+                    val aScore = if (mt.contains("audio/mp4") || mt.contains("mp4a")) 2L else 1L
+                    auds.add(YtTrack(u, aScore * 100000000L + br, 0))
+                }
+            }
+        }
+        val pf = sd.optJSONArray("formats")
+        if (pf != null) {
+            for (i in 0 until pf.length()) {
+                val f = pf.optJSONObject(i) ?: continue
+                val u = f.optString("url").trim()
+                if (!u.startsWith("http")) continue
+                val h = f.optInt("height", 0)
+                val br = f.optLong("bitrate", 0L)
+                progs.add(YtTrack(u, h * 10000000L + br, h))
+            }
+        }
+        vids.sortByDescending { it.score }
+        auds.sortByDescending { it.score }
+        progs.sortByDescending { it.score }
+
+        val hdrs = mutableMapOf("User-Agent" to clientUa, "Referer" to pageUrl)
+        if (vids.isNotEmpty() && auds.isNotEmpty()) {
+            val bestV = vids.first()
+            val bestA = auds.first()
+            return ParseResult(
+                success = true,
+                title = title,
+                url = bestV.url,
+                audioUrl = bestA.url,
+                mediaType = "dual_dash",
+                durationSec = duration,
+                resolution = if (bestV.height > 0) "${bestV.height}P" else "1080P",
+                coverUrl = cover,
+                headers = hdrs,
+                format = "mp4"
+            )
+        }
+        if (progs.isNotEmpty()) {
+            val bestP = progs.first()
+            return ParseResult(
+                success = true,
+                title = title,
+                url = bestP.url,
+                mediaType = "video",
+                durationSec = duration,
+                resolution = if (bestP.height > 0) "${bestP.height}P" else "720P",
+                coverUrl = cover,
+                headers = hdrs,
+                format = "mp4"
+            )
+        }
+        return null
+    }
+
+    private fun parseYouTube(url: String): ParseResult {
+        val videoId = extractYouTubeVideoId(url)
+        if (videoId.isBlank()) {
+            return parseGenericWeb(url, mutableMapOf("User-Agent" to UA))
+        }
+        data class ClientSpec(val ua: String, val clientObj: JSONObject)
+        val clients = listOf(
+            ClientSpec(
+                "Mozilla/5.0 (Linux; Android 14; Quest 3) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/36.0.0.0 Chrome/131.0.0.0 VR Safari/537.36",
+                JSONObject().apply {
+                    put("clientName", "ANDROID_VR")
+                    put("clientVersion", "1.60.19")
+                    put("osName", "Android")
+                    put("osVersion", "14")
+                    put("androidSdkVersion", 34)
+                    put("hl", "zh-CN")
+                    put("gl", "US")
+                }
+            ),
+            ClientSpec(
+                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
+                JSONObject().apply {
+                    put("clientName", "IOS")
+                    put("clientVersion", "19.45.4")
+                    put("deviceMake", "Apple")
+                    put("deviceModel", "iPhone16,2")
+                    put("osName", "iPhone")
+                    put("osVersion", "18.1.0.22B83")
+                    put("hl", "zh-CN")
+                    put("gl", "US")
+                }
+            )
+        )
+        for (spec in clients) {
+            try {
+                val payload = JSONObject().apply {
+                    put("videoId", videoId)
+                    put("context", JSONObject().apply { put("client", spec.clientObj) })
+                    put("contentCheckOk", true)
+                    put("racyCheckOk", true)
+                }
+                val req = Request.Builder()
+                    .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .header("User-Agent", spec.ua)
+                    .header("Origin", "https://www.youtube.com")
+                    .build()
+                HttpClientProvider.getClient().newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val raw = resp.body?.string() ?: "{}"
+                        parseYouTubeStreamingJson(JSONObject(raw), url, spec.ua)?.let { return it }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        return try {
+            val pageRes = httpGetWithCookies(url, mutableMapOf("User-Agent" to UA))
+            val obj = extractJsonVar(pageRes.body, "ytInitialPlayerResponse")
+            if (obj != null) {
+                parseYouTubeStreamingJson(obj, pageRes.finalUrl, UA)?.let { return it }
+            }
+            parseGenericWeb(pageRes.finalUrl, mutableMapOf("User-Agent" to UA))
+        } catch (e: Exception) {
+            ParseResult(false, error = "YouTube 解析失败: ${e.message}")
+        }
+    }
+
+    private fun stripKuaishouWatermarkUrl(rawU: String): String {
+        var u = rawU.trim().replace("\\u0026", "&").replace("\\u002F", "/").replace("\\/", "/")
+        if (u.startsWith("//")) u = "https:$u"
+        try {
+            val uri = android.net.Uri.parse(u)
+            val qLow = (uri.query ?: "").lowercase()
+            if (qLow.contains("watermark=1") || qLow.contains("watermark=true")) {
+                val b = uri.buildUpon().clearQuery()
+                for (name in uri.queryParameterNames) {
+                    val valStr = uri.getQueryParameter(name) ?: ""
+                    b.appendQueryParameter(name, if (name.equals("watermark", true)) "0" else valStr)
+                }
+                u = b.build().toString()
+            }
+        } catch (_: Exception) {}
+        return u
+    }
+
     private fun parseKuaishou(url: String): ParseResult {
         return try {
-            val h = mutableMapOf<String, String>()
-            val pageRes = httpGetWithCookies(url, h)
-            val html = pageRes.body
-            val mVid = Regex("\"(?:photoUrl|url)\":\"(https?://[^\"]+\\.mp4[^\"]*)\"").find(html)
-            if (mVid != null) {
-                ParseResult(true, "快手视频", mVid.groupValues[1].replace("\\u0026", "&"), mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.kuaishou.com/"))
+            val isWebDetail = listOf("www.kuaishou.com/short-video", "www.kuaishou.com/f/", "/fw/photo/").any { url.lowercase().contains(it) }
+            val primaryUa = if (isWebDetail) UA else MOBILE_UA
+            val h = mutableMapOf("User-Agent" to primaryUa, "Referer" to "https://www.kuaishou.com/")
+            var pageRes = httpGetWithCookies(url, h)
+            var html = pageRes.body
+            if (!html.contains("srcNoMark") && !html.contains("photoUrl") && !html.contains("mainMvUrls")) {
+                val altUa = if (primaryUa == UA) MOBILE_UA else UA
+                val altRes = httpGetWithCookies(pageRes.finalUrl.ifBlank { url }, mutableMapOf("User-Agent" to altUa, "Referer" to "https://www.kuaishou.com/"))
+                if (altRes.body.length > html.length) {
+                    html = altRes.body
+                    pageRes = altRes
+                }
+            }
+            val finalUrl = pageRes.finalUrl.ifBlank { url }
+            val unesc = unescapeWebHtml(html)
+            val mCap = Regex("\"(?:caption|shareDesc|title)\"\\s*:\\s*\"([^\"\\\\]{2,120})\"").find(unesc)?.groupValues?.get(1)?.trim()
+            val mTitle = Regex("<title>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)?.split("-")?.firstOrNull()?.trim()
+            var title = (mCap?.ifBlank { null } ?: mTitle?.ifBlank { null } ?: "快手视频").replace(Regex("[\\r\\n\\t]+"), " ").take(80)
+
+            var bestUrl = ""
+            var bestPrio = -1
+            for ((prio, pat) in listOf(
+                6 to Regex("\"srcNoMark\"\\s*:\\s*\"(https?:[^\"]+)\""),
+                5 to Regex("\"photoUrl\"\\s*:\\s*\"(https?:[^\"]+)\""),
+                4 to Regex("\"mainMvUrls\"\\s*:\\s*\\[\\s*\\{[^}]*?\"url\"\\s*:\\s*\"(https?:[^\"]+)\""),
+                3 to Regex("\"representation\"\\s*:\\s*\\[[\\s\\S]{0,600}?\"url\"\\s*:\\s*\"(https?:[^\"]+)\""),
+                2 to Regex("\"url\"\\s*:\\s*\"(https?://[^\"]*(?:kwaicdn|kwimgs|yximgs)\\.com[^\"]*\\.(?:mp4|m3u8)[^\"]*)\""),
+                1 to Regex("\"url\"\\s*:\\s*\"(https?://[^\"]+\\.mp4[^\"]*)\"")
+            )) {
+                for (m in pat.findAll(unesc)) {
+                    val cand = stripKuaishouWatermarkUrl(m.groupValues[1])
+                    val low = cand.lowercase()
+                    if (!cand.startsWith("http")) continue
+                    if (listOf("avatar", "thumb", "poster", "/watermark/", "watermark=1", "ad_video").any { low.contains(it) }) continue
+                    val ctx = unesc.substring((m.range.first - 60).coerceAtLeast(0), m.range.first).lowercase()
+                    if (ctx.contains("downloadurl")) continue
+                    if (prio > bestPrio) {
+                        bestPrio = prio
+                        bestUrl = cand
+                        break
+                    }
+                }
+                if (bestUrl.isNotEmpty() && bestPrio >= 4) break
+            }
+
+            if (bestUrl.isEmpty()) {
+                val mPid = Regex("/(?:short-video|photo|fw/photo)/([A-Za-z0-9_-]{6,32})").find(finalUrl)
+                    ?: Regex("/(?:short-video|photo|fw/photo)/([A-Za-z0-9_-]{6,32})").find(url)
+                    ?: Regex("\"photoId\"\\s*:\\s*\"([A-Za-z0-9_-]{6,32})\"").find(unesc)
+                if (mPid != null) {
+                    val pid = mPid.groupValues[1]
+                    try {
+                        val payload = JSONObject().apply {
+                            put("operationName", "visionVideoDetail")
+                            put("variables", JSONObject().apply {
+                                put("photoId", pid)
+                                put("page", "detail")
+                            })
+                            put("query", "query visionVideoDetail(\$photoId: String, \$page: String, \$webPageArea: String) { visionVideoDetail(photoId: \$photoId, page: \$page, webPageArea: \$webPageArea) { status type photo { id caption photoUrl h265Url manifest { adaptationSet { representation { url backupUrl } } } } } }")
+                        }
+                        val ck = readWebViewCookie(finalUrl).ifBlank { readWebViewCookie("https://www.kuaishou.com/") }
+                        val reqB = Request.Builder()
+                            .url("https://www.kuaishou.com/graphql")
+                            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                            .header("User-Agent", UA)
+                            .header("Referer", finalUrl)
+                            .header("Origin", "https://www.kuaishou.com")
+                        if (ck.isNotBlank()) reqB.header("Cookie", ck)
+                        HttpClientProvider.getClient().newCall(reqB.build()).execute().use { resp ->
+                            if (resp.isSuccessful) {
+                                val g = JSONObject(resp.body?.string() ?: "{}")
+                                val photo = g.optJSONObject("data")?.optJSONObject("visionVideoDetail")?.optJSONObject("photo")
+                                if (photo != null) {
+                                    photo.optString("caption", "").takeIf { it.isNotBlank() }?.let {
+                                        title = it.replace(Regex("[\\r\\n\\t]+"), " ").trim().take(80)
+                                    }
+                                    val pu = stripKuaishouWatermarkUrl(photo.optString("photoUrl", ""))
+                                    if (pu.startsWith("http")) bestUrl = pu
+                                    if (bestUrl.isEmpty()) {
+                                        val aset = photo.optJSONObject("manifest")?.optJSONArray("adaptationSet")
+                                        val reps = aset?.optJSONObject(0)?.optJSONArray("representation")
+                                        val ru = stripKuaishouWatermarkUrl(reps?.optJSONObject(0)?.optString("url", "") ?: "")
+                                        if (ru.startsWith("http")) bestUrl = ru
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
+
+            if (bestUrl.isNotEmpty()) {
+                ParseResult(true, title, bestUrl, mediaType = if (bestUrl.lowercase().contains(".m3u8")) "m3u8" else "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.kuaishou.com/", "User-Agent" to primaryUa))
             } else {
-                val atlasObj = extractJsonVar(html, "\"atlas\"")
+                val atlasObj = extractJsonVar(unesc, "\"atlas\"") ?: extractJsonVar(html, "\"atlas\"")
                 val imgList = atlasObj?.optJSONArray("list")
                 if (imgList != null && imgList.length() > 0) {
                     val cdnArr = atlasObj.optJSONArray("cdn") ?: atlasObj.optJSONArray("cdnList")
@@ -1215,9 +1651,9 @@ object VideoParser {
                         val p = imgList.optString(i).trim()
                         if (p.isBlank()) continue
                         val u = if (p.startsWith("http")) p else if (cdnHost.isNotBlank()) "https://${cdnHost.trimEnd('/')}/${p.trimStart('/')}" else ""
-                        if (u.startsWith("http")) ksImgs.add(Triple(u, "image", ""))
+                        if (u.startsWith("http")) ksImgs.add(Triple(stripKuaishouWatermarkUrl(u), "image", ""))
                     }
-                    buildGalleryOrFilesResult(ksImgs, "快手图集", mutableMapOf("Referer" to "https://www.kuaishou.com/"), "gallery")?.let { return it }
+                    buildGalleryOrFilesResult(ksImgs, title.ifBlank { "快手图集" }, mutableMapOf("Referer" to "https://www.kuaishou.com/"), "gallery")?.let { return it }
                 }
                 parseGenericWeb(pageRes.finalUrl, h)
             }
@@ -1226,29 +1662,57 @@ object VideoParser {
         }
     }
 
+    private fun resolveXhsCleanImageUrl(rawU: String, probeCache: MutableMap<String, Boolean>): String {
+        val u = rawU.trim().replace("\\u0026", "&").replace("\\u002F", "/").replace("\\/", "/")
+        if (!u.startsWith("http")) return ""
+        val cleanCand = Regex("!nd_(?:dft|prv)_wlteh_").replace(u, "!nd_dft_wgth_")
+        if (cleanCand == u) return u
+        val key = cleanCand.substringBefore("?")
+        probeCache[key]?.let { return if (it) cleanCand else u }
+        val ok = try {
+            val req = Request.Builder().url(cleanCand).head().header("Referer", "https://www.xiaohongshu.com/").header("User-Agent", UA).build()
+            HttpClientProvider.getClient().newCall(req).execute().use { it.code in 200..299 }
+        } catch (_: Exception) { false }
+        probeCache[key] = ok
+        return if (ok) cleanCand else u
+    }
+
     private fun parseXiaohongshu(url: String): ParseResult {
         return try {
             val h = mutableMapOf<String, String>()
             val pageRes = httpGetWithCookies(url, h)
             val html = pageRes.body
-            val mKey = Regex("originVideoKey\":\"([^\"]+)\"").find(html)
+            val unesc = unescapeWebHtml(html)
+            val noteTitle = Regex("<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)
+                ?.groupValues?.get(1)?.take(60)?.trim()?.ifBlank { "小红书视频" } ?: "小红书视频"
+            val mKey = Regex("\"originVideoKey\"\\s*:\\s*\"([^\"]+)\"").find(unesc)
             if (mKey != null) {
-                ParseResult(true, "小红书视频", "https://sns-video-bd.xhscdn.com/${mKey.groupValues[1]}", mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"))
+                val key = mKey.groupValues[1].trimStart('/')
+                ParseResult(true, noteTitle, "https://sns-video-bd.xhscdn.com/$key", mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"))
             } else {
-                val unesc = unescapeWebHtml(html)
+                val mMaster = Regex("\"masterUrl\"\\s*:\\s*\"(https?://[^\"]+xhscdn\\.com/[^\"]+\\.mp4[^\"]*)\"", RegexOption.IGNORE_CASE).find(unesc)
+                if (mMaster != null) {
+                    return ParseResult(true, noteTitle, stripKuaishouWatermarkUrl(mMaster.groupValues[1]), mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"))
+                }
                 val xhsTitle = Regex("<title>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
-                    ?.replace("- 小红书", "")?.trim()?.ifBlank { "小红书图文" } ?: "小红书图文"
+                    ?.replace("- 小红书", "")?.trim()?.ifBlank { noteTitle } ?: noteTitle
                 val xhsImgs = mutableListOf<Triple<String, String, String>>()
-                val seenXhs = HashSet<String>()
+                val seenStems = HashSet<String>()
+                val probeCache = HashMap<String, Boolean>()
                 for (re in listOf(
-                    Regex("\"(?:urlDefault|urlPre|url)\"\\s*:\\s*\"(https?://[^\"]+(?:xhscdn\\.com|xiaohongshu\\.com)[^\"]+)\"", RegexOption.IGNORE_CASE),
-                    Regex("<meta[^>]+(?:name|property)=[\"']og:image[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                    Regex("\"urlDefault\"\\s*:\\s*\"(https?://[^\"]+(?:xhscdn\\.com|xiaohongshu\\.com)[^\"]+)\"", RegexOption.IGNORE_CASE),
+                    Regex("\"url\"\\s*:\\s*\"(https?://[^\"]+(?:xhscdn\\.com|xiaohongshu\\.com)[^\"]+)\"", RegexOption.IGNORE_CASE),
+                    Regex("<meta[^>]+(?:name|property)=[\"']og:image[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE),
+                    Regex("\"urlPre\"\\s*:\\s*\"(https?://[^\"]+(?:xhscdn\\.com|xiaohongshu\\.com)[^\"]+)\"", RegexOption.IGNORE_CASE)
                 )) {
                     for (m in re.findAll(unesc)) {
                         val u = m.groupValues[1].trim()
                         val low = u.lowercase()
                         if (listOf("avatar", "favicon", "logo", "emoji").any { low.contains(it) }) continue
-                        if (seenXhs.add(u)) xhsImgs.add(Triple(u, "image", ""))
+                        val stem = u.substringBefore("!").substringBefore("?").substringAfterLast("/").ifBlank { u }
+                        if (!seenStems.add(stem)) continue
+                        val cleanImg = resolveXhsCleanImageUrl(u, probeCache)
+                        xhsImgs.add(Triple(cleanImg.ifBlank { u }, "image", ""))
                     }
                 }
                 buildGalleryOrFilesResult(xhsImgs, xhsTitle, mutableMapOf("Referer" to "https://www.xiaohongshu.com/"), "gallery")?.let { return it }
@@ -1841,15 +2305,17 @@ object VideoParser {
 
                 val res: ParseResult = when {
                     ep.directUrl.isNotBlank() -> {
+                        val cleanDirect = cleanResourceWatermarkUrl(ep.directUrl)
+                        val cleanAud = if (ep.audioUrl.isNotBlank()) cleanResourceWatermarkUrl(ep.audioUrl) else ""
                         val directHdrs = mutableMapOf<String, String>()
                         if (extraHeaders["Referer"].isNullOrBlank()) {
-                            directHdrs["Referer"] = ep.pageUrl.ifBlank { ep.directUrl }
+                            directHdrs["Referer"] = ep.pageUrl.ifBlank { cleanDirect }
                         }
                         ParseResult(
                             success = true,
                             title = title,
-                            url = ep.directUrl,
-                            audioUrl = ep.audioUrl,
+                            url = cleanDirect,
+                            audioUrl = cleanAud,
                             mediaType = ep.mediaType,
                             durationSec = ep.durationSec,
                             resolution = if (ep.mediaType == "image") "原图" else "高清",

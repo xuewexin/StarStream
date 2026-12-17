@@ -33,12 +33,14 @@ class WorkerBridge(QObject):
 
 
 class FFmpegToolboxDialog(QDialog):
-    def __init__(self, parent=None, preset_file=""):
+    def __init__(self, parent=None, preset_file="", preset_danmaku_source="", initial_tab=None):
         super().__init__(parent)
         self.setWindowTitle(t("ff_title"))
         self.setWindowIcon(get_app_icon())
-        self.resize(740, 600)
+        self.resize(740, 620)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        self._preset_dm_source = preset_danmaku_source
+        self._initial_tab = initial_tab
 
         self.bridge = WorkerBridge()
         self.bridge.progress_sig.connect(self._on_progress)
@@ -68,7 +70,11 @@ class FFmpegToolboxDialog(QDialog):
         self.tabs.addTab(self._create_trim_tab(preset_file), t("ff_tab_cut"))
         self.tabs.addTab(self._create_repair_tab(preset_file), t("ff_tab_repair"))
         self.tabs.addTab(self._create_enhance_tab(preset_file), t("ff_tab_enhance"))
+        self.dm_tab = self._create_danmaku_tab(preset_file)
+        self.tabs.addTab(self.dm_tab, "弹幕爬取与合并")
         self.tabs.addTab(self._create_probe_tab(preset_file), t("ff_tab_probe"))
+        if getattr(self, "_initial_tab", None) == "danmaku":
+            self.tabs.setCurrentWidget(self.dm_tab)
         main_layout.addWidget(self.tabs)
 
         # 底部执行输出
@@ -769,6 +775,187 @@ class FFmpegToolboxDialog(QDialog):
             on_log=lambda l: self.bridge.log_sig.emit(l),
             on_finished=lambda ok, m: self.bridge.finished_sig.emit(ok, m)
         )
+
+    def _create_danmaku_tab(self, preset_file):
+        th = get_current_theme()
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setSpacing(10)
+
+        hint = QLabel("支持自动爬取 B站 (BV/av/ep/ss/CID)、AcFun、DPlayer JSON 或本地 XML/ASS 弹幕，并可一键硬压烧录 MP4 或无损封装 MKV。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {th['text_muted']}; font-size: 11.5px;")
+        layout.addWidget(hint)
+
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("弹幕来源 (网址/BV/文件):"))
+        self.dm_src_edit = QLineEdit(getattr(self, "_preset_dm_source", "") or "")
+        self.dm_src_edit.setPlaceholderText("粘贴视频网页链接 / BV号 / CID，或右侧选择本地 .xml / .json / .ass")
+        btn_src = QPushButton(t("ff_browse"))
+        btn_src.clicked.connect(lambda: self._choose_danmaku_file(self.dm_src_edit))
+        self.dm_crawl_btn = QPushButton("仅爬取 ASS+XML")
+        self.dm_crawl_btn.clicked.connect(self._start_danmaku_crawl_only)
+        r1.addWidget(self.dm_src_edit, 1)
+        r1.addWidget(btn_src)
+        r1.addWidget(self.dm_crawl_btn)
+        layout.addLayout(r1)
+
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("目标视频文件 (可选):"))
+        self.dm_vid_edit = QLineEdit(preset_file or "")
+        self.dm_vid_edit.textChanged.connect(self._sync_danmaku_out_path)
+        btn_vid = QPushButton(t("ff_browse"))
+        btn_vid.clicked.connect(lambda: self._choose_file(self.dm_vid_edit))
+        r2.addWidget(self.dm_vid_edit, 1)
+        r2.addWidget(btn_vid)
+        layout.addLayout(r2)
+
+        r3 = QHBoxLayout()
+        r3.addWidget(QLabel("输出文件路径:"))
+        self.dm_out_edit = QLineEdit()
+        btn_out = QPushButton(t("ff_save_as"))
+        btn_out.clicked.connect(self._choose_danmaku_out)
+        r3.addWidget(self.dm_out_edit, 1)
+        r3.addWidget(btn_out)
+        layout.addLayout(r3)
+
+        r4 = QHBoxLayout()
+        r4.addWidget(QLabel("合并方式:"))
+        self.dm_mode_combo = QComboBox()
+        self.dm_mode_combo.addItem("硬压烧录到 MP4 (全播放器/手机直接显示弹幕)", "burn")
+        self.dm_mode_combo.addItem("无损软封装 MKV (极速无需重编码，支持开关弹幕轨)", "soft")
+        self.dm_mode_combo.addItem("无损软封装 MP4 (mov_text 字幕轨，无需重编码)", "soft_mp4")
+        self.dm_mode_combo.currentIndexChanged.connect(self._sync_danmaku_out_path)
+        r4.addWidget(self.dm_mode_combo, 1)
+        r4.addWidget(QLabel("字号:"))
+        self.dm_font_spin = QSpinBox()
+        self.dm_font_spin.setRange(22, 72)
+        self.dm_font_spin.setValue(44)
+        r4.addWidget(self.dm_font_spin)
+        layout.addLayout(r4)
+
+        self._sync_danmaku_out_path()
+
+        btn_row = QHBoxLayout()
+        self.dm_merge_btn = QPushButton("一键爬取弹幕并合并到视频")
+        self.dm_merge_btn.setIcon(get_icon("play", th["accent_text"], 16))
+        self.dm_merge_btn.setProperty("class", "primary")
+        self.dm_merge_btn.clicked.connect(self._start_danmaku_merge)
+        btn_row.addStretch()
+        btn_row.addWidget(self.dm_merge_btn)
+        layout.addLayout(btn_row)
+        layout.addStretch()
+        return widget
+
+    def _choose_danmaku_file(self, edit):
+        f, _ = QFileDialog.getOpenFileName(self, "选择本地弹幕文件", config.get("save_dir"), "弹幕文件 (*.xml *.ass *.json);;所有文件 (*.*)")
+        if f:
+            edit.setText(f)
+
+    def _choose_danmaku_out(self):
+        mode = self.dm_mode_combo.currentData() or "burn"
+        flt = "Matroska (*.mkv)" if mode == "soft" else "MP4 (*.mp4)"
+        f, _ = QFileDialog.getSaveFileName(self, "保存合并后的视频", self.dm_out_edit.text().strip() or config.get("save_dir"), flt)
+        if f:
+            self.dm_out_edit.setText(f)
+
+    def _sync_danmaku_out_path(self):
+        vid = self.dm_vid_edit.text().strip() if hasattr(self, "dm_vid_edit") else ""
+        if not vid:
+            return
+        base, _ = os.path.splitext(vid)
+        mode = self.dm_mode_combo.currentData() or "burn"
+        if mode == "soft":
+            self.dm_out_edit.setText(f"{base}_danmaku.mkv")
+        elif mode == "soft_mp4":
+            self.dm_out_edit.setText(f"{base}_danmaku_soft.mp4")
+        else:
+            self.dm_out_edit.setText(f"{base}_danmaku.mp4")
+
+    def _start_danmaku_crawl_only(self):
+        src = self.dm_src_edit.text().strip()
+        if not src:
+            QMessageBox.warning(self, t("notice"), "请先填写视频网址、BV号或本地 XML/JSON 路径")
+            return
+        self._before_task(config.get("save_dir"))
+        self.bridge.progress_sig.emit(15.0, "爬取中", "")
+
+        def _work():
+            try:
+                from catcatch_app.core.danmaku_engine import crawl_danmaku_auto, save_danmaku_xml, convert_danmaku_to_ass
+                items, meta = crawl_danmaku_auto(src)
+                if not items:
+                    raise ValueError("未获取到任何弹幕数据")
+                safe_t = "".join(c if c not in '\\/*?:"<>|' else "_" for c in (meta.get("title") or "danmaku")).strip() or "danmaku"
+                out_dir = os.path.dirname(self.dm_vid_edit.text().strip()) if os.path.isfile(self.dm_vid_edit.text().strip()) else config.get("save_dir")
+                os.makedirs(out_dir, exist_ok=True)
+                xml_p = save_danmaku_xml(items, os.path.join(out_dir, f"{safe_t}.xml"))
+                ass_p = convert_danmaku_to_ass(items, os.path.join(out_dir, f"{safe_t}.ass"), font_size=self.dm_font_spin.value())
+                self.last_output_file = ass_p
+                self.bridge.log_sig.emit(f"[弹幕爬取] 成功获取 {len(items)} 条弹幕")
+                self.bridge.log_sig.emit(f"[XML] {xml_p}")
+                self.bridge.log_sig.emit(f"[ASS] {ass_p}")
+                self.bridge.progress_sig.emit(100.0, "完成", "")
+                self.bridge.finished_sig.emit(True, f"成功爬取 {len(items)} 条弹幕并导出 ASS/XML！")
+            except Exception as ex:
+                self.bridge.finished_sig.emit(False, str(ex))
+
+        import threading
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _start_danmaku_merge(self):
+        src = self.dm_src_edit.text().strip()
+        vid = self.dm_vid_edit.text().strip()
+        out = self.dm_out_edit.text().strip()
+        if not src:
+            QMessageBox.warning(self, t("notice"), "请提供弹幕来源（视频链接 / BV号 / XML / ASS 文件）")
+            return
+        if not vid or not os.path.isfile(vid):
+            QMessageBox.warning(self, t("notice"), t("ff_warn_vid"))
+            return
+        mode = self.dm_mode_combo.currentData() or "burn"
+        font_sz = self.dm_font_spin.value()
+        self._before_task(out or vid)
+        self.bridge.progress_sig.emit(10.0, "准备弹幕", "")
+
+        def _work():
+            try:
+                from catcatch_app.core.danmaku_engine import (
+                    crawl_danmaku_auto, save_danmaku_xml, convert_danmaku_to_ass,
+                    merge_danmaku_with_video, _probe_video_resolution, _resolve_ffmpeg
+                )
+                if os.path.isfile(src) and os.path.splitext(src)[1].lower() == ".ass":
+                    dm_file = src
+                    self.bridge.log_sig.emit(f"[弹幕] 直接使用本地 ASS 弹幕: {dm_file}")
+                else:
+                    self.bridge.log_sig.emit(f"[弹幕] 正在抓取来源: {src}")
+                    items, meta = crawl_danmaku_auto(src)
+                    if not items:
+                        raise ValueError("未获取到任何弹幕数据")
+                    base_no_ext = os.path.splitext(vid)[0]
+                    save_danmaku_xml(items, f"{base_no_ext}.xml")
+                    try:
+                        w, h = _probe_video_resolution(vid, _resolve_ffmpeg(config.get("ffmpeg_path") or None))
+                    except Exception:
+                        w, h = 1920, 1080
+                    dm_file = convert_danmaku_to_ass(items, f"{base_no_ext}.ass", width=w, height=h, font_size=font_sz)
+                    self.bridge.log_sig.emit(f"[弹幕] 已抓取 {len(items)} 条弹幕 -> {dm_file}")
+
+                self.bridge.progress_sig.emit(45.0, "合并渲染中", "")
+                res_path = merge_danmaku_with_video(
+                    vid, dm_file, output_path=out or None, mode=mode,
+                    ffmpeg_path=config.get("ffmpeg_path") or None,
+                    font_size=font_sz,
+                    progress_cb=lambda msg: self.bridge.log_sig.emit(msg),
+                )
+                self.last_output_file = res_path
+                self.bridge.progress_sig.emit(100.0, "完成", "")
+                self.bridge.finished_sig.emit(True, f"弹幕已成功合并到视频:\n{res_path}")
+            except Exception as ex:
+                self.bridge.finished_sig.emit(False, str(ex))
+
+        import threading
+        threading.Thread(target=_work, daemon=True).start()
 
     def _probe_file(self):
         inp = self.probe_in_edit.text().strip()

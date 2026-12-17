@@ -27,6 +27,7 @@ import androidx.core.view.WindowInsetsCompat
 import com.starstream.downloader.R
 import com.starstream.downloader.core.AndroidMediaMuxer
 import com.starstream.downloader.core.AppConfig
+import com.starstream.downloader.core.DanmakuEngine
 import com.starstream.downloader.core.SegmentCacheHelper
 import com.starstream.downloader.core.TaskManager
 import kotlinx.coroutines.*
@@ -61,9 +62,21 @@ class ToolboxActivity : AppCompatActivity() {
     private lateinit var tabConvertBtn: TextView
     private lateinit var tabScanBtn: TextView
     private lateinit var tabCleanBtn: TextView
+    private lateinit var tabDanmakuBtn: TextView
     private lateinit var panelConvert: View
     private lateinit var panelScan: View
     private lateinit var panelClean: View
+    private lateinit var panelDanmaku: View
+
+    // Tab 4: 弹幕爬取与合并
+    private lateinit var etDmSource: EditText
+    private lateinit var tvDmVideo: TextView
+    private lateinit var spDmMode: Spinner
+    private lateinit var cbDmExportGallery: CheckBox
+    private lateinit var tvDmLog: TextView
+    private var pickedDmVideoUri: Uri? = null
+    private var pickedDmVideoFile: File? = null
+    private var pickedDmVideoName: String = ""
 
     // Tab 1: 格式转换
     private lateinit var tvSelectedInput: TextView
@@ -111,6 +124,26 @@ class ToolboxActivity : AppCompatActivity() {
             if (::etConvertOutName.isInitialized) {
                 etConvertOutName.setText(pickedDisplayName.substringBeforeLast('.').ifBlank { pickedDisplayName })
             }
+        }
+    }
+
+    private val pickDmVideoLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            pickedDmVideoUri = uri
+            pickedDmVideoFile = null
+            pickedDmVideoName = queryDisplayName(uri) ?: "video_${System.currentTimeMillis()}.mp4"
+            if (::tvDmVideo.isInitialized) tvDmVideo.text = "已选视频：$pickedDmVideoName"
+        }
+    }
+
+    private val pickDmSubLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val name = queryDisplayName(uri) ?: "danmaku.xml"
+            val tmp = File(cacheDir, "picked_dm_$name")
+            try {
+                contentResolver.openInputStream(uri)?.use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
+                if (::etDmSource.isInitialized) etDmSource.setText(tmp.absolutePath)
+            } catch (_: Throwable) {}
         }
     }
 
@@ -213,14 +246,17 @@ class ToolboxActivity : AppCompatActivity() {
             }
         }
         tabConvertBtn = makeTab("格式转换")
-        tabScanBtn = makeTab("扫全机视频/相册")
-        tabCleanBtn = makeTab("缓存/分片清理")
+        tabScanBtn = makeTab("扫全机")
+        tabCleanBtn = makeTab("缓存/分片")
+        tabDanmakuBtn = makeTab("弹幕合并")
         tabConvertBtn.setOnClickListener { switchTab(0) }
         tabScanBtn.setOnClickListener { switchTab(1) }
         tabCleanBtn.setOnClickListener { switchTab(2) }
+        tabDanmakuBtn.setOnClickListener { switchTab(3) }
         tabRow.addView(tabConvertBtn)
         tabRow.addView(tabScanBtn)
         tabRow.addView(tabCleanBtn)
+        tabRow.addView(tabDanmakuBtn)
         rootContainer.addView(tabRow)
 
         val contentFrame = FrameLayout(this).apply {
@@ -229,9 +265,11 @@ class ToolboxActivity : AppCompatActivity() {
         panelConvert = buildConvertPanel(pal)
         panelScan = buildScanPanel(pal)
         panelClean = buildCleanPanel(pal)
+        panelDanmaku = buildDanmakuPanel(pal)
         contentFrame.addView(panelConvert)
         contentFrame.addView(panelScan)
         contentFrame.addView(panelClean)
+        contentFrame.addView(panelDanmaku)
         rootContainer.addView(contentFrame)
     }
 
@@ -240,8 +278,9 @@ class ToolboxActivity : AppCompatActivity() {
         panelConvert.visibility = if (idx == 0) View.VISIBLE else View.GONE
         panelScan.visibility = if (idx == 1) View.VISIBLE else View.GONE
         panelClean.visibility = if (idx == 2) View.VISIBLE else View.GONE
+        panelDanmaku.visibility = if (idx == 3) View.VISIBLE else View.GONE
 
-        listOf(tabConvertBtn, tabScanBtn, tabCleanBtn).forEachIndexed { i, tv ->
+        listOf(tabConvertBtn, tabScanBtn, tabCleanBtn, tabDanmakuBtn).forEachIndexed { i, tv ->
             val active = i == idx
             tv.background = ThemeManager.makeRoundedBg(
                 if (active) pal.accent else pal.bgInput,
@@ -541,7 +580,7 @@ class ToolboxActivity : AppCompatActivity() {
             }
         })
         actBar.addView(Button(this).apply {
-            text = "清空"
+            text = "全不选"
             ThemeManager.styleCompactButton(this, pal.bgInput, pal.textSecondary, pal.border, 8f, 11.5f, 6f, 8f, 36f)
             layoutParams = actBtnLp(false)
             setOnClickListener {
@@ -1635,6 +1674,211 @@ class ToolboxActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 tvScanSummary.text = "相册导出完成：成功 $okCount 个，失败 $failCount 个 (位置: Movies/StarStream)"
                 Toast.makeText(this@ToolboxActivity, "已成功导出 $okCount 个视频到相册", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun buildDanmakuPanel(pal: ThemePalette): View {
+        val sv = ScrollView(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 24, 28, 32)
+        }
+        sv.addView(col)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ThemeManager.makeRoundedBg(pal.bgCard, 12f, pal.border, 1f, this@ToolboxActivity)
+            setPadding(28, 24, 28, 24)
+        }
+        card.addView(TextView(this).apply {
+            text = "爬取视频现有弹幕 & 合并到视频"
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(pal.textPrimary)
+        })
+        card.addView(TextView(this).apply {
+            text = "原生支持 B站 (BV/av/ep/ss/CID)、AcFun、DPlayer JSON 与本地 XML/ASS 字幕文件，可使用内置 FFmpeg 硬压烧录 MP4 或无损封装 MKV。"
+            textSize = 11.5f
+            setTextColor(pal.textMuted)
+            setPadding(0, 6, 0, 14)
+        })
+
+        val presetDmSrc = intent.getStringExtra("preset_danmaku_source").orEmpty()
+        val presetVidPath = intent.getStringExtra("preset_video_path").orEmpty()
+        if (presetVidPath.isNotBlank() && File(presetVidPath).isFile) {
+            pickedDmVideoFile = File(presetVidPath)
+            pickedDmVideoName = File(presetVidPath).name
+        }
+
+        etDmSource = EditText(this).apply {
+            hint = "输入 B站/AcFun 链接、BV号、CID 或选择本地 XML/ASS"
+            setText(presetDmSrc)
+            setTextColor(pal.textPrimary)
+            setHintTextColor(pal.textMuted)
+            background = ThemeManager.makeRoundedBg(pal.bgInput, 8f, pal.border, 1f, this@ToolboxActivity)
+            setPadding(20, 16, 20, 16)
+            textSize = 12.5f
+        }
+        card.addView(etDmSource)
+
+        val rowPickSub = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 10 }
+        }
+        rowPickSub.addView(Button(this).apply {
+            text = "选择本地 XML/ASS"
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.textPrimary, pal.border, 8f, 12f, 10f, 8f, 38f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8 }
+            setOnClickListener { pickDmSubLauncher.launch(arrayOf("*/*")) }
+        })
+        rowPickSub.addView(Button(this).apply {
+            text = "仅爬取导出 ASS+XML"
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.accent, pal.border, 8f, 12f, 10f, 8f, 38f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { runDanmakuCrawlOnly() }
+        })
+        card.addView(rowPickSub)
+
+        tvDmVideo = TextView(this).apply {
+            text = if (pickedDmVideoName.isNotBlank()) "已选视频：$pickedDmVideoName" else "未选择要合并的本地视频文件"
+            textSize = 12.5f
+            setTextColor(pal.textSecondary)
+            setPadding(0, 16, 0, 8)
+        }
+        card.addView(tvDmVideo)
+
+        card.addView(Button(this).apply {
+            text = "选择手机里的视频文件"
+            ThemeManager.styleCompactButton(this, pal.bgInput, pal.textPrimary, pal.border, 8f, 12.5f, 14f, 10f, 40f)
+            setOnClickListener { pickDmVideoLauncher.launch(arrayOf("video/*")) }
+        })
+
+        card.addView(TextView(this).apply {
+            text = "合并模式："
+            textSize = 12f
+            setTextColor(pal.textSecondary)
+            setPadding(0, 14, 0, 6)
+        })
+        spDmMode = Spinner(this).apply {
+            background = ThemeManager.makeRoundedBg(pal.bgInput, 8f, pal.border, 1f, this@ToolboxActivity)
+            adapter = ThemeManager.makeThemedSpinnerAdapter(
+                this@ToolboxActivity,
+                listOf("硬压烧录 MP4 (所有手机/相册播放器直接可见)", "无损封装 MKV (极速无需重编码，支持开关弹幕轨)"),
+                pal
+            )
+        }
+        card.addView(spDmMode)
+
+        cbDmExportGallery = CheckBox(this).apply {
+            text = "合并完成后同时导出到手机系统相册"
+            isChecked = true
+            ThemeManager.styleCheckBox(this, pal)
+        }
+        card.addView(cbDmExportGallery)
+
+        card.addView(Button(this).apply {
+            text = "一键爬取弹幕并合并到视频"
+            ThemeManager.styleCompactButton(this, pal.accent, ThemeManager.contrastOn(pal.accent), pal.accent, 8f, 13.5f, 14f, 12f, 44f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 14 }
+            setOnClickListener { runDanmakuMerge() }
+        })
+
+        tvDmLog = TextView(this).apply {
+            text = "等待操作..."
+            textSize = 11.5f
+            setTextColor(pal.textMuted)
+            setPadding(0, 14, 0, 0)
+        }
+        card.addView(tvDmLog)
+        col.addView(card)
+        return sv
+    }
+
+    private fun runDanmakuCrawlOnly() {
+        val src = etDmSource.text.toString().trim()
+        if (src.isEmpty()) {
+            Toast.makeText(this, "请先输入视频链接、BV号或选择本地 XML", Toast.LENGTH_SHORT).show()
+            return
+        }
+        tvDmLog.text = "正在爬取现有弹幕..."
+        scope.launch(Dispatchers.IO) {
+            try {
+                val res = DanmakuEngine.crawlAuto(src)
+                if (res.items.isEmpty()) error("未获取到弹幕数据")
+                val safe = res.title.replace(Regex("[\\\\/*?:\"<>|]"), "_").ifBlank { "danmaku" }
+                val outDir = File(cacheDir, "danmaku_out").apply { mkdirs() }
+                val xmlF = DanmakuEngine.saveXml(res.items, File(outDir, "$safe.xml"))
+                val assF = DanmakuEngine.convertToAss(res.items, File(outDir, "$safe.ass"))
+                val expXml = AndroidMediaMuxer.exportToPublicDownloads(this@ToolboxActivity, xmlF, "Danmaku")
+                val expAss = AndroidMediaMuxer.exportToPublicDownloads(this@ToolboxActivity, assF, "Danmaku")
+                withContext(Dispatchers.Main) {
+                    tvDmLog.text = "成功爬取 ${res.items.size} 条弹幕！\nASS: ${expAss.ifBlank { assF.absolutePath }}\nXML: ${expXml.ifBlank { xmlF.absolutePath }}"
+                    Toast.makeText(this@ToolboxActivity, "弹幕已导出至 Downloads/StarStream/Danmaku", Toast.LENGTH_LONG).show()
+                }
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    tvDmLog.text = "爬取失败：${t.message}"
+                }
+            }
+        }
+    }
+
+    private fun runDanmakuMerge() {
+        val src = etDmSource.text.toString().trim()
+        if (src.isEmpty()) {
+            Toast.makeText(this, "请先提供弹幕来源", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (pickedDmVideoFile == null && pickedDmVideoUri == null) {
+            Toast.makeText(this, "请先选择要合并的视频文件", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val mode = if (spDmMode.selectedItemPosition == 1) "soft" else "burn"
+        val exportGal = cbDmExportGallery.isChecked
+        tvDmLog.text = "正在爬取弹幕并调用 FFmpeg 合并渲染，请稍候..."
+
+        scope.launch(Dispatchers.IO) {
+            var tmpInput: File? = null
+            try {
+                val vidFile = pickedDmVideoFile ?: run {
+                    val uri = pickedDmVideoUri!!
+                    val ext = pickedDmVideoName.substringAfterLast('.', "mp4")
+                    val f = File(cacheDir, "dm_src_${System.currentTimeMillis()}.$ext")
+                    contentResolver.openInputStream(uri)?.use { inp -> f.outputStream().use { inp.copyTo(it) } }
+                    tmpInput = f
+                    f
+                }
+                val workDir = File(cacheDir, "danmaku_work").apply { mkdirs() }
+                val dmFile = if (File(src).isFile && src.endsWith(".ass", true)) {
+                    File(src)
+                } else {
+                    val crawl = DanmakuEngine.crawlAuto(src)
+                    if (crawl.items.isEmpty()) error("未爬取到弹幕数据")
+                    DanmakuEngine.saveXml(crawl.items, File(workDir, "${vidFile.nameWithoutExtension}.xml"))
+                    val (vw, vh) = DanmakuEngine.probeVideoResolution(vidFile)
+                    DanmakuEngine.convertToAss(crawl.items, File(workDir, "${vidFile.nameWithoutExtension}.ass"), vw, vh)
+                }
+                val outExt = if (mode == "soft") "mkv" else "mp4"
+                val outFile = File(workDir, "${vidFile.nameWithoutExtension}_danmaku.$outExt")
+                val ok = DanmakuEngine.mergeWithVideo(this@ToolboxActivity, vidFile, dmFile, outFile, mode = mode)
+                if (!ok) error("FFmpeg 弹幕合并失败")
+
+                val pubUri = if (exportGal && outExt == "mp4") {
+                    AndroidMediaMuxer.exportVideoToSystemGallery(this@ToolboxActivity, outFile, "original").second
+                } else {
+                    AndroidMediaMuxer.exportToPublicDownloads(this@ToolboxActivity, outFile, "Danmaku")
+                }
+                withContext(Dispatchers.Main) {
+                    tvDmLog.text = "合并完成！\n输出位置：${pubUri.ifBlank { outFile.absolutePath }}"
+                    Toast.makeText(this@ToolboxActivity, "弹幕已成功合并到视频", Toast.LENGTH_LONG).show()
+                }
+            } catch (t: Throwable) {
+                withContext(Dispatchers.Main) {
+                    tvDmLog.text = "合并失败：${t.message}"
+                }
+            } finally {
+                tmpInput?.delete()
             }
         }
     }

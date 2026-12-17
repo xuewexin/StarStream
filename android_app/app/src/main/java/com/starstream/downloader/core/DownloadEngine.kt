@@ -1039,6 +1039,39 @@ class DownloadRunner(
                     }
                 }
 
+                // 可选后处理：弹幕爬取与合并 (save_only / burn / soft)
+                val dmMode = task.danmakuMergeMode.trim().lowercase()
+                if (dmMode in setOf("save_only", "burn", "soft") && outFile.isFile) {
+                    try {
+                        task.status = TaskStatus.MUXING
+                        task.speedText = "正在爬取弹幕..."
+                        onProgress()
+                        val dmSrc = task.danmakuSource.ifBlank { task.pageUrl.ifBlank { task.url } }
+                        val crawl = DanmakuEngine.crawlAuto(dmSrc, headers = task.headers)
+                        if (crawl.items.isNotEmpty()) {
+                            val baseDir = outFile.parentFile ?: context.filesDir
+                            val baseName = outFile.nameWithoutExtension
+                            val xmlOut = File(baseDir, "$baseName.xml")
+                            val assOut = File(baseDir, "$baseName.ass")
+                            DanmakuEngine.saveXml(crawl.items, xmlOut)
+                            val (vw, vh) = DanmakuEngine.probeVideoResolution(outFile)
+                            DanmakuEngine.convertToAss(crawl.items, assOut, width = vw, height = vh)
+                            if (AppConfig.saveToGallery || AppConfig.customSaveUri.isNotBlank()) {
+                                try { AndroidMediaMuxer.exportToPublicDownloads(context, xmlOut, task.subDir) } catch (_: Throwable) {}
+                                try { AndroidMediaMuxer.exportToPublicDownloads(context, assOut, task.subDir) } catch (_: Throwable) {}
+                            }
+                            if (dmMode == "burn" || dmMode == "soft") {
+                                task.speedText = "正在合并弹幕..."
+                                onProgress()
+                                val dmOut = if (dmMode == "soft") File(baseDir, "${baseName}_danmaku.mkv") else File(baseDir, "${baseName}_danmaku.mp4")
+                                if (DanmakuEngine.mergeWithVideo(context, outFile, assOut, dmOut, mode = dmMode)) {
+                                    outFile = dmOut
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                }
+
                 task.outputPath = outFile.absolutePath
                 task.totalBytes = outFile.length()
                 task.downloadedBytes = outFile.length()

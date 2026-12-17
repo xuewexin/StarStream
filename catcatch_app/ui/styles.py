@@ -151,11 +151,40 @@ def _ensure_indicator_icons(accent_hex, accent_hover_hex, accent_text_hex, borde
                 buf[idx + 3] = int(round(outer_cov * 255))
         _write_rgba_png(radio_on_path, size, size, buf)
 
+    def _build_chevron(path, up_dir=True):
+        if os.path.exists(path):
+            return
+        c_size = 16
+        buf = bytearray(c_size * c_size * 4)
+        cr, cg, cb = bdr_r, bdr_g, bdr_b
+        y_tip = 5.5 if up_dir else 10.5
+        y_arm = 10.5 if up_dir else 5.5
+        for y in range(c_size):
+            for x in range(c_size):
+                d1 = _dist_point_to_segment(x, y, 4.0, y_arm, 8.0, y_tip)
+                d2 = _dist_point_to_segment(x, y, 8.0, y_tip, 12.0, y_arm)
+                dist = min(d1, d2)
+                alpha = max(0.0, min(1.0, 1.4 - dist))
+                if alpha > 0.0:
+                    idx = (y * c_size + x) * 4
+                    buf[idx] = max(0, cr - 45)
+                    buf[idx + 1] = max(0, cg - 45)
+                    buf[idx + 2] = max(0, cb - 45)
+                    buf[idx + 3] = int(round(alpha * 255))
+        _write_rgba_png(path, c_size, c_size, buf)
+
+    chev_up_path = os.path.join(icon_dir, f"chev_up_{digest}.png")
+    chev_dn_path = os.path.join(icon_dir, f"chev_dn_{digest}.png")
+    _build_chevron(chev_up_path, up_dir=True)
+    _build_chevron(chev_dn_path, up_dir=False)
+
     result = {
         "chk_on": chk_path.replace("\\", "/"),
         "rad_off": radio_off_path.replace("\\", "/"),
         "rad_hov": radio_hover_path.replace("\\", "/"),
         "rad_on": radio_on_path.replace("\\", "/"),
+        "chev_up": chev_up_path.replace("\\", "/"),
+        "chev_dn": chev_dn_path.replace("\\", "/"),
     }
     _INDICATOR_ICON_CACHE[sig] = result
     return result
@@ -328,6 +357,35 @@ THEMES = {
         "scroll_handle": "#94a3b8",
         "scroll_handle_hover": "#64748b",
         "is_light": True,
+    },
+    "editorial": {
+        "id": "editorial",
+        "name": "海鸥极简 · 米白森绿 (同款UI)",
+        "icon_color": "#28594B",
+        "bg_main": "#F5F3EE",
+        "bg_panel": "#FAF9F5",
+        "bg_tree": "#EFECE5",
+        "bg_card": "#FFFFFF",
+        "bg_alt_row": "#FAF9F5",
+        "bg_hover": "#EAE7DF",
+        "bg_selected": "#E6F2EE",
+        "selected_text": "#28594B",
+        "border": "#E2DFD7",
+        "border_subtle": "#EAE7DF",
+        "border_focus": "#28594B",
+        "accent": "#28594B",
+        "accent_hover": "#204A3E",
+        "accent_text": "#FFFFFF",
+        "accent_gradient_end": "#357260",
+        "text": "#1E2421",
+        "text_secondary": "#4F5753",
+        "text_muted": "#7B827E",
+        "header_text": "#4F5753",
+        "progress_bg": "#EAE7DF",
+        "progress_text": "#1E2421",
+        "scroll_handle": "#C8C3B8",
+        "scroll_handle_hover": "#9D988E",
+        "is_light": True,
     }
 }
 
@@ -335,8 +393,8 @@ THEMES = {
 def build_qt_palette(theme_key=None):
     """生成完整 QPalette（显式包含 PlaceholderText，彻底消除深色输入框黑字占位符问题）"""
     if theme_key is None:
-        theme_key = config.get("theme", "dark")
-    t = THEMES.get(theme_key, THEMES["dark"])
+        theme_key = config.get("theme", "editorial")
+    t = THEMES.get(theme_key, THEMES["editorial"])
     pal = QPalette()
     bg_main = QColor(t["bg_main"])
     bg_card = QColor(t["bg_card"])
@@ -365,9 +423,9 @@ def build_qt_palette(theme_key=None):
 
 
 def get_current_theme():
-    theme_key = config.get("theme", "dark")
+    theme_key = config.get("theme", "editorial")
     if theme_key not in THEMES:
-        theme_key = "dark"
+        theme_key = "editorial"
     base = dict(THEMES[theme_key])
     base.setdefault("text_main", base["text"])
     base.setdefault("selected_bg", base["bg_selected"])
@@ -387,9 +445,9 @@ def hex_to_rgba(hex_str, alpha=0.85):
 
 def get_theme_stylesheet(theme_key=None, has_custom_bg=None):
     if theme_key is None:
-        theme_key = config.get("theme", "dark")
+        theme_key = config.get("theme", "editorial")
     if theme_key not in THEMES:
-        theme_key = "dark"
+        theme_key = "editorial"
     t = THEMES[theme_key]
 
     if has_custom_bg is None:
@@ -667,9 +725,54 @@ QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBo
     border-color: {t["border_focus"]};
 }}
 
+QSpinBox {{
+    padding: 4px 22px 4px 10px;
+    min-height: 22px;
+}}
+
+QSpinBox::up-button, QSpinBox::down-button {{
+    subcontrol-origin: border;
+    background-color: transparent;
+    border: none;
+    border-left: 1px solid {t["border_subtle"]};
+    width: 20px;
+}}
+
+QSpinBox::up-button {{
+    subcontrol-position: top right;
+    border-top-right-radius: 6px;
+}}
+
+QSpinBox::down-button {{
+    subcontrol-position: bottom right;
+    border-bottom-right-radius: 6px;
+}}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
+    background-color: {t["bg_hover"]};
+}}
+
+QSpinBox::up-arrow {{
+    image: url({ind_icons["chev_up"]});
+    width: 10px;
+    height: 10px;
+}}
+
+QSpinBox::down-arrow {{
+    image: url({ind_icons["chev_dn"]});
+    width: 10px;
+    height: 10px;
+}}
+
 QComboBox::drop-down {{
     border: none;
     width: 24px;
+}}
+
+QComboBox::down-arrow {{
+    image: url({ind_icons["chev_dn"]});
+    width: 11px;
+    height: 11px;
 }}
 
 QComboBox QAbstractItemView {{
@@ -729,7 +832,7 @@ QTableWidget {{
 }}
 
 QTableWidget::item {{
-    padding: 7px 10px;
+    padding: 7px 6px;
     border-bottom: 1px solid {t["border_subtle"]};
     color: {t["text"]};
 }}

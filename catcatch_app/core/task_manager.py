@@ -911,6 +911,49 @@ class TaskManager(QObject):
                     if task.get("del_after_done", config.get("del_tmp_files", True)):
                         _cleanup_task_temp_dirs(task_id, task.get("save_dir", ""), task.get("save_name", ""))
 
+                    # 可选后处理：弹幕爬取与合并 (save_only / burn / soft)
+                    dm_mode = str(task.get("danmaku_merge_mode") or "").strip().lower()
+                    if dm_mode in ("save_only", "burn", "soft") and output_path and os.path.exists(output_path):
+                        try:
+                            from .danmaku_engine import (
+                                crawl_danmaku_auto, save_danmaku_xml, convert_danmaku_to_ass,
+                                merge_danmaku_with_video, _probe_video_resolution, _resolve_ffmpeg
+                            )
+                            dm_src = str(task.get("danmaku_source") or task.get("pageUrl") or task.get("referer") or task.get("url") or "").strip()
+                            dm_cid = int(task.get("danmaku_cid") or 0)
+                            base_no_ext, ext = os.path.splitext(output_path)
+                            items, _meta = crawl_danmaku_auto(dm_src, cid=dm_cid, headers=task.get("headers") or {})
+                            if items:
+                                xml_out = f"{base_no_ext}.xml"
+                                ass_out = f"{base_no_ext}.ass"
+                                save_danmaku_xml(items, xml_out)
+                                try:
+                                    w, h = _probe_video_resolution(output_path, _resolve_ffmpeg(config.get("ffmpeg_path") or None))
+                                except Exception:
+                                    w, h = 1920, 1080
+                                convert_danmaku_to_ass(items, ass_out, width=w, height=h)
+                                with self._lock:
+                                    task["danmaku_file"] = ass_out
+                                if dm_mode in ("burn", "soft") and ext.lower() in (".mp4", ".mkv", ".mov", ".flv", ".ts"):
+                                    dm_out = f"{base_no_ext}_danmaku.mkv" if dm_mode == "soft" else f"{base_no_ext}_danmaku.mp4"
+                                    with self._lock:
+                                        task["speed"] = "弹幕合并中"
+                                    self.task_updated.emit(task_id, dict(task))
+                                    merged = merge_danmaku_with_video(
+                                        output_path, ass_out, dm_out, mode=dm_mode,
+                                        ffmpeg_path=config.get("ffmpeg_path") or None,
+                                    )
+                                    if merged and os.path.exists(merged) and os.path.getsize(merged) > 4096:
+                                        with self._lock:
+                                            task["output_file"] = merged
+                                            task["total_bytes"] = os.path.getsize(merged)
+                                            task["downloaded_bytes"] = os.path.getsize(merged)
+                                            task["speed"] = "完成"
+                                        output_path = merged
+                                        self.save_tasks()
+                        except Exception as dm_ex:
+                            print(f"[TaskManager] 弹幕爬取/合并跳过: {dm_ex}")
+
                     # 可选后处理：若用户手动开启了"下载完成后自动高清画质增强" (默认关闭)
                     if (
                         config.get("auto_enhance_video", False)

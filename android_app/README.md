@@ -1,4 +1,4 @@
-# StarStream Android 客户端 (v3.4.0)
+# StarStream Android 客户端 (v3.4.1)
 
 <p align="center">
   <img src="../docs/images/starstream_logo.png" width="112" alt="StarStream Android Logo">

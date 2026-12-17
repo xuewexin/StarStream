@@ -24,6 +24,7 @@ import com.starstream.downloader.R
 import com.starstream.downloader.browser.SnifferScripts
 import com.starstream.downloader.core.*
 import kotlinx.coroutines.*
+import java.io.File
 import java.util.UUID
 
 class ParserActivity : AppCompatActivity() {
@@ -33,6 +34,8 @@ class ParserActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var btnBrowserFallback: Button
     private lateinit var cardSingle: View
+    private lateinit var layoutSingleActions: LinearLayout
+    private lateinit var dividerSeries: View
     private lateinit var etResTitle: EditText
     private lateinit var spinnerTitleCands: Spinner
     private lateinit var tvResMeta: TextView
@@ -41,6 +44,8 @@ class ParserActivity : AppCompatActivity() {
     private lateinit var rvSeries: RecyclerView
     private lateinit var btnDownloadSeries: Button
     private lateinit var btnDownloadSegments: Button
+    private var extraVideoRow: LinearLayout? = null
+    private var danmakuRow: LinearLayout? = null
 
     private var currentResult: ParseResult? = null
     private var lastParsedUrl: String = ""
@@ -66,6 +71,9 @@ class ParserActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tv_parse_status)
         btnBrowserFallback = findViewById(R.id.btn_open_browser_fallback)
         cardSingle = findViewById(R.id.card_single_result)
+        layoutSingleActions = findViewById(R.id.layout_single_actions)
+        dividerSeries = findViewById(R.id.divider_series_section)
+        dividerSeries.setBackgroundColor(ThemeManager.current().border)
         etResTitle = findViewById(R.id.et_res_title)
         spinnerTitleCands = findViewById(R.id.spinner_res_title_cands)
         tvResMeta = findViewById(R.id.tv_res_meta)
@@ -112,12 +120,13 @@ class ParserActivity : AppCompatActivity() {
             Toast.makeText(this, "已加入后台下载队列（停留在当前页面）: ${task.title}", Toast.LENGTH_SHORT).show()
         }
 
-        // 在单条解析卡片上添加「删减 M3U8 广告片段」与「记住网站偏好」按钮
-        (cardSingle as? LinearLayout)?.let { csLayout ->
+        // 在单资源操作区块中添加「删减 M3U8 广告片段」与「记住网站偏好」按钮（多资源/合集列表模式会自动折叠隐藏）
+        layoutSingleActions.let { csLayout ->
             val extraRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 16 }
             }
+            extraVideoRow = extraRow
             val pal = ThemeManager.current()
             val btnAdFilter = Button(this).apply {
                 text = "删减广告片段"
@@ -168,6 +177,72 @@ class ParserActivity : AppCompatActivity() {
             extraRow.addView(btnAdFilter)
             extraRow.addView(btnPref)
             csLayout.addView(extraRow)
+
+            val dmRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = 10 }
+            }
+            danmakuRow = dmRow
+            dmRow.addView(Button(this).apply {
+                text = "单独爬弹幕"
+                ThemeManager.styleCompactButton(this, pal.bgInput, pal.accent, pal.border, 8f, 12f, 10f, 9f, 38f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 10 }
+                setOnClickListener {
+                    val src = lastParsedUrl.ifBlank { currentResult?.url.orEmpty() }
+                    if (src.isBlank()) {
+                        Toast.makeText(this@ParserActivity, "请先输入或解析视频链接", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    tvStatus.text = "正在爬取现有弹幕并生成 ASS+XML..."
+                    val titleInput = etResTitle.text.toString().trim().ifBlank { "danmaku" }
+                    scope.launch(Dispatchers.IO) {
+                        try {
+                            val res = com.starstream.downloader.core.DanmakuEngine.crawlAuto(src, headers = currentResult?.headers ?: emptyMap())
+                            if (res.items.isEmpty()) error("未获取到弹幕数据")
+                            val safe = res.title.replace(Regex("[\\\\/*?:\"<>|]"), "_").ifBlank { titleInput }
+                            val dir = File(cacheDir, "danmaku_out").apply { mkdirs() }
+                            val xmlF = com.starstream.downloader.core.DanmakuEngine.saveXml(res.items, File(dir, "$safe.xml"))
+                            val assF = com.starstream.downloader.core.DanmakuEngine.convertToAss(res.items, File(dir, "$safe.ass"))
+                            com.starstream.downloader.core.AndroidMediaMuxer.exportToPublicDownloads(this@ParserActivity, xmlF, "Danmaku")
+                            com.starstream.downloader.core.AndroidMediaMuxer.exportToPublicDownloads(this@ParserActivity, assF, "Danmaku")
+                            withContext(Dispatchers.Main) {
+                                tvStatus.text = "已爬取 ${res.items.size} 条弹幕 (ASS+XML)"
+                                Toast.makeText(this@ParserActivity, "成功保存 ${res.items.size} 条弹幕至 Downloads/StarStream/Danmaku", Toast.LENGTH_LONG).show()
+                            }
+                        } catch (t: Throwable) {
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(this@ParserActivity, "弹幕爬取失败: ${t.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+            })
+            dmRow.addView(Button(this).apply {
+                text = "视频+原生弹幕"
+                ThemeManager.styleCompactButton(this, pal.accent, ThemeManager.contrastOn(pal.accent), pal.accent, 8f, 12f, 10f, 9f, 38f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    val r = currentResult ?: return@setOnClickListener
+                    val chosenTitle = etResTitle.text.toString().trim().ifBlank { r.title.ifBlank { "video" } }
+                    val task = DownloadTask(
+                        id = UUID.randomUUID().toString().take(8),
+                        title = chosenTitle,
+                        url = r.url,
+                        audioUrl = r.audioUrl,
+                        pageUrl = lastParsedUrl,
+                        mediaType = r.mediaType,
+                        resolution = r.resolution,
+                        durationSec = r.durationSec,
+                        headers = HashMap(r.headers),
+                        targetFormat = r.format,
+                        danmakuMergeMode = "save_only",
+                        danmakuSource = lastParsedUrl.ifBlank { r.url }
+                    )
+                    TaskManager.addTask(this@ParserActivity, task, autoStart = true)
+                    Toast.makeText(this@ParserActivity, "已启动视频+原生弹幕(XML+ASS)同步下载: ${task.title}", Toast.LENGTH_SHORT).show()
+                }
+            })
+            csLayout.addView(dmRow)
         }
 
         btnDownloadSegments.setOnClickListener {
@@ -218,16 +293,84 @@ class ParserActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btn_ser_none).setOnClickListener {
             val eps = currentResult?.series?.episodes ?: return@setOnClickListener
-            eps.forEach { it.selected = !it.selected }
+            eps.forEach { it.selected = false }
             rvSeries.adapter?.notifyDataSetChanged()
             updateSeriesBtnCount()
         }
+
+        val openParserRange = { autoDlAfter: Boolean ->
+            val s = currentResult?.series
+            val eps = s?.episodes
+            if (s != null && !eps.isNullOrEmpty()) {
+                val palD = ThemeManager.current()
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(36, 20, 36, 12)
+                }
+                val etStart = EditText(this).apply {
+                    hint = "起始集"
+                    setText("1")
+                    inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                    gravity = android.view.Gravity.CENTER
+                    setTextColor(palD.textPrimary)
+                    setHintTextColor(palD.textMuted)
+                    background = ThemeManager.makeRoundedBg(palD.bgInput, 8f, palD.border, 1f, this@ParserActivity)
+                    setPadding(16, 14, 16, 14)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val tvDash = TextView(this).apply {
+                    text = "  ~  "
+                    textSize = 15f
+                    setTextColor(palD.textPrimary)
+                }
+                val etEnd = EditText(this).apply {
+                    hint = "结束集"
+                    setText(eps.size.toString())
+                    inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                    gravity = android.view.Gravity.CENTER
+                    setTextColor(palD.textPrimary)
+                    setHintTextColor(palD.textMuted)
+                    background = ThemeManager.makeRoundedBg(palD.bgInput, 8f, palD.border, 1f, this@ParserActivity)
+                    setPadding(16, 14, 16, 14)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                row.addView(etStart)
+                row.addView(tvDash)
+                row.addView(etEnd)
+                ThemeManager.dialogBuilder(this)
+                    .setTitle(if (autoDlAfter) "区间下载 (共 ${eps.size} 集)" else "区间选择 (共 ${eps.size} 集)")
+                    .setView(row)
+                    .setPositiveButton(if (autoDlAfter) "立即区间下载" else "确定选中") { _, _ ->
+                        val n = eps.size
+                        val sNum = (etStart.text.toString().toIntOrNull() ?: 1).coerceIn(1, n)
+                        val eNum = (etEnd.text.toString().toIntOrNull() ?: n).coerceIn(sNum, n)
+                        eps.forEachIndexed { idx, ep -> ep.selected = (idx + 1) in sNum..eNum }
+                        rvSeries.adapter?.notifyDataSetChanged()
+                        updateSeriesBtnCount()
+                        if (autoDlAfter) {
+                            val chosen = eps.filter { it.selected }
+                            if (chosen.isNotEmpty()) {
+                                val resolvedTitle = etResTitle.text.toString().trim().ifBlank { s.seriesTitle }
+                                VideoParser.submitSeriesDownloads(this, chosen, resolvedTitle, true, true, currentResult?.headers ?: emptyMap()) { msg ->
+                                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+        findViewById<Button>(R.id.btn_ser_range)?.setOnClickListener { openParserRange(false) }
+        findViewById<Button>(R.id.btn_ser_range_dl)?.setOnClickListener { openParserRange(true) }
 
         btnDownloadSeries.setOnClickListener {
             val s = currentResult?.series ?: return@setOnClickListener
             val chosen = s.episodes.filter { it.selected }
             if (chosen.isEmpty()) return@setOnClickListener
-            VideoParser.submitSeriesDownloads(this, chosen, s.seriesTitle, true, true, currentResult?.headers ?: emptyMap()) { msg ->
+            val resolvedTitle = etResTitle.text.toString().trim().ifBlank { s.seriesTitle }
+            VideoParser.submitSeriesDownloads(this, chosen, resolvedTitle, true, true, currentResult?.headers ?: emptyMap()) { msg ->
                 Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
         }
@@ -309,25 +452,19 @@ class ParserActivity : AppCompatActivity() {
                 btnBrowserFallback.visibility = View.VISIBLE
             }
             val series = res.series
-            if (series != null && series.episodes.size > 1) {
-                cardSeries.visibility = View.VISIBLE
-                val isGallery = series.seriesType in listOf("gallery", "resource_list")
-                tvSeriesTitle.text = if (isGallery) "${series.seriesTitle} (共 ${series.total} 项资源)" else "${series.seriesTitle} (共 ${series.total} 集)"
-                rvSeries.adapter = SeriesAdapter(series.episodes) { updateSeriesBtnCount() }
-                updateSeriesBtnCount()
-            }
-            if (res.url.isNotBlank()) {
+            val hasSeries = series != null && series.episodes.size > 1
+            if (hasSeries || res.url.isNotBlank()) {
                 cardSingle.visibility = View.VISIBLE
-                val isM3u8Res = res.mediaType == "m3u8" || res.url.lowercase().contains(".m3u8")
-                btnDownloadSegments.visibility = if (isM3u8Res) View.VISIBLE else View.GONE
-                val btnSingle = findViewById<Button>(R.id.btn_download_single)
-                btnSingle.text = when (res.mediaType) {
-                    "image" -> "下载图片到手机 / 相册"
-                    "file" -> "下载文件到手机"
-                    "audio" -> "下载音频到手机"
-                    else -> "立即下载到手机"
+                val lp = cardSingle.layoutParams as? LinearLayout.LayoutParams
+                if (lp != null) {
+                    lp.height = if (hasSeries) 0 else ViewGroup.LayoutParams.WRAP_CONTENT
+                    lp.weight = if (hasSeries) 1f else 0f
+                    cardSingle.layoutParams = lp
                 }
-                val defaultTitle = res.title.ifBlank { res.titleCandidates.firstOrNull() ?: "提取资源" }
+
+                val defaultTitle = res.title.ifBlank {
+                    series?.seriesTitle?.ifBlank { null } ?: res.titleCandidates.firstOrNull() ?: "提取资源"
+                }
                 etResTitle.setText(defaultTitle)
                 val cands = mutableListOf<String>()
                 if (defaultTitle.isNotBlank()) cands.add(defaultTitle)
@@ -351,7 +488,38 @@ class ParserActivity : AppCompatActivity() {
                     spinnerTitleCands.visibility = View.GONE
                 }
                 val audioTag = if (res.audioUrl.isNotBlank()) " · FFmpeg 音画双流混流" else ""
-                tvResMeta.text = "${res.mediaType.uppercase()} · ${res.resolution.ifBlank { "高清" }}$audioTag"
+                val metaLbl = if (res.mediaType.isNotBlank()) res.mediaType.uppercase() else "COLLECTION"
+                val resLbl = res.resolution.ifBlank {
+                    if (hasSeries) "共 ${series!!.total} 项" else "高清"
+                }
+                tvResMeta.text = "$metaLbl · $resLbl$audioTag"
+
+                if (hasSeries && series != null) {
+                    // 合并模式：隐藏上方单资源按钮组，仅保留底部合集/图集工具栏与一键下载选中资源按钮
+                    layoutSingleActions.visibility = View.GONE
+                    dividerSeries.visibility = View.VISIBLE
+                    cardSeries.visibility = View.VISIBLE
+                    val isGallery = series.seriesType in listOf("gallery", "resource_list")
+                    tvSeriesTitle.text = if (isGallery) "${series.seriesTitle} (共 ${series.total} 项资源)" else "${series.seriesTitle} (共 ${series.total} 集)"
+                    rvSeries.adapter = SeriesAdapter(series.episodes) { updateSeriesBtnCount() }
+                    updateSeriesBtnCount()
+                } else {
+                    layoutSingleActions.visibility = View.VISIBLE
+                    dividerSeries.visibility = View.GONE
+                    cardSeries.visibility = View.GONE
+                    val isM3u8Res = res.mediaType == "m3u8" || res.url.lowercase().contains(".m3u8")
+                    btnDownloadSegments.visibility = if (isM3u8Res) View.VISIBLE else View.GONE
+                    val isVideoLike = res.mediaType !in setOf("image", "file", "audio")
+                    extraVideoRow?.visibility = if (isVideoLike) View.VISIBLE else View.GONE
+                    danmakuRow?.visibility = if (isVideoLike) View.VISIBLE else View.GONE
+                    val btnSingle = findViewById<Button>(R.id.btn_download_single)
+                    btnSingle.text = when (res.mediaType) {
+                        "image" -> "下载图片到手机 / 相册"
+                        "file" -> "下载文件到手机"
+                        "audio" -> "下载音频到手机"
+                        else -> "立即下载到手机"
+                    }
+                }
             }
         }
     }
@@ -468,9 +636,12 @@ class ParserActivity : AppCompatActivity() {
                     val eps = mutableListOf<SeriesEpisode>()
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
-                        val u = o.optString("url", "").trim()
+                        val rawU = o.optString("url", "").trim()
+                        val u = VideoParser.cleanResourceWatermarkUrl(rawU)
                         val mt = o.optString("mediaType", "image").ifBlank { "image" }
                         if (!u.startsWith("http")) continue
+                        val uLow = u.lowercase()
+                        if (mt == "image" && (uLow.contains("watermark=1") || uLow.contains("tplv-dy-water") || uLow.contains("_wlteh_"))) continue
                         val ext = VideoParser.inferUrlExtension(u, defaultExt = if (mt == "image") "jpg" else "bin")
                         eps.add(
                             SeriesEpisode(
