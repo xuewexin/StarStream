@@ -194,7 +194,7 @@ class ParserActivity : AppCompatActivity() {
             val pal = ThemeManager.current()
             val btnAdFilter = Button(this).apply {
                 text = "删减广告片段"
-                ThemeManager.styleCompactButton(this, pal.bgInput, getColor(R.color.accent_purple), pal.border, 8f, 12f, 10f, 9f, 38f)
+                ThemeManager.styleCompactButton(this, pal.bgInput, pal.accent, pal.border, 8f, 12f, 10f, 9f, 38f)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 10 }
                 setOnClickListener {
                     val r = currentResult ?: return@setOnClickListener
@@ -226,7 +226,7 @@ class ParserActivity : AppCompatActivity() {
             }
             val btnPref = Button(this).apply {
                 text = "记住网站偏好"
-                ThemeManager.styleCompactButton(this, pal.bgInput, getColor(R.color.accent_cyan), pal.border, 8f, 12f, 10f, 9f, 38f)
+                ThemeManager.styleCompactButton(this, pal.bgInput, pal.accent, pal.border, 8f, 12f, 10f, 9f, 38f)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
                     val r = currentResult
@@ -443,6 +443,13 @@ class ParserActivity : AppCompatActivity() {
         if (initialUrl.isNotBlank()) {
             etInput.setText(initialUrl)
             startParse()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::rootContainer.isInitialized) {
+            ThemeManager.applyTheme(this, rootContainer)
         }
     }
 

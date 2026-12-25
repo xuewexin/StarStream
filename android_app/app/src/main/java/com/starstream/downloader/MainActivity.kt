@@ -136,8 +136,9 @@ class MainActivity : AppCompatActivity() {
         tabActive = findViewById(R.id.tab_active)
         tabDone = findViewById(R.id.tab_done)
 
-        swipeDownloads.setColorSchemeResources(R.color.accent_cyan, R.color.accent_blue)
-        swipeDownloads.setProgressBackgroundColorSchemeResource(R.color.bg_card)
+        val p = ThemeManager.current()
+        swipeDownloads.setColorSchemeColors(p.accent)
+        swipeDownloads.setProgressBackgroundColorSchemeColor(p.bgCard)
         swipeDownloads.setOnRefreshListener {
             refreshList()
             mainScope.launch {
@@ -287,7 +288,8 @@ class MainActivity : AppCompatActivity() {
         checkLastCrashLog()
         handleShareIntent(intent)
 
-        ThemeManager.applyTheme(this, coordinator, navView)
+        ThemeManager.applyTheme(this, drawerLayout, navView)
+        updateSwipeTheme()
         if (navView.headerCount > 0) {
             navView.getHeaderView(0).findViewById<TextView>(R.id.tv_nav_header_title)?.text =
                 "星流媒体下载器 v${getAppVersionName()}"
@@ -311,9 +313,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val coordinator = findViewById<View>(R.id.main_coordinator)
         val navView = findViewById<NavigationView>(R.id.nav_view)
-        ThemeManager.applyTheme(this, coordinator, navView)
+        ThemeManager.applyTheme(this, drawerLayout, navView)
+        updateSwipeTheme()
         if (navView.headerCount > 0) {
             navView.getHeaderView(0).findViewById<TextView>(R.id.tv_nav_header_title)?.text =
                 "星流媒体下载器 v${getAppVersionName()}"
@@ -341,6 +343,12 @@ class MainActivity : AppCompatActivity() {
                 startActivity(Intent(this, ParserActivity::class.java).putExtra("initial_url", sharedText))
             }
         }
+    }
+
+    private fun updateSwipeTheme() {
+        val p = ThemeManager.current()
+        swipeDownloads.setColorSchemeColors(p.accent)
+        swipeDownloads.setProgressBackgroundColorSchemeColor(p.bgCard)
     }
 
     private fun updateFilterTabs() {
@@ -631,7 +639,7 @@ class MainActivity : AppCompatActivity() {
             return "\u0000PH$idx\u0000"
         }
         var text = Regex("`([^`\\n]+)`").replace(raw) { m ->
-            stash("<tt><b>${escapeHtml(m.groupValues[1])}</b></tt>")
+            stash("<font face=\"monospace\" color=\"$accentHex\"><b>${escapeHtml(m.groupValues[1])}</b></font>")
         }
         text = Regex("\\[([^\\]]+)]\\(([^)\\s]+)\\)").replace(text) { m ->
             val label = escapeHtml(m.groupValues[1])
@@ -657,7 +665,9 @@ class MainActivity : AppCompatActivity() {
         val sb = StringBuilder()
         var inCode = false
         for (line in lines) {
-            val t = line.trim()
+            val expanded = line.replace("\t", "    ")
+            val leadingSpaces = expanded.takeWhile { it == ' ' }.length
+            val t = expanded.trim()
             if (t.startsWith("```")) {
                 inCode = !inCode
                 continue
@@ -701,12 +711,17 @@ class MainActivity : AppCompatActivity() {
             }
             val ul = Regex("^[-*+]\\s+(.*)$").find(t)
             if (ul != null) {
-                sb.append("• ").append(formatInlineMarkdown(ul.groupValues[1].trim(), accentHex)).append("<br/>")
+                val depth = (leadingSpaces / 2).coerceIn(0, 3)
+                val indent = "&nbsp;".repeat(depth * 3)
+                val bullet = if (depth == 0) "•" else "◦"
+                sb.append(indent).append(bullet).append(" ").append(formatInlineMarkdown(ul.groupValues[1].trim(), accentHex)).append("<br/>")
                 continue
             }
             val ol = Regex("^(\\d+\\.)\\s+(.*)$").find(t)
             if (ol != null) {
-                sb.append(ol.groupValues[1]).append(" ").append(formatInlineMarkdown(ol.groupValues[2].trim(), accentHex)).append("<br/>")
+                val depth = (leadingSpaces / 2).coerceIn(0, 3)
+                val indent = "&nbsp;".repeat(depth * 3)
+                sb.append(indent).append(ol.groupValues[1]).append(" ").append(formatInlineMarkdown(ol.groupValues[2].trim(), accentHex)).append("<br/>")
                 continue
             }
             sb.append(formatInlineMarkdown(t, accentHex)).append("<br/>")
@@ -738,10 +753,11 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(52, 30, 52, 24)
         }
+        val pal = ThemeManager.current()
         val tvStatus = TextView(this).apply {
             text = "正在拉取 $verLabel 安装包..."
             textSize = 13f
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            setTextColor(pal.textPrimary)
         }
         val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -1162,18 +1178,19 @@ class MainActivity : AppCompatActivity() {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(52, 30, 52, 16)
         }
+        val pal = ThemeManager.current()
         val tvScope = TextView(this).apply {
             text = if (targetIds.size > 1) "修改将作用于选中的 ${targetIds.size} 个任务（并发上限全局生效）"
             else "修改当前选中任务的线程参数与全局队列调度设置"
             textSize = 12f
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_cyan))
+            setTextColor(pal.accent)
             setPadding(0, 0, 0, 18)
         }
         container.addView(tvScope)
 
         val tvConcurrentLabel = TextView(this).apply {
             text = "同时下载任务数上限：${AppConfig.maxConcurrentTasks} 个"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            setTextColor(pal.textPrimary)
             textSize = 13f
         }
         var curConcurrent = AppConfig.maxConcurrentTasks
@@ -1194,7 +1211,7 @@ class MainActivity : AppCompatActivity() {
 
         val tvThreadLabel = TextView(this).apply {
             text = "单任务并发线程数：${AppConfig.threadCount} 线程"
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            setTextColor(pal.textPrimary)
             textSize = 13f
             setPadding(0, 16, 0, 0)
         }
@@ -1217,17 +1234,17 @@ class MainActivity : AppCompatActivity() {
         val cbAutoMp4 = android.widget.CheckBox(this).apply {
             text = "下载完成后自动封装为标准 MP4"
             isChecked = AppConfig.autoConvertMp4
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            setTextColor(pal.textPrimary)
         }
         val cbSaveGallery = android.widget.CheckBox(this).apply {
             text = "自动导出到系统存储位置 / 相册 (Download/StarStream)"
             isChecked = AppConfig.saveToGallery
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            setTextColor(pal.textPrimary)
         }
         val cbRestart = android.widget.CheckBox(this).apply {
             text = "立即对选中/队列中的任务应用并重建链路"
             isChecked = true
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            setTextColor(pal.textSecondary)
         }
         ThemeManager.styleCheckBox(cbAutoMp4)
         ThemeManager.styleCheckBox(cbSaveGallery)

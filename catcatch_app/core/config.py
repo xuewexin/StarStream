@@ -10,7 +10,7 @@ import uuid
 import re
 import urllib.request
 
-APP_VERSION = "v3.4.2"
+APP_VERSION = "v3.4.3"
 
 if getattr(sys, 'frozen', False):
     ROOT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -58,7 +58,8 @@ DEFAULT_CONFIG = {
     
     # 下载与格式核心设置
     "max_concurrent_tasks": 3,
-    "max_threads_per_task": 16,
+    "max_threads_per_task": 8,
+    "speed_limit_kbps": 0,          # 全局下载限速 (KB/s)，0 表示不限速
     "del_tmp_files": True,
     "auto_merge": True,
     "auto_convert_mp4": True,       # 自动转封装为标准 MP4 格式
@@ -71,6 +72,8 @@ DEFAULT_CONFIG = {
     
     # 界面设置
     "theme": "editorial",
+    "table_column_widths": {},
+    "table_hscroll_pos": 0,
     "custom_background_image": "",
     "background_opacity": 0.45,
     "close_to_tray": True,
@@ -84,6 +87,7 @@ DEFAULT_CONFIG = {
     "has_seen_spotlight_guide": False,
     "star_prompt_period_weeks": 1,
     "star_prompt_last_shown": 0,
+    "star_prompt_last_version": "",
     "site_configs": {},
     "site_preferences": [],
 }

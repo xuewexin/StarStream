@@ -1502,9 +1502,9 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         # 2. 并发线程：优先使用插件显式传递的 threadCount/thread_count，若未设置则使用 exe 客户端配置
         custom_threads = item.get("threadCount") or item.get("thread_count")
         try:
-            thread_count = int(custom_threads) if custom_threads else int(config.get("max_threads_per_task", 16))
+            thread_count = int(custom_threads) if custom_threads else int(config.get("max_threads_per_task", 8))
         except (ValueError, TypeError):
-            thread_count = int(config.get("max_threads_per_task", 16))
+            thread_count = int(config.get("max_threads_per_task", 8))
 
         # 3. 代理配置：
         # - 如果插件指定了 "direct" 或 "none"，表示强制直连；
@@ -1528,15 +1528,23 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             else:
                 # 直连极速优先：跟随系统/自动模式下先 1.2s 快测目标直连是否通畅，通畅直接走直连拉满宽带（避免慢速代理把 64 线程锁死在 2-3MB/s），仅直连受阻才走系统/本地代理
                 direct_ok = False
+                _req_h = {k: v for k, v in headers.items() if v}
                 try:
                     import requests as _rq
                     _ds = _rq.Session()
                     _ds.trust_env = False
-                    _pr = _ds.head(url, headers={k: v for k, v in headers.items() if v}, allow_redirects=True, timeout=1.2)
+                    _pr = _ds.head(url, headers=_req_h, allow_redirects=True, timeout=1.5)
                     if _pr.status_code < 500:
                         direct_ok = True
                 except Exception:
-                    pass
+                    try:
+                        _gh = dict(_req_h)
+                        _gh["Range"] = "bytes=0-0"
+                        with _ds.get(url, headers=_gh, stream=True, timeout=1.5) as _gr:
+                            if _gr.status_code < 500:
+                                direct_ok = True
+                    except Exception:
+                        pass
                 if direct_ok:
                     final_proxy = "direct"
                 else:

@@ -54,6 +54,8 @@
 html {
   scroll-behavior: smooth;
   font-size: 16px;
+  overflow-x: hidden;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
@@ -64,6 +66,7 @@ body {
   line-height: 1.65;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
+  width: 100%;
   transition: background-color 0.28s ease, color 0.28s ease;
 }
 
@@ -288,6 +291,15 @@ img, video {
   align-items: center;
   padding: 68px 24px 52px;
 }
+.hero > *,
+.bento-grid > *,
+.gallery-grid > *,
+.download-grid > *,
+.android-showcase > *,
+.changelog-layout > *,
+.phone-row > * {
+  min-width: 0;
+}
 .pill-row {
   display: flex;
   flex-wrap: wrap;
@@ -498,7 +510,7 @@ img, video {
   align-items: center;
   gap: 16px;
   flex: 1;
-  min-width: 260px;
+  min-width: 0;
 }
 .star-banner-logo {
   border-radius: 12px;
@@ -871,6 +883,10 @@ img, video {
 }
 .notes-body table {
   width: 100%;
+  max-width: 100%;
+  display: block;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   border-collapse: collapse;
   margin: 12px 0;
   font-size: 13px;
@@ -1166,27 +1182,290 @@ img, video {
 }
 
 @media (max-width: 680px) {
+  .bg-orb {
+    display: none;
+  }
+  .container {
+    padding: 0 16px;
+  }
+  .nav-inner {
+    height: 58px;
+    gap: 10px;
+    justify-content: space-between;
+  }
+  .brand {
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    font-size: 14.5px;
+  }
+  .brand-logo {
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+  }
+  .brand-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .brand-text strong {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .brand-badge {
+    font-size: 10px;
+    padding: 2px 6px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
   .nav-links, .nav-dl-btn {
     display: none;
   }
+  .nav-actions {
+    gap: 8px;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+  }
+  .icon-btn {
+    width: 34px;
+    height: 34px;
+    flex-shrink: 0;
+  }
+  #nav-star-btn {
+    padding: 7px 10px;
+    font-size: 12px;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  #nav-star-btn .star-count {
+    font-size: 11px;
+    padding: 1px 6px;
+  }
+
+  .hero {
+    padding: 28px 16px 32px;
+    gap: 28px;
+  }
+  .pill-row {
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .status-pill, .meta-pill {
+    font-size: 11.5px;
+    padding: 5px 10px;
+    max-width: 100%;
+    flex-wrap: wrap;
+    line-height: 1.4;
+  }
+  .hero-title {
+    font-size: clamp(1.9rem, 8.2vw, 2.5rem);
+    line-height: 1.22;
+    margin-bottom: 14px;
+  }
+  .hero-subtitle {
+    font-size: 14.5px;
+    line-height: 1.65;
+    margin-bottom: 22px;
+  }
+  .hero-cta {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .hero-cta .btn {
+    width: 100%;
+    padding: 13px 18px;
+    font-size: 14.5px;
+  }
   .kpi-strip {
+    margin-top: 24px;
+    padding: 14px 16px;
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 16px;
+    gap: 14px 12px;
+  }
+  .kpi-value {
+    font-size: 20px;
   }
   .kpi-divider {
     display: none;
   }
+
+  .cinema-frame {
+    border-radius: var(--radius-md);
+  }
+  .cinema-chrome {
+    padding: 9px 12px;
+  }
+  .chrome-title {
+    font-size: 10.5px;
+  }
+  .play-circle {
+    width: 54px;
+    height: 54px;
+  }
+  .play-caption {
+    font-size: 12px;
+    padding: 4px 12px;
+  }
+  .cinema-foot {
+    padding: 10px 14px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .star-banner {
+    padding: 18px 16px;
+    gap: 16px;
+    border-radius: var(--radius-md);
+  }
+  .star-banner-left {
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .star-banner-logo {
+    width: 36px;
+    height: 36px;
+  }
+  .star-banner h2 {
+    font-size: 16.5px;
+    line-height: 1.35;
+  }
+  .star-banner p {
+    font-size: 13px;
+  }
+  .star-banner-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .star-banner-actions .btn {
+    flex: 1 1 140px;
+    justify-content: center;
+  }
+
+  .section {
+    padding: 44px 16px;
+  }
+  .section-head {
+    margin-bottom: 28px;
+  }
+  .section-head h2 {
+    font-size: clamp(1.4rem, 6vw, 1.85rem);
+  }
+  .section-head p {
+    font-size: 14px;
+  }
+
   .bento-grid, .gallery-grid, .download-grid {
     grid-template-columns: 1fr;
+    gap: 14px;
   }
   .bento-wide {
     grid-column: span 1;
   }
-  .star-banner {
-    padding: 20px;
+  .bento-card, .dl-card {
+    padding: 20px 18px;
+  }
+
+  .android-showcase {
+    margin-top: 22px;
+    padding: 20px 16px;
+    gap: 18px;
+    border-radius: var(--radius-md);
+  }
+  .android-copy h3 {
+    font-size: 20px;
+  }
+  .android-copy p {
+    font-size: 13.5px;
+  }
+  .phone-row {
+    gap: 8px;
+  }
+  .phone-card {
+    padding: 3px;
+    border-radius: 12px;
+  }
+  .phone-card img {
+    border-radius: 9px;
+  }
+
+  .card-surface {
+    padding: 18px 16px;
+  }
+  .card-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .card-head h2 {
+    font-size: 19px;
+    word-break: break-word;
+  }
+  .changelog-main {
+    height: 420px;
+  }
+  .changelog-side {
+    height: 260px;
+  }
+  .notes-body {
+    font-size: 13.5px;
+  }
+  .notes-body code {
+    word-break: break-all;
+  }
+  .card-foot {
+    gap: 8px;
+    font-size: 12px;
+  }
+
+  .final-cta {
+    padding: 34px 18px;
+    border-radius: var(--radius-md);
+  }
+  .final-cta h2 {
+    font-size: 1.45rem;
+  }
+  .final-cta p {
+    font-size: 13.5px;
+    margin-bottom: 20px;
+  }
+
+  .footer {
+    padding: 28px 16px 36px;
+  }
+  .footer-links {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 12px 18px;
+    font-size: 13px;
+  }
+
+  .modal {
+    padding: 12px;
+  }
+  .modal-content {
+    padding: 18px 14px;
+    border-radius: var(--radius-md);
   }
   .qr-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 430px) {
+  .brand-badge {
+    display: none;
+  }
+  .brand-text strong {
+    font-size: 14.5px;
   }
 }

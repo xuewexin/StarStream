@@ -908,13 +908,24 @@ QScrollBar::handle:vertical:hover {{
 QScrollBar:horizontal {{
     border: none;
     background: transparent;
-    height: 8px;
+    height: 9px;
+    margin: 0px;
 }}
 
 QScrollBar::handle:horizontal {{
     background: {t["scroll_handle"]};
-    min-width: 24px;
+    min-width: 28px;
     border-radius: 4px;
+}}
+
+QScrollBar::handle:horizontal:hover {{
+    background: {t["scroll_handle_hover"]};
+}}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    width: 0px;
+    height: 0px;
 }}
 
 /* 选项卡 TabWidget */

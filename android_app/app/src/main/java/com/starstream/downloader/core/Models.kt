@@ -163,6 +163,10 @@ object AppConfig {
         get() = prefs.getLong("star_prompt_last_shown_ms", 0L)
         set(v) = prefs.edit().putLong("star_prompt_last_shown_ms", v).apply()
 
+    var starPromptLastVersion: String
+        get() = prefs.getString("star_prompt_last_version", "") ?: ""
+        set(v) = prefs.edit().putString("star_prompt_last_version", v.trim()).apply()
+
     var threadCount: Int
         get() = prefs.getInt("thread_count", 8).coerceIn(2, 24)
         set(v) = prefs.edit().putInt("thread_count", v.coerceIn(2, 24)).apply()

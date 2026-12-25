@@ -196,7 +196,7 @@ object OnboardingDialog {
         fun renderStep() {
             val s = steps[currentStep]
             ivIcon.setImageResource(s.iconRes)
-            ivIcon.setColorFilter(ContextCompat.getColor(context, s.tintRes))
+            ivIcon.setColorFilter(pal.accent)
             tvSubtitle.text = s.subtitle
             tvTitle.text = s.title
             tvBody.text = s.body
@@ -205,12 +205,7 @@ object OnboardingDialog {
                 val active = idx == currentStep
                 v.background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(
-                        ContextCompat.getColor(
-                            context,
-                            if (active) R.color.accent_cyan else R.color.border_subtle
-                        )
-                    )
+                    setColor(if (active) pal.accent else pal.border)
                 }
             }
 

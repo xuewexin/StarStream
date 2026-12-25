@@ -28,6 +28,44 @@ def format_size(bytes_val):
     return f"{bytes_val:.2f} PB"
 
 
+class _GlobalRateLimiter:
+    """线程安全的全局下载限速令牌桶（读取 config.speed_limit_kbps，0=不限速），避免下载抢占其他软件带宽。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._tokens = 0.0
+        self._last = time.monotonic()
+
+    def throttle(self, nbytes: int, cancel_check=None):
+        if nbytes <= 0:
+            return
+        try:
+            kbps = int(config.get("speed_limit_kbps", 0) or 0)
+        except Exception:
+            kbps = 0
+        if kbps <= 0:
+            return
+        rate = kbps * 1024.0
+        burst = max(rate * 0.5, 256 * 1024.0)
+        while True:
+            if cancel_check and cancel_check():
+                return
+            with self._lock:
+                now = time.monotonic()
+                elapsed = max(0.0, now - self._last)
+                self._last = now
+                self._tokens = min(burst, self._tokens + elapsed * rate)
+                if self._tokens >= nbytes:
+                    self._tokens -= nbytes
+                    return
+                need = nbytes - self._tokens
+                wait_s = min(need / rate, 0.5)
+            time.sleep(max(0.01, wait_s))
+
+
+global_rate_limiter = _GlobalRateLimiter()
+
+
 def _normalize_requests_proxy(proxy):
     if not proxy:
         return None
@@ -667,7 +705,14 @@ class FileDownloadTask:
             self.on_log(f"文件大小: {format_size(content_length)} | 支持分块加速: {'是' if accept_ranges else '否'}")
 
         # 2. 选择下载策略：多线程分块 vs 单流直下
-        thread_num = int(self.task_data.get("thread_count", config.get("max_threads_per_task", 8)))
+        thread_num = int(self.task_data.get("thread_count", config.get("max_threads_per_task", 8)) or 8)
+        # 代理通道或过高线程易造成队头阻塞与路由器拥塞（表现为 2-3MB/s 且拖慢其他软件）
+        if self.proxy and thread_num > 8:
+            if self.on_log:
+                self.on_log(f"[并发调优] 代理链路下将分块并发收敛至 8 线程（原 {thread_num}），避免拥塞与抢占其他软件带宽")
+            thread_num = 8
+        elif thread_num > 16:
+            thread_num = 16
         if accept_ranges and content_length > 2 * 1024 * 1024 and thread_num > 1:
             self._download_multithread(url, req_headers, content_length, thread_num)
         else:
@@ -735,6 +780,7 @@ class FileDownloadTask:
                                 if self._is_cancelled or self._is_paused:
                                     return
                                 if chunk:
+                                    global_rate_limiter.throttle(len(chunk), lambda: self._is_cancelled or self._is_paused)
                                     f.write(chunk)
                                     clen = len(chunk)
                                     cur_start += clen
@@ -763,7 +809,7 @@ class FileDownloadTask:
                 except Exception as e:
                     mode = "ab"
                     if attempt < max_retries - 1 and not (self._is_cancelled or self._is_paused):
-                        time.sleep(1.0)
+                        time.sleep(1.0 + attempt * 0.8 + (idx % 5) * 0.15)
                     else:
                         with lock:
                             chunk_errors.append(str(e))
@@ -864,6 +910,7 @@ class FileDownloadTask:
                             if self._is_cancelled or self._is_paused:
                                 break
                             if chunk:
+                                global_rate_limiter.throttle(len(chunk), lambda: self._is_cancelled or self._is_paused)
                                 f.write(chunk)
                                 cur_dl += len(chunk)
                                 now = time.time()
@@ -1410,7 +1457,7 @@ class FileDownloadTask:
                 except Exception as e:
                     mode = "ab"
                     if attempt < max_retries - 1 and not (self._is_cancelled or self._is_paused):
-                        time.sleep(1.0)
+                        time.sleep(1.0 + attempt * 0.8 + (idx % 5) * 0.15)
                     else:
                         with lock:
                             chunk_errors.append(str(e))
@@ -1486,6 +1533,7 @@ class FileDownloadTask:
                             if self._is_cancelled or self._is_paused:
                                 break
                             if chunk:
+                                global_rate_limiter.throttle(len(chunk), lambda: self._is_cancelled or self._is_paused)
                                 f.write(chunk)
                                 cur_dl += len(chunk)
                                 now = time.time()

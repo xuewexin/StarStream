@@ -201,8 +201,9 @@ class BrowserActivity : AppCompatActivity() {
         drawerTabsList = findViewById(R.id.drawer_tabs_list)
         drawerBookmarksList = findViewById(R.id.drawer_bookmarks_list)
 
-        swipeBrowser.setColorSchemeResources(R.color.accent_cyan, R.color.accent_blue)
-        swipeBrowser.setProgressBackgroundColorSchemeResource(R.color.bg_card)
+        val p = ThemeManager.current()
+        swipeBrowser.setColorSchemeColors(p.accent)
+        swipeBrowser.setProgressBackgroundColorSchemeColor(p.bgCard)
         swipeBrowser.setOnChildScrollUpCallback { _, _ ->
             val tab = currentTab()
             tab.isStartPage || (tab.webView?.scrollY ?: 0) > 0
@@ -1375,9 +1376,10 @@ class BrowserActivity : AppCompatActivity() {
             Toast.makeText(this, "请先打开一个包含视频的网页", Toast.LENGTH_SHORT).show()
             return
         }
+        val pal = ThemeManager.current()
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(getColor(R.color.bg_panel))
+            setBackgroundColor(pal.bgPanel)
             setPadding(44, 34, 44, 28)
         }
         var curRate = 1.0f
@@ -1390,7 +1392,7 @@ class BrowserActivity : AppCompatActivity() {
 
         box.addView(TextView(this).apply {
             text = "网页视频倍速(最高16x)与音量增强(最高800倍)"
-            setTextColor(getColor(R.color.text_primary))
+            setTextColor(pal.textPrimary)
             textSize = 15f
             setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(0, 0, 0, 20)
@@ -1408,8 +1410,8 @@ class BrowserActivity : AppCompatActivity() {
         fun refreshRates() {
             rateViews.forEachIndexed { idx, tv ->
                 val act = kotlin.math.abs(rates[idx] - curRate) < 0.02f
-                tv.setTextColor(getColor(if (act) R.color.accent_cyan else R.color.text_secondary))
-                tv.setBackgroundResource(R.drawable.bg_input)
+                tv.setTextColor(if (act) pal.accent else pal.textSecondary)
+                tv.background = ThemeManager.makeRoundedBg(pal.bgInput, 8f, if (act) pal.accent else pal.border, 1f, this@BrowserActivity)
             }
         }
         rates.forEach { r ->

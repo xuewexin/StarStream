@@ -356,6 +356,19 @@ object ThemeManager {
                 rootView.setBackgroundColor(p.bgMain)
             }
             applyThemeToViewTree(activity, rootView, p, hasBgImg)
+            // 兜底：确保 DrawerLayout / CoordinatorLayout / ScrollView 外层容器在自定义壁纸模式下不遮挡 windowBackground
+            if (hasBgImg) {
+                var parentView = rootView.getParent()
+                while (parentView is View) {
+                    if (parentView is androidx.drawerlayout.widget.DrawerLayout ||
+                        parentView.id == R.id.drawer_layout ||
+                        parentView.id == R.id.browser_drawer_layout
+                    ) {
+                        parentView.setBackgroundColor(Color.TRANSPARENT)
+                    }
+                    parentView = parentView.getParent()
+                }
+            }
         }
 
         if (navView != null) {
@@ -378,14 +391,17 @@ object ThemeManager {
 
     private fun readableOnSurface(cur: Int, p: ThemePalette): Int? {
         val lum = colorLum(cur)
+        // 统一将 XML 默认蓝/青/紫/粉强调色映射为当前主题主强调色，避免深色或浅色主题下出现割裂配色
+        when (cur) {
+            Color.parseColor("#38BDF8"),
+            Color.parseColor("#00B4D8"),
+            Color.parseColor("#2196F3"),
+            Color.parseColor("#5C6BC0"),
+            Color.parseColor("#AB47BC"),
+            Color.parseColor("#EC407A") -> return p.accent
+        }
         if (p.isLight) {
             return when (cur) {
-                Color.parseColor("#38BDF8"),
-                Color.parseColor("#00B4D8"),
-                Color.parseColor("#2196F3"),
-                Color.parseColor("#5C6BC0"),
-                Color.parseColor("#AB47BC"),
-                Color.parseColor("#EC407A") -> p.accent
                 Color.parseColor("#00E676"), Color.parseColor("#4ADE80") -> Color.parseColor("#15803D")
                 Color.parseColor("#FFB300"), Color.parseColor("#FBBF24") -> Color.parseColor("#B45309")
                 Color.parseColor("#A78BFA") -> Color.parseColor("#6D28D9")
@@ -497,6 +513,10 @@ object ThemeManager {
     )
 
     fun applyThemeToViewTree(context: Context, view: View, p: ThemePalette = current(), hasCustomBg: Boolean = hasCustomBackground()) {
+        if (view is NavigationView) {
+            return
+        }
+
         val cardFill = if (hasCustomBg) withAlpha(p.bgCard, 0.88f) else p.bgCard
         val panelFill = if (hasCustomBg) withAlpha(p.bgPanel, 0.92f) else p.bgPanel
         val inputFill = if (hasCustomBg) withAlpha(p.bgInput, 0.92f) else p.bgInput
@@ -639,7 +659,17 @@ object ThemeManager {
                 "divider" -> view.setBackgroundColor(p.border)
                 "card" -> view.background = makeRoundedBg(cardFill, 12f, p.border, 1f, context)
                 "input" -> view.background = makeRoundedBg(inputFill, 8f, p.border, 1f, context)
-                "pill_accent" -> view.background = makeRoundedBg(p.accent, 14f, 0, 0f, context)
+                "pill_accent" -> {
+                    view.background = makeRoundedBg(p.accent, 14f, 0, 0f, context)
+                    val fg = contrastOn(p.accent)
+                    for (j in 0 until view.childCount) {
+                        when (val c = view.getChildAt(j)) {
+                            is TextView -> c.setTextColor(fg)
+                            is ImageView -> ImageViewCompat.setImageTintList(c, ColorStateList.valueOf(fg))
+                        }
+                    }
+                    return
+                }
             }
 
             for (i in 0 until view.childCount) {

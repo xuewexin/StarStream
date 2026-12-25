@@ -271,6 +271,12 @@ class ToolboxActivity : AppCompatActivity() {
         contentFrame.addView(panelClean)
         contentFrame.addView(panelDanmaku)
         rootContainer.addView(contentFrame)
+        ThemeManager.applyTheme(this, rootContainer)
+        // 保留顶部栏和面板在自定义壁纸模式下的通透层次
+        if (ThemeManager.hasCustomBackground()) {
+            topBar.setBackgroundColor(android.graphics.Color.argb(235, android.graphics.Color.red(pal.bgPanel), android.graphics.Color.green(pal.bgPanel), android.graphics.Color.blue(pal.bgPanel)))
+            tabRow.setBackgroundColor(android.graphics.Color.argb(235, android.graphics.Color.red(pal.bgPanel), android.graphics.Color.green(pal.bgPanel), android.graphics.Color.blue(pal.bgPanel)))
+        }
     }
 
     private fun switchTab(idx: Int) {

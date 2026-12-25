@@ -349,6 +349,19 @@ class SettingsDialog(QDialog):
         p_row.addWidget(self.port_spin)
         p_layout.addLayout(p_row)
 
+        spd_row = QHBoxLayout()
+        spd_row.addWidget(QLabel("全局下载限速 (0=不限速):"))
+        self.speed_limit_spin = QSpinBox()
+        self.speed_limit_spin.setRange(0, 1048576)
+        self.speed_limit_spin.setSingleStep(512)
+        self.speed_limit_spin.setSuffix(" KB/s")
+        self.speed_limit_spin.setToolTip("限制客户端总下载速率，避免占满宽带影响浏览器或其他软件（例如 5120 ≈ 5 MB/s）")
+        spd_row.addWidget(self.speed_limit_spin)
+        spd_hint = QLabel("提示：建议设为带宽 70%（如 5120 ≈ 5 MB/s），避免影响其他软件")
+        spd_hint.setStyleSheet("color: #71717a; font-size: 11px;")
+        spd_row.addWidget(spd_hint, 1)
+        p_layout.addLayout(spd_row)
+
         c_row1 = QHBoxLayout()
         self.del_tmp_cb = QCheckBox(t("st_del_tmp"))
         self.auto_start_cb = QCheckBox(t("st_auto_start"))
@@ -529,7 +542,8 @@ class SettingsDialog(QDialog):
         self._update_proxy_ui_state()
 
         self.max_tasks_spin.setValue(config.get("max_concurrent_tasks", 3))
-        self.max_threads_spin.setValue(config.get("max_threads_per_task", 16))
+        self.max_threads_spin.setValue(config.get("max_threads_per_task", 8))
+        self.speed_limit_spin.setValue(int(config.get("speed_limit_kbps", 0) or 0))
         self.port_spin.setValue(int(config.get("server_port", 18910)))
         self.del_tmp_cb.setChecked(config.get("del_tmp_files", True))
         self.auto_start_cb.setChecked(config.get("auto_start_tasks", True))
@@ -815,6 +829,7 @@ class SettingsDialog(QDialog):
             "proxy_mode": mode,
             "max_concurrent_tasks": self.max_tasks_spin.value(),
             "max_threads_per_task": self.max_threads_spin.value(),
+            "speed_limit_kbps": self.speed_limit_spin.value(),
             "del_tmp_files": self.del_tmp_cb.isChecked(),
             "auto_start_tasks": self.auto_start_cb.isChecked(),
             "auto_check_update": self.auto_check_update_cb.isChecked(),

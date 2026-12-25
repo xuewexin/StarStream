@@ -20,7 +20,7 @@ from .config import (
     is_proxy_alive, detect_local_active_proxies, detect_system_proxy,
     normalize_proxy_url, should_bypass_proxy, clean_filename
 )
-from .download_file import format_size, get_requests_session, convert_output_to_target_format
+from .download_file import format_size, get_requests_session, convert_output_to_target_format, global_rate_limiter
 from .ffmpeg_engine import get_ffmpeg_path, concat_ts_list, probe_media_info, merge_segments_to_mp4
 
 
@@ -1149,16 +1149,28 @@ class StreamDownloadTask:
                 self.on_log("[智能分流] 目标为国内高速 CDN 节点，已自动切换极速直连模式（规避海外代理拦截与 IP 绑定报错）")
             proxy = ""
         elif proxy and config.get("proxy_mode", "none") != "manual" and task_p.upper() in ("SYSTEM", "__SYSTEM__", "AUTO", "DEFAULT", "GLOBAL", ""):
+            _req_h = {k: v for k, v in (self.task_data.get("headers") or {}).items() if v}
+            _direct_ok = False
             try:
                 _ds = requests.Session()
                 _ds.trust_env = False
-                _pr = _ds.head(url, headers={k: v for k, v in (self.task_data.get("headers") or {}).items() if v}, allow_redirects=True, timeout=1.2)
+                _pr = _ds.head(url, headers=_req_h, allow_redirects=True, timeout=1.5)
                 if _pr.status_code < 500:
-                    if self.on_log:
-                        self.on_log("[极速直连] 探测到当前视频直连畅通，跳过本地代理限速节点并启用全速下载")
-                    proxy = ""
+                    _direct_ok = True
             except Exception:
-                pass
+                # 部分国内 CDN 会丢弃 HEAD 请求，补充 1 字节 Range GET 快速探测，避免误走慢速代理
+                try:
+                    _gh = dict(_req_h)
+                    _gh["Range"] = "bytes=0-0"
+                    with _ds.get(url, headers=_gh, stream=True, timeout=1.5) as _gr:
+                        if _gr.status_code < 500:
+                            _direct_ok = True
+                except Exception:
+                    pass
+            if _direct_ok:
+                if self.on_log:
+                    self.on_log("[极速直连] 探测到当前视频直连畅通，跳过本地代理限速节点并启用全速下载")
+                proxy = ""
 
         # 严格过滤与探活：若指定的代理无法连通（如端口已关闭或配置过时），自动秒级探测本机在线代理兜底！
         if proxy and proxy.lower() not in ["none", "direct", "system"]:
@@ -1227,21 +1239,48 @@ class StreamDownloadTask:
             if ffmpeg_exe:
                 cmd.extend(["--ffmpeg-binary-path", ffmpeg_exe])
             
-            raw_thread = self.task_data.get("thread_count", config.get("max_threads_per_task", 16))
+            raw_thread = self.task_data.get("thread_count", config.get("max_threads_per_task", 8))
             try:
                 tc_int = int(raw_thread)
             except Exception:
-                tc_int = 16
+                tc_int = 8
             if self._rate_limit_retried:
                 tc_int = min(tc_int, 2)
                 if self.on_log:
                     self.on_log(f"[防限流调优] 已将并发线程降为 {tc_int} 并延长重试次数至 {retry_cnt} 次，避免触发 CDN 429 频率封锁")
-            # 仅在确实出现 HTTP 429 频控时适度收敛并发，常规网络波动绝不砍掉用户设定的 64 线程
-            elif self._throttle_break_count >= 2 and getattr(self, "_last_had_429", False) and tc_int > 16:
-                tc_int = 16
+            elif proxy and tc_int > 8:
+                tc_int = 8
+                if self.on_log:
+                    self.on_log(f"[并发调优] 代理链路下将并发收敛至 {tc_int} 线程，避免代理拥塞导致 2-3MB/s 限速及影响其他软件网速")
+            elif self._throttle_break_count >= 2 and getattr(self, "_last_had_429", False) and tc_int > 8:
+                tc_int = 8
                 if self.on_log:
                     self.on_log(f"[并发调优] 检测到频繁 429 流控限制，自适应调整并发线程为 {tc_int} 以规避 CDN 频次封锁")
+            else:
+                try:
+                    max_conc = max(1, int(config.get("max_concurrent_tasks", 3) or 3))
+                    if max_conc >= 2 and tc_int > 16:
+                        tc_int = max(8, 24 // max_conc)
+                        if self.on_log:
+                            self.on_log(f"[多任务均衡] 当前并发上限 {max_conc} 任务，单任务线程均衡为 {tc_int} 以防抢占网卡/其他软件带宽")
+                except Exception:
+                    pass
             cmd.extend(["--thread-count", str(tc_int)])
+
+            # 全局下载限速 (KB/s) 支持：按并发上限均分给 N_m3u8DL-RE，避免占满宽带影响其他软件
+            try:
+                global_limit_kbps = int(config.get("speed_limit_kbps", 0) or 0)
+            except Exception:
+                global_limit_kbps = 0
+            if global_limit_kbps > 0:
+                try:
+                    conc_div = max(1, int(config.get("max_concurrent_tasks", 1) or 1))
+                except Exception:
+                    conc_div = 1
+                per_task_kbps = max(128, int(global_limit_kbps / conc_div))
+                cmd.extend(["-R", f"{per_task_kbps}K"])
+                if self.on_log:
+                    self.on_log(f"[带宽限速] 已启用全局限速 {global_limit_kbps} KB/s（当前任务分配 {per_task_kbps} KB/s）")
 
             # 请求头与防盗链智能修补
             headers = dict(self.task_data.get("headers", {}))
@@ -1579,19 +1618,19 @@ class StreamDownloadTask:
                         # 识别 CDN 针对长连接 Token 桶耗尽、单片鉴权失效所施加的 300~500 KB/s 恶性限速
                         # 当检测到限速持续达标时，主动重置连接并刷新凭证，促使 CDN 重置带宽突发桶
                         if (not self._is_cancelled and
-                            self._throttle_break_count < 10 and
-                            now - cli_start_time >= 9.0 and
+                            self._throttle_break_count < 3 and
+                            now - cli_start_time >= 14.0 and
                             percent < 97.0 and
                             (tot_parts <= 0 or tot_parts - cur_parts > 6) and
-                            (now - self._last_throttle_break_time >= 20.0)):
+                            (now - self._last_throttle_break_time >= 45.0)):
                             
-                            is_in_throttle_zone = (50 * 1024 <= smooth_bps <= 650 * 1024)
-                            is_speed_suppressed = (peak_bps > 1.2 * 1024 * 1024 and smooth_bps < peak_bps * 0.25) or (now - cli_start_time >= 15.0 and is_in_throttle_zone)
+                            is_in_throttle_zone = (40 * 1024 <= smooth_bps <= 350 * 1024)
+                            is_speed_suppressed = (peak_bps > 1.8 * 1024 * 1024 and smooth_bps < peak_bps * 0.2) or (now - cli_start_time >= 20.0 and is_in_throttle_zone)
                             
                             if is_in_throttle_zone and is_speed_suppressed:
                                 if low_speed_start_time <= 0:
                                     low_speed_start_time = now
-                                elif now - low_speed_start_time >= 6.5:
+                                elif now - low_speed_start_time >= 12.0:
                                     throttle_break_triggered = True
                                     self._throttle_break_count += 1
                                     self._last_throttle_break_time = now
@@ -2517,6 +2556,7 @@ class StreamDownloadTask:
                             content = decrypt_aes128(content, key_bytes, iv_bytes)
                         with open(ts_filename, "wb") as f:
                             f.write(content)
+                        global_rate_limiter.throttle(len(content), lambda: self._is_cancelled)
                         with lock:
                             downloaded_count += 1
                             downloaded_indices.add(idx)
@@ -2540,8 +2580,11 @@ class StreamDownloadTask:
                     time.sleep(1)
 
             from concurrent.futures import ThreadPoolExecutor
-            threads = int(self.task_data.get("thread_count") or config.get("max_threads_per_task", 16))
-            threads = min(max(threads, 4), 128)
+            threads = int(self.task_data.get("thread_count") or config.get("max_threads_per_task", 8) or 8)
+            if proxy:
+                threads = min(max(threads, 2), 8)
+            else:
+                threads = min(max(threads, 4), 24)
             if rate_limited:
                 threads = min(threads, 3)
                 if self.on_log:

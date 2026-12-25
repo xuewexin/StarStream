@@ -1023,7 +1023,18 @@ object TaskDetailAndPrefsDialogs {
     fun showStarShareDialogIfNeeded(activity: Activity, force: Boolean = false) {
         val periodMs = 7L * 86_400_000L
         val now = System.currentTimeMillis()
-        if (!force && (now - AppConfig.starPromptLastShownMs) < periodMs) return
+        val curVer = try {
+            activity.packageManager.getPackageInfo(activity.packageName, 0).versionName.orEmpty().trim()
+        } catch (_: Exception) {
+            ""
+        }
+        val isNewVersion = curVer.isNotBlank() && AppConfig.starPromptLastVersion != curVer
+        if (!force && !isNewVersion && (now - AppConfig.starPromptLastShownMs) < periodMs) return
+
+        fun markShown() {
+            AppConfig.starPromptLastShownMs = System.currentTimeMillis()
+            if (curVer.isNotBlank()) AppConfig.starPromptLastVersion = curVer
+        }
 
         val pal = ThemeManager.current()
         val repoUrl = "https://github.com/xuewexin/StarStream"
@@ -1101,13 +1112,13 @@ object TaskDetailAndPrefsDialogs {
         val dlg = ThemeManager.dialogBuilder(activity)
             .setView(box)
             .setPositiveButton("去点 Star") { _, _ ->
-                AppConfig.starPromptLastShownMs = System.currentTimeMillis()
+                markShown()
                 try {
                     activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(repoUrl)))
                 } catch (_: Exception) {}
             }
             .setNeutralButton("分享好友") { _, _ ->
-                AppConfig.starPromptLastShownMs = System.currentTimeMillis()
+                markShown()
                 val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("StarStream", shareBody))
                 val send = Intent(Intent.ACTION_SEND).apply {
@@ -1121,10 +1132,10 @@ object TaskDetailAndPrefsDialogs {
                 }
             }
             .setNegativeButton("下次再说") { _, _ ->
-                AppConfig.starPromptLastShownMs = System.currentTimeMillis()
+                markShown()
             }
             .setOnCancelListener {
-                AppConfig.starPromptLastShownMs = System.currentTimeMillis()
+                markShown()
             }
             .create()
         dlg.show()

@@ -184,11 +184,12 @@ class SettingsActivity : AppCompatActivity() {
 
         fun renderExtensionChips() {
             extChipsGrid.removeAllViews()
+            val pal = ThemeManager.current()
             val exts = AppConfig.getSniffExtensions()
             if (exts.isEmpty()) {
                 extChipsGrid.addView(TextView(this).apply {
                     text = "当前列表为空，请添加至少一个扩展名"
-                    setTextColor(getColor(R.color.text_muted))
+                    setTextColor(pal.textMuted)
                     textSize = 12f
                 })
                 return
@@ -206,8 +207,8 @@ class SettingsActivity : AppCompatActivity() {
                     val chip = TextView(this).apply {
                         text = "${ext.uppercase()}  ×"
                         textSize = 11.5f
-                        setTextColor(getColor(R.color.text_primary))
-                        setBackgroundResource(R.drawable.bg_input)
+                        setTextColor(pal.textPrimary)
+                        background = ThemeManager.makeRoundedBg(pal.bgInput, 8f, pal.border, 1f, this@SettingsActivity)
                         setPadding(22, 10, 22, 10)
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.WRAP_CONTENT,

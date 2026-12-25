@@ -1,5 +1,6 @@
 package com.starstream.downloader.ui
 
+import android.graphics.Color
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -285,6 +286,13 @@ class DownloadTaskAdapter(
             else -> szStr
         }
 
+        val pal = ThemeManager.current()
+        val (statusColor) = when (t.status) {
+            TaskStatus.COMPLETED -> if (pal.isLight) Color.parseColor("#15803D") else Color.parseColor("#4ADE80")
+            TaskStatus.PAUSED -> if (pal.isLight) Color.parseColor("#B45309") else Color.parseColor("#FBBF24")
+            TaskStatus.ERROR -> if (pal.isLight) Color.parseColor("#DC2626") else Color.parseColor("#F87171")
+            else -> pal.accent
+        }.let { arrayOf(it) }
         holder.btnAction.setOnClickListener { onAction(t) }
         holder.btnDel.setOnClickListener { onDelete(t) }
         holder.btnMore.setOnClickListener { onMore(t) }
@@ -297,5 +305,6 @@ class DownloadTaskAdapter(
             true
         }
         ThemeManager.applyThemeToViewTree(holder.itemView.context, holder.itemView)
+        holder.status.setTextColor(statusColor)
     }
 }

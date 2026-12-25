@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (
     QMessageBox, QHeaderView, QProgressBar, QSystemTrayIcon,
     QApplication, QPushButton, QDialog, QFileDialog, QToolButton,
     QSlider, QInputDialog, QCheckBox, QComboBox, QSpinBox, QFormLayout,
-    QDialogButtonBox
+    QDialogButtonBox, QAbstractItemView
 )
 from PyQt5.QtCore import Qt, QTimer, QSize, QUrl
 from PyQt5.QtGui import QIcon, QColor, QFont, QPainter, QPixmap, QPen, QPainterPath
@@ -384,6 +384,7 @@ class MainWindow(QMainWindow):
         register_language_listener(lambda code: self._retranslate_ui())
 
         self.refresh_table()
+        QTimer.singleShot(50, self._restore_hscroll_pos)
 
         # 初始化桌面极简悬浮小窗与手机扫码推流 (悬浮窗独立顶层，主窗口隐藏/最小化到托盘时依然常驻桌面)
         self.floating_widget = FloatingWidget(None)
@@ -516,25 +517,47 @@ class MainWindow(QMainWindow):
             t("col_size"), t("col_progress"), t("col_speed"), t("col_eta"), t("col_status"), t("col_created")
         ])
         hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(QHeaderView.Fixed)
-        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
-        hdr.setMinimumSectionSize(36)
+        hdr.setSectionResizeMode(QHeaderView.Interactive)
+        hdr.setMinimumSectionSize(40)
         hdr.setStretchLastSection(False)
         hdr.sectionClicked.connect(self._on_header_section_clicked)
         if self.table.horizontalHeaderItem(0):
             self.table.horizontalHeaderItem(0).setToolTip(t("mw_hdr_id_tip"))
         if self.table.horizontalHeaderItem(9):
             self.table.horizontalHeaderItem(9).setToolTip(t("mw_hdr_status_tip"))
-        self.table.setColumnWidth(0, 56)
-        self.table.setColumnWidth(2, 98)
-        self.table.setColumnWidth(3, 82)
-        self.table.setColumnWidth(4, 86)
-        self.table.setColumnWidth(5, 102)
-        self.table.setColumnWidth(6, 144)
-        self.table.setColumnWidth(7, 92)
-        self.table.setColumnWidth(8, 80)
-        self.table.setColumnWidth(9, 86)
-        self.table.setColumnWidth(10, 142)
+
+        self._default_col_widths = {
+            0: 56, 1: 320, 2: 98, 3: 86, 4: 86,
+            5: 112, 6: 148, 7: 100, 8: 88, 9: 92, 10: 152
+        }
+        self._restoring_col_widths = True
+        self._fitting_title_col = False
+        saved_widths = config.get("table_column_widths", {})
+        if not isinstance(saved_widths, dict):
+            saved_widths = {}
+        for col_idx, default_w in self._default_col_widths.items():
+            raw_w = saved_widths.get(str(col_idx), saved_widths.get(col_idx))
+            try:
+                w = int(raw_w) if raw_w is not None else default_w
+            except (TypeError, ValueError):
+                w = default_w
+            self.table.setColumnWidth(col_idx, max(40, w))
+        self._user_title_col_width = max(40, int(self.table.columnWidth(1)))
+        self._restoring_col_widths = False
+        self._col_save_timer = QTimer(self)
+        self._col_save_timer.setSingleShot(True)
+        self._col_save_timer.timeout.connect(self._save_column_widths)
+        hdr.sectionResized.connect(self._on_column_resized)
+
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+
+        self._hscroll_restored = False
+        self._hscroll_save_timer = QTimer(self)
+        self._hscroll_save_timer.setSingleShot(True)
+        self._hscroll_save_timer.timeout.connect(self._save_hscroll_pos)
+        self.table.horizontalScrollBar().valueChanged.connect(self._on_hscroll_changed)
 
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(46)
@@ -554,6 +577,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([256, 944])
+        splitter.splitterMoved.connect(lambda pos, idx: QTimer.singleShot(0, self._fit_title_column_to_viewport))
 
         main_layout.addWidget(splitter)
         self.setCentralWidget(central_widget)
@@ -778,6 +802,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._adapt_toolbar(event.size().width())
+        QTimer.singleShot(0, self._fit_title_column_to_viewport)
 
     def _adapt_toolbar(self, width=None):
         if not hasattr(self, "toolbar") or not self.toolbar:
@@ -928,6 +953,11 @@ class MainWindow(QMainWindow):
             self._restore_and_activate()
 
     def closeEvent(self, event):
+        if getattr(self, "_hscroll_restored", False):
+            self._save_hscroll_pos()
+        if hasattr(self, "_col_save_timer") and self._col_save_timer.isActive():
+            self._col_save_timer.stop()
+            self._save_column_widths()
         if config.get("close_to_tray", True):
             event.ignore()
             if hasattr(self, 'floating_widget') and self.floating_widget:
@@ -954,6 +984,14 @@ class MainWindow(QMainWindow):
 
     def quit_app(self):
         """安全彻底退出应用，确保保存所有状态并释放端口"""
+        try:
+            if getattr(self, "_hscroll_restored", False):
+                self._save_hscroll_pos()
+            if hasattr(self, "_col_save_timer") and self._col_save_timer.isActive():
+                self._col_save_timer.stop()
+                self._save_column_widths()
+        except Exception:
+            pass
         try:
             if hasattr(self, 'floating_widget') and self.floating_widget:
                 if hasattr(self.floating_widget, '_dashboard') and self.floating_widget._dashboard:
@@ -1374,6 +1412,83 @@ class MainWindow(QMainWindow):
             if it and it.data(Qt.UserRole):
                 ids.append(it.data(Qt.UserRole))
         return ids
+
+    def _fit_title_column_to_viewport(self):
+        """窗口变宽时自动拉宽「任务名称」列填满右侧空白；窗口变窄时保持用户设定宽度并保留横向滚动条。"""
+        if not hasattr(self, "table") or not self.table:
+            return
+        vp_w = self.table.viewport().width()
+        if vp_w <= 0:
+            return
+        others_w = sum(
+            self.table.columnWidth(c)
+            for c in range(self.table.columnCount())
+            if c != 1
+        )
+        base_title_w = max(40, int(getattr(self, "_user_title_col_width", 320)))
+        desired_w = max(base_title_w, vp_w - others_w)
+        if self.table.columnWidth(1) != desired_w:
+            self._fitting_title_col = True
+            try:
+                self.table.setColumnWidth(1, desired_w)
+            finally:
+                self._fitting_title_col = False
+
+    def _on_column_resized(self, logical_index, old_size, new_size):
+        if getattr(self, "_restoring_col_widths", False) or getattr(self, "_fitting_title_col", False):
+            return
+        if logical_index == 1:
+            self._user_title_col_width = max(40, int(new_size))
+        else:
+            QTimer.singleShot(0, self._fit_title_column_to_viewport)
+        if hasattr(self, "_col_save_timer"):
+            self._col_save_timer.start(300)
+
+    def _save_column_widths(self):
+        if not hasattr(self, "table") or not self.table:
+            return
+        widths = {}
+        for col in range(self.table.columnCount()):
+            if col == 1:
+                w = max(40, int(getattr(self, "_user_title_col_width", self.table.columnWidth(1))))
+            else:
+                w = int(self.table.columnWidth(col))
+            if w >= 40:
+                widths[str(col)] = w
+        if widths:
+            config.set("table_column_widths", widths)
+
+    def _on_hscroll_changed(self, value):
+        if not getattr(self, "_hscroll_restored", False):
+            return
+        if hasattr(self, "_hscroll_save_timer"):
+            self._hscroll_save_timer.start(250)
+
+    def _save_hscroll_pos(self):
+        if not hasattr(self, "table") or not self.table:
+            return
+        try:
+            pos = max(0, int(self.table.horizontalScrollBar().value()))
+            config.set("table_hscroll_pos", pos)
+        except Exception:
+            pass
+
+    def _restore_hscroll_pos(self):
+        if not hasattr(self, "table") or not self.table:
+            return
+        try:
+            hsb = self.table.horizontalScrollBar()
+            saved = int(config.get("table_hscroll_pos", 0) or 0)
+            self._fit_title_column_to_viewport()
+            if saved > 0:
+                # 先确保滚动范围已根据窗口当前尺寸计算完成
+                self.table.updateGeometries()
+                QApplication.processEvents()
+                hsb.setValue(min(saved, max(0, hsb.maximum())))
+        except Exception:
+            pass
+        finally:
+            self._hscroll_restored = True
 
     def _on_header_section_clicked(self, col):
         if col == 0:
