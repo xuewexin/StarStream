@@ -46,6 +46,7 @@ class ParserActivity : AppCompatActivity() {
     private lateinit var btnDownloadSegments: Button
     private var extraVideoRow: LinearLayout? = null
     private var danmakuRow: LinearLayout? = null
+    private var livePhotoRow: LinearLayout? = null
 
     private var currentResult: ParseResult? = null
     private var lastParsedUrl: String = ""
@@ -101,6 +102,68 @@ class ParserActivity : AppCompatActivity() {
             }
         }
 
+        val resMetaIdx = (tvResMeta.parent as? ViewGroup)?.indexOfChild(tvResMeta) ?: -1
+        if (tvResMeta.parent is LinearLayout && resMetaIdx >= 0) {
+            val parentLin = tvResMeta.parent as LinearLayout
+            val palLp = ThemeManager.current()
+            val lpRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = (6 * resources.displayMetrics.density).toInt() }
+            }
+            val detected = AndroidMediaMuxer.detectDeviceLivePhotoProfile()
+            val lbl = TextView(this).apply {
+                text = "实况格式:"
+                textSize = 11.5f
+                setTextColor(palLp.textSecondary)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (8 * resources.displayMetrics.density).toInt() }
+            }
+            val options = AndroidMediaMuxer.LIVE_PHOTO_PROFILES.map { (k, v) ->
+                if (k == "auto") k to "自动匹配本机 ($detected)" else k to v
+            }
+            val spinner = Spinner(this).apply {
+                setBackgroundResource(R.drawable.bg_input)
+                layoutParams = LinearLayout.LayoutParams(0, (36 * resources.displayMetrics.density).toInt(), 1f)
+                adapter = object : ArrayAdapter<String>(
+                    this@ParserActivity,
+                    android.R.layout.simple_spinner_dropdown_item,
+                    options.map { it.second }
+                ) {
+                    override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                        val v = super.getView(position, convertView, parent)
+                        (v as? TextView)?.apply {
+                            setTextColor(palLp.textPrimary)
+                            textSize = 12f
+                            maxLines = 1
+                        }
+                        return v
+                    }
+                    override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                        val v = super.getDropDownView(position, convertView, parent)
+                        v.setBackgroundColor(palLp.bgCard)
+                        (v as? TextView)?.apply {
+                            setTextColor(palLp.textPrimary)
+                            textSize = 12.5f
+                        }
+                        return v
+                    }
+                }
+                val curIdx = options.indexOfFirst { it.first == AppConfig.livePhotoProfile }.coerceAtLeast(0)
+                setSelection(curIdx)
+                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                        AppConfig.livePhotoProfile = options.getOrNull(position)?.first ?: "auto"
+                    }
+                    override fun onNothingSelected(parent: AdapterView<*>?) {}
+                }
+            }
+            lpRow.addView(lbl)
+            lpRow.addView(spinner)
+            parentLin.addView(lpRow, resMetaIdx + 1)
+            livePhotoRow = lpRow
+        }
+
         findViewById<Button>(R.id.btn_download_single).setOnClickListener {
             val r = currentResult ?: return@setOnClickListener
             val chosenTitle = etResTitle.text.toString().trim().ifBlank { r.title.ifBlank { "video" } }
@@ -109,12 +172,13 @@ class ParserActivity : AppCompatActivity() {
                 title = chosenTitle,
                 url = r.url,
                 audioUrl = r.audioUrl,
+                coverUrl = r.coverUrl,
                 pageUrl = lastParsedUrl,
                 mediaType = r.mediaType,
                 resolution = r.resolution,
                 durationSec = r.durationSec,
                 headers = HashMap(r.headers),
-                targetFormat = r.format
+                targetFormat = if (r.mediaType == "live_photo") "jpg" else r.format
             )
             TaskManager.addTask(this, task, autoStart = true)
             Toast.makeText(this, "已加入后台下载队列（停留在当前页面）: ${task.title}", Toast.LENGTH_SHORT).show()
@@ -494,6 +558,9 @@ class ParserActivity : AppCompatActivity() {
                 }
                 tvResMeta.text = "$metaLbl · $resLbl$audioTag"
 
+                val hasLivePhoto = res.mediaType == "live_photo" || (series?.episodes?.any { it.mediaType == "live_photo" } == true)
+                livePhotoRow?.visibility = if (hasLivePhoto) View.VISIBLE else View.GONE
+
                 if (hasSeries && series != null) {
                     // 合并模式：隐藏上方单资源按钮组，仅保留底部合集/图集工具栏与一键下载选中资源按钮
                     layoutSingleActions.visibility = View.GONE
@@ -509,14 +576,16 @@ class ParserActivity : AppCompatActivity() {
                     cardSeries.visibility = View.GONE
                     val isM3u8Res = res.mediaType == "m3u8" || res.url.lowercase().contains(".m3u8")
                     btnDownloadSegments.visibility = if (isM3u8Res) View.VISIBLE else View.GONE
-                    val isVideoLike = res.mediaType !in setOf("image", "file", "audio")
+                    val isVideoLike = res.mediaType !in setOf("image", "live_photo", "file", "audio")
                     extraVideoRow?.visibility = if (isVideoLike) View.VISIBLE else View.GONE
                     danmakuRow?.visibility = if (isVideoLike) View.VISIBLE else View.GONE
                     val btnSingle = findViewById<Button>(R.id.btn_download_single)
-                    btnSingle.text = when (res.mediaType) {
-                        "image" -> "下载图片到手机 / 相册"
-                        "file" -> "下载文件到手机"
-                        "audio" -> "下载音频到手机"
+                    btnSingle.text = when {
+                        res.mediaType == "live_photo" -> "下载动态实况图到相册"
+                        res.mediaType == "image" && res.format.lowercase() in setOf("gif", "apng") -> "下载动图到手机 / 相册"
+                        res.mediaType == "image" -> "下载图片到手机 / 相册"
+                        res.mediaType == "file" -> "下载文件到手机"
+                        res.mediaType == "audio" -> "下载音频到手机"
                         else -> "立即下载到手机"
                     }
                 }
@@ -692,26 +761,47 @@ class ParserActivity : AppCompatActivity() {
                                 var skipRe = /(?:favicon|logo|icon|avatar|emoji|spacer|blank\.gif|1x1|badge|sprite|\.svg(?:$|\?))/i;
                                 function push(u, mt, tl){
                                   if (!u || typeof u !== 'string' || !/^https?:\/\//i.test(u) || seen[u]) return;
-                                  if (mt === 'image' && skipRe.test(u)) return;
+                                  if (mt === 'image' && (skipRe.test(u) || /(?:tplv-dy-water|watermark=1|_wlteh_|\/watermark\/)/i.test(u))) return;
                                   seen[u] = 1;
                                   out.push({url: u, mediaType: mt || 'image', title: tl || ''});
                                 }
+                                function bestSrcset(ss){
+                                  if (!ss) return '';
+                                  var parts = String(ss).split(','), best = '', bs = -1;
+                                  for (var k=0; k<parts.length; k++){
+                                    var t = parts[k].trim().split(/\s+/);
+                                    if (!t[0] || t[0].indexOf('data:') === 0) continue;
+                                    var sc = 1;
+                                    if (t[1]) {
+                                      var mw = t[1].match(/^(\d+)w$/i), mx = t[1].match(/^([\d.]+)x$/i);
+                                      if (mw) sc = parseFloat(mw[1]); else if (mx) sc = parseFloat(mx[1]) * 1000;
+                                    }
+                                    if (sc >= bs) { bs = sc; best = t[0]; }
+                                  }
+                                  return best;
+                                }
                                 var metas = document.querySelectorAll('meta[property="og:image"], meta[name="twitter:image"]');
                                 for (var i=0; i<metas.length; i++){ push(metas[i].content, 'image', ''); }
+                                var picSrcs = document.querySelectorAll('picture source[srcset], img[srcset]');
+                                for (var i=0; i<picSrcs.length && out.length<80; i++){ push(bestSrcset(picSrcs[i].getAttribute('srcset')), 'image', ''); }
                                 var imgs = document.querySelectorAll('img');
-                                for (var i=0; i<imgs.length && out.length<60; i++){
+                                for (var i=0; i<imgs.length && out.length<90; i++){
                                   var im = imgs[i];
-                                  var src = im.currentSrc || im.getAttribute('data-original') || im.getAttribute('data-src') || im.src || '';
+                                  var src = im.getAttribute('data-gif') || im.getAttribute('data-webp') || im.getAttribute('data-zoom-image') || im.getAttribute('data-full') || im.currentSrc || im.getAttribute('data-original') || im.getAttribute('data-src') || im.src || '';
                                   var w = im.naturalWidth || parseInt(im.getAttribute('width')||'0',10) || 0;
                                   var h = im.naturalHeight || parseInt(im.getAttribute('height')||'0',10) || 0;
                                   if ((w > 0 && w < 80) || (h > 0 && h < 80)) continue;
                                   push(src, 'image', im.alt || '');
                                 }
-                                var links = document.querySelectorAll('a[href]');
-                                var fileRe = /\.(?:pdf|zip|rar|7z|apk|exe|docx?|xlsx?|pptx?|mp3|flac|m4a)(?:$|\?)/i;
-                                for (var i=0; i<links.length && out.length<80; i++){
-                                  var hr = links[i].href || '';
-                                  if (fileRe.test(hr)) push(hr, /\.(?:mp3|flac|m4a)(?:$|\?)/i.test(hr) ? 'audio' : 'file', (links[i].innerText||'').trim());
+                                var auds = document.querySelectorAll('audio[src], audio source[src]');
+                                for (var i=0; i<auds.length && out.length<100; i++){ push(auds[i].src || auds[i].getAttribute('src'), 'audio', ''); }
+                                var links = document.querySelectorAll('a[href], embed[src], object[data]');
+                                var fileRe = /\.(?:pdf|zip|rar|7z|tar|gz|bz2|xz|iso|apk|exe|msi|dmg|docx?|xlsx?|pptx?|txt|md|csv|json|xml|epub|srt|ass|vtt|lrc|ttf|otf|woff2?|svg|gif|apng|webp|avif|mp3|flac|m4a|wav|ogg|opus|wma)(?:$|\?)/i;
+                                var audExtRe = /\.(?:mp3|flac|m4a|wav|ogg|opus|wma)(?:$|\?)/i;
+                                var imgExtRe = /\.(?:svg|gif|apng|webp|avif|jpe?g|png)(?:$|\?)/i;
+                                for (var i=0; i<links.length && out.length<110; i++){
+                                  var hr = links[i].href || links[i].src || links[i].data || '';
+                                  if (fileRe.test(hr)) push(hr, audExtRe.test(hr) ? 'audio' : (imgExtRe.test(hr) ? 'image' : 'file'), (links[i].innerText||'').trim());
                                 }
                                 if (out.length > 0) {
                                   StarStreamBridge.onResourcesFound(JSON.stringify(out), document.title || '', location.href);

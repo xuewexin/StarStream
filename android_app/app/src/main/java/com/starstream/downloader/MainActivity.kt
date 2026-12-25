@@ -10,11 +10,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.method.LinkMovementMethod
 import android.view.View
 import android.webkit.MimeTypeMap
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -23,6 +25,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.text.HtmlCompat
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -529,7 +532,7 @@ class MainActivity : AppCompatActivity() {
                     if (resp.isSuccessful) {
                         val obj = JSONObject(resp.body?.string() ?: "{}")
                         latestTag = obj.optString("tag_name").trim()
-                        notes = obj.optString("body").trim().take(600)
+                        notes = obj.optString("body").trim().take(4000)
                         htmlUrl = obj.optString("html_url", htmlUrl)
                         val assets = obj.optJSONArray("assets")
                         if (assets != null) {
@@ -570,14 +573,36 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     val hasNew = latestTag.isNotBlank() && compareVersions(latestTag, curVer) > 0
                     if (silent && !hasNew) return@withContext
-                    val msg = if (hasNew) {
-                        "当前版本：v$curVer\n最新版本：$latestTag\n\n更新说明：\n${notes.ifBlank { "请前往 GitHub Releases 查看完整更新说明。" }}"
+                    val accentHex = String.format("#%06X", 0xFFFFFF and ThemeManager.current().accent)
+                    val mutedHex = String.format("#%06X", 0xFFFFFF and ThemeManager.current().textMuted)
+                    val bodyHtml = if (hasNew) {
+                        val notesHtml = formatReleaseNotesMarkdownToHtml(
+                            notes.ifBlank { "请前往 GitHub Releases 查看完整更新说明。" },
+                            accentHex,
+                            mutedHex
+                        )
+                        "<p><span style=\"color:$mutedHex;\">当前版本：</span><b>v$curVer</b><br/>" +
+                            "<span style=\"color:$mutedHex;\">最新版本：</span><b style=\"color:$accentHex;\">$latestTag</b></p>" +
+                            "<p><b>更新说明</b></p>" + notesHtml
                     } else {
-                        "当前版本：v$curVer\n\n已是最新版本，感谢使用星流下载器！"
+                        "<p>当前版本：<b>v$curVer</b></p><p>已是最新版本，感谢使用星流下载器！</p>"
+                    }
+                    val tvContent = TextView(this@MainActivity).apply {
+                        text = HtmlCompat.fromHtml(bodyHtml, HtmlCompat.FROM_HTML_MODE_COMPACT)
+                        textSize = 13.5f
+                        setLineSpacing(4f, 1.15f)
+                        setTextColor(ThemeManager.current().textPrimary)
+                        setLinkTextColor(ThemeManager.current().accent)
+                        movementMethod = LinkMovementMethod.getInstance()
+                        setTextIsSelectable(true)
+                        setPadding(52, 24, 52, 16)
+                    }
+                    val scroll = ScrollView(this@MainActivity).apply {
+                        addView(tvContent)
                     }
                     ThemeManager.dialogBuilder(this@MainActivity)
                         .setTitle(if (hasNew) "发现新版本 $latestTag" else "软件更新检查")
-                        .setMessage(msg)
+                        .setView(scroll)
                         .setPositiveButton(if (hasNew && apkDownloadUrl.isNotBlank()) "应用内覆盖更新" else if (hasNew) "前往下载更新" else "访问项目主页") { _, _ ->
                             if (hasNew && apkDownloadUrl.isNotBlank()) {
                                 downloadAndInstallApk(apkDownloadUrl, latestTag)
@@ -590,6 +615,103 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun escapeHtml(s: String): String =
+        s.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+
+    private fun formatInlineMarkdown(raw: String, accentHex: String): String {
+        val placeholders = mutableListOf<String>()
+        fun stash(frag: String): String {
+            val idx = placeholders.size
+            placeholders.add(frag)
+            return "\u0000PH$idx\u0000"
+        }
+        var text = Regex("`([^`\\n]+)`").replace(raw) { m ->
+            stash("<tt><b>${escapeHtml(m.groupValues[1])}</b></tt>")
+        }
+        text = Regex("\\[([^\\]]+)]\\(([^)\\s]+)\\)").replace(text) { m ->
+            val label = escapeHtml(m.groupValues[1])
+            val url = m.groupValues[2].trim()
+            if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                stash("<a href=\"${escapeHtml(url)}\" style=\"color:$accentHex;\">$label</a>")
+            } else {
+                stash(label)
+            }
+        }
+        text = escapeHtml(text)
+        text = Regex("\\*\\*(.+?)\\*\\*").replace(text) { "<b>${it.groupValues[1]}</b>" }
+        text = Regex("(?<!\\*)\\*([^*\n]+?)\\*(?!\\*)").replace(text) { "<i>${it.groupValues[1]}</i>" }
+        text = Regex("~~(.+?)~~").replace(text) { "<del>${it.groupValues[1]}</del>" }
+        placeholders.forEachIndexed { idx, frag ->
+            text = text.replace("\u0000PH$idx\u0000", frag)
+        }
+        return text
+    }
+
+    private fun formatReleaseNotesMarkdownToHtml(md: String, accentHex: String, mutedHex: String): String {
+        val lines = md.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        val sb = StringBuilder()
+        var inCode = false
+        for (line in lines) {
+            val t = line.trim()
+            if (t.startsWith("```")) {
+                inCode = !inCode
+                continue
+            }
+            if (inCode) {
+                sb.append("<tt>").append(escapeHtml(line)).append("</tt><br/>")
+                continue
+            }
+            if (t.isEmpty() || (t.startsWith("<!--") && t.endsWith("-->"))) {
+                continue
+            }
+            if (Regex("^(-{3,}|\\*{3,}|_{3,})$").matches(t)) {
+                sb.append("<br/>")
+                continue
+            }
+            val hdr = Regex("^(#{1,6})\\s+(.*)$").find(t)
+            if (hdr != null) {
+                val lvl = hdr.groupValues[1].length
+                val col = if (lvl <= 2) accentHex else ""
+                val inner = formatInlineMarkdown(hdr.groupValues[2].trim(), accentHex)
+                if (col.isNotEmpty()) {
+                    sb.append("<p><b><font color=\"").append(col).append("\">").append(inner).append("</font></b></p>")
+                } else {
+                    sb.append("<p><b>").append(inner).append("</b></p>")
+                }
+                continue
+            }
+            if (t.startsWith("|") && t.endsWith("|")) {
+                val cells = t.trim('|').split('|').map { it.trim() }
+                if (cells.all { it.isEmpty() || Regex("^:?-{2,}:?$").matches(it) }) continue
+                sb.append("• ")
+                sb.append(cells.joinToString(" · ") { formatInlineMarkdown(it, accentHex) })
+                sb.append("<br/>")
+                continue
+            }
+            if (t.startsWith(">")) {
+                val qt = t.removePrefix(">").trim()
+                sb.append("<font color=\"").append(mutedHex).append("\">▎ ")
+                    .append(formatInlineMarkdown(qt, accentHex)).append("</font><br/>")
+                continue
+            }
+            val ul = Regex("^[-*+]\\s+(.*)$").find(t)
+            if (ul != null) {
+                sb.append("• ").append(formatInlineMarkdown(ul.groupValues[1].trim(), accentHex)).append("<br/>")
+                continue
+            }
+            val ol = Regex("^(\\d+\\.)\\s+(.*)$").find(t)
+            if (ol != null) {
+                sb.append(ol.groupValues[1]).append(" ").append(formatInlineMarkdown(ol.groupValues[2].trim(), accentHex)).append("<br/>")
+                continue
+            }
+            sb.append(formatInlineMarkdown(t, accentHex)).append("<br/>")
+        }
+        return sb.toString()
     }
 
     private fun downloadAndInstallApk(apkUrl: String, verLabel: String) {

@@ -456,6 +456,8 @@ class TaskManager(QObject):
             "id": task_id,
             "url": url,
             "audio_url": audio_url,
+            "cover_url": (task_info.get("cover_url") or task_info.get("coverUrl") or task_info.get("cover") or "").strip(),
+            "live_photo_profile": (task_info.get("live_photo_profile") or task_info.get("livePhotoProfile") or "").strip().lower(),
             "title": raw_title,
             "base_title": (task_info.get("base_title") or "").strip(),
             "resolution": res_formatted,

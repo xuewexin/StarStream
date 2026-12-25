@@ -25,14 +25,17 @@ object VideoParser {
     private const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private const val MOBILE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 
-    val IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic", "heif", "svg", "ico", "tif", "tiff")
+    val IMAGE_EXTS = setOf("jpg", "jpeg", "jfif", "png", "apng", "webp", "gif", "bmp", "avif", "heic", "heif", "jxl", "svg", "ico", "tif", "tiff")
     val VIDEO_EXTS = setOf("mp4", "flv", "webm", "mkv", "ts", "mov", "avi", "m4v", "3gp")
     val AUDIO_EXTS = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma")
     val FILE_EXTS = setOf(
-        "pdf", "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
-        "apk", "exe", "msi", "dmg", "doc", "docx", "xls", "xlsx",
-        "ppt", "pptx", "txt", "csv", "json", "xml", "epub",
-        "srt", "ass", "vtt", "ttf", "otf", "woff", "woff2"
+        "pdf", "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso",
+        "apk", "exe", "msi", "dmg", "deb", "rpm", "pkg",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "txt", "md", "csv", "json", "xml", "yaml", "yml", "toml", "sql", "log",
+        "epub", "srt", "ass", "vtt", "lrc",
+        "ttf", "otf", "woff", "woff2",
+        "psd", "ai", "sketch", "fig", "glb", "gltf", "obj", "stl"
     )
     val ALL_RESOURCE_EXTS: Set<String> = IMAGE_EXTS + VIDEO_EXTS + AUDIO_EXTS + FILE_EXTS
 
@@ -40,12 +43,14 @@ object VideoParser {
         "image/jpeg" to "jpg",
         "image/jpg" to "jpg",
         "image/png" to "png",
+        "image/apng" to "apng",
         "image/webp" to "webp",
         "image/gif" to "gif",
         "image/bmp" to "bmp",
         "image/avif" to "avif",
         "image/heic" to "heic",
         "image/heif" to "heif",
+        "image/jxl" to "jxl",
         "image/svg+xml" to "svg",
         "image/x-icon" to "ico",
         "image/vnd.microsoft.icon" to "ico",
@@ -59,9 +64,11 @@ object VideoParser {
         "audio/mpeg" to "mp3",
         "audio/mp3" to "mp3",
         "audio/mp4" to "m4a",
+        "audio/x-m4a" to "m4a",
         "audio/aac" to "aac",
         "audio/flac" to "flac",
         "audio/wav" to "wav",
+        "audio/x-wav" to "wav",
         "audio/ogg" to "ogg",
         "audio/opus" to "opus",
         "application/pdf" to "pdf",
@@ -70,10 +77,32 @@ object VideoParser {
         "application/x-rar-compressed" to "rar",
         "application/vnd.rar" to "rar",
         "application/x-7z-compressed" to "7z",
+        "application/x-tar" to "tar",
+        "application/gzip" to "gz",
+        "application/x-bzip2" to "bz2",
+        "application/x-xz" to "xz",
+        "application/epub+zip" to "epub",
         "application/vnd.android.package-archive" to "apk",
+        "application/msword" to "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" to "docx",
+        "application/vnd.ms-excel" to "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" to "xlsx",
+        "application/vnd.ms-powerpoint" to "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" to "pptx",
         "application/json" to "json",
+        "application/xml" to "xml",
+        "text/xml" to "xml",
         "text/csv" to "csv",
-        "text/plain" to "txt"
+        "text/plain" to "txt",
+        "text/markdown" to "md",
+        "text/vtt" to "vtt",
+        "application/x-subrip" to "srt",
+        "font/ttf" to "ttf",
+        "font/otf" to "otf",
+        "font/woff" to "woff",
+        "font/woff2" to "woff2",
+        "model/gltf-binary" to "glb",
+        "model/gltf+json" to "gltf"
     )
 
     fun inferUrlExtension(url: String, contentType: String = "", defaultExt: String = ""): String {
@@ -91,6 +120,11 @@ object VideoParser {
             }
             val lowUrl = url.lowercase()
             val lowPath = u.path.lowercase()
+            val mTpl = Regex("[~!](?:[^/?#]*?[.:_-])(gif|apng|webp|avif|png|jpe?g|heic|heif|bmp|jxl)(?=$|[/?#!&])").find(lowUrl)
+            if (mTpl != null) {
+                val tExt = mTpl.groupValues[1].replace("jpeg", "jpg")
+                if (tExt in IMAGE_EXTS) return tExt
+            }
             if (lowPath.endsWith(".image") || lowUrl.contains("douyinpic.com") || lowUrl.contains("byteimg.com") || lowUrl.contains("sns-webpic")) {
                 if (cleanCt.startsWith("image/")) return cleanCt.substringAfter("/").substringBefore("+")
                 return if (lowPath.endsWith(".image")) "jpg" else defaultExt.ifBlank { "jpg" }
@@ -143,7 +177,8 @@ object VideoParser {
             (lowerUrl.contains("douyinpic.com") || lowerUrl.contains("sns-webpic") || lowerUrl.contains("xhscdn.com/spectrum") || lowerUrl.contains("~tplv-"))
         if (ext in IMAGE_EXTS || cleanCt.startsWith("image/") || looksCdnImg) {
             val imgExt = if (ext in IMAGE_EXTS) ext else "jpg"
-            return DirectClassify("image", imgExt, "原图 (${imgExt.uppercase()})", baseTitle.ifBlank { "直链图片" })
+            val label = if (imgExt in setOf("gif", "apng")) "动图 (${imgExt.uppercase()})" else "原图 (${imgExt.uppercase()})"
+            return DirectClassify("image", imgExt, label, baseTitle.ifBlank { if (imgExt in setOf("gif", "apng")) "直链动图" else "直链图片" })
         }
         if (ext in FILE_EXTS) {
             return DirectClassify("file", ext, "文件 (${ext.uppercase()})", baseTitle.ifBlank { "直链文件" })
@@ -494,7 +529,18 @@ object VideoParser {
                 else if (ch == '}') {
                     depth--
                     if (depth == 0) {
-                        return try { JSONObject(html.substring(start, i + 1)) } catch (_: Exception) { null }
+                        val slice = html.substring(start, i + 1)
+                        return try {
+                            JSONObject(slice)
+                        } catch (_: Exception) {
+                            try {
+                                val fixed = Regex("(?<![A-Za-z0-9_\"])undefined(?![A-Za-z0-9_\"])").replace(slice, "null")
+                                    .replace(Regex("(?<![A-Za-z0-9_\"])(?:NaN|Infinity)(?![A-Za-z0-9_\"])"), "null")
+                                JSONObject(fixed)
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
                     }
                 }
             }
@@ -770,7 +816,7 @@ object VideoParser {
         val eps = mutableListOf<SeriesEpisode>()
         val seen = HashSet<String>()
         for ((uRaw, hintType, itemTitle) in rawItems) {
-            val u = uRaw.trim()
+            val u = cleanResourceWatermarkUrl(uRaw.trim())
             if (!u.startsWith("http") || !seen.add(u)) continue
             val mType = hintType.ifBlank { classifyDirectResource(u)?.mediaType ?: "file" }
             val defExt = when (mType) {
@@ -799,6 +845,7 @@ object VideoParser {
         val resLabel = when {
             imgCnt > 1 && eps.size == imgCnt -> "图文共 ${imgCnt} 张"
             eps.size > 1 -> "共 ${eps.size} 项资源"
+            first.mediaType == "image" && first.format in setOf("gif", "apng") -> "动图 (${first.format.uppercase()})"
             first.mediaType == "image" -> "原图 (${first.format.uppercase()})"
             else -> "文件 (${first.format.uppercase()})"
         }
@@ -937,36 +984,49 @@ object VideoParser {
             imgCount++
             if (firstImg.isBlank()) firstImg = imgUrl
             val ext = inferUrlExtension(imgUrl, defaultExt = "jpg")
-            eps.add(
-                SeriesEpisode(
-                    index = eps.size + 1,
-                    title = String.format("%s_图%02d", desc, imgCount),
-                    pageUrl = imgUrl,
-                    mediaType = "image",
-                    directUrl = imgUrl,
-                    format = ext
-                )
-            )
-            if (elem is JSONObject && elem.has("video")) {
-                val wrap = JSONObject().put("video", elem.optJSONObject("video"))
-                val live = extractDouyinStreams(wrap)
-                val liveV = live[0] as String
-                val liveA = live[1] as String
-                val liveDur = live[3] as Int
-                if (liveV.startsWith("http")) {
-                    eps.add(
-                        SeriesEpisode(
-                            index = eps.size + 1,
-                            title = String.format("%s_图%02d_实况视频", desc, imgCount),
-                            pageUrl = liveV,
-                            durationSec = liveDur,
-                            mediaType = if (liveA.startsWith("http")) "dual_dash" else "video",
-                            directUrl = liveV,
-                            audioUrl = if (liveA.startsWith("http")) liveA else "",
-                            format = "mp4"
-                        )
-                    )
+            var liveV = ""
+            var liveA = ""
+            var liveRes = ""
+            var liveDur = 0
+            if (elem is JSONObject) {
+                val vObj = elem.optJSONObject("video")
+                if (vObj != null) {
+                    val wrap = JSONObject().put("video", vObj)
+                    val live = extractDouyinStreams(wrap)
+                    liveV = live[0] as String
+                    liveA = live[1] as String
+                    liveRes = live[2] as String
+                    liveDur = live[3] as Int
                 }
+            }
+            if (liveV.startsWith("http")) {
+                // 动态实况图：合并封面图与动态视频为单一 live_photo 条目，下载阶段封装为标准原生实况图 (MVIMG_*.jpg)
+                val lpLabel = if (liveRes.isNotBlank()) "实况图($liveRes)" else "实况图"
+                eps.add(
+                    SeriesEpisode(
+                        index = eps.size + 1,
+                        title = String.format("%s_图%02d_%s", desc, imgCount, lpLabel),
+                        pageUrl = liveV,
+                        durationSec = liveDur,
+                        mediaType = "live_photo",
+                        directUrl = liveV,
+                        audioUrl = if (liveA.startsWith("http")) liveA else "",
+                        coverUrl = imgUrl,
+                        format = "jpg"
+                    )
+                )
+            } else {
+                eps.add(
+                    SeriesEpisode(
+                        index = eps.size + 1,
+                        title = String.format("%s_图%02d", desc, imgCount),
+                        pageUrl = imgUrl,
+                        mediaType = "image",
+                        directUrl = imgUrl,
+                        coverUrl = imgUrl,
+                        format = ext
+                    )
+                )
             }
         }
 
@@ -993,15 +1053,25 @@ object VideoParser {
             }
         }
 
+        val firstEp = eps[0]
+        val liveCnt = eps.count { it.mediaType == "live_photo" }
+        val resLabel = when {
+            liveCnt > 0 && liveCnt == imgCount -> if (liveCnt > 1) "动态实况图共 ${liveCnt} 张" else "动态实况图"
+            liveCnt > 0 -> "图文共 ${imgCount} 张 (含 ${liveCnt} 张实况图)"
+            imgCount > 1 -> "图文共 ${imgCount} 张"
+            else -> "高清原图"
+        }
         val seriesObj = if (eps.size > 1) SeriesInfo(desc, "gallery", eps.size, 0, firstImg, eps) else null
         return ParseResult(
             success = true,
             title = desc,
-            url = firstImg,
-            mediaType = "image",
-            resolution = if (imgCount > 1) "图文共 ${imgCount} 张" else "高清原图",
-            coverUrl = firstImg,
-            format = inferUrlExtension(firstImg, defaultExt = "jpg"),
+            url = firstEp.directUrl,
+            audioUrl = firstEp.audioUrl,
+            mediaType = firstEp.mediaType,
+            durationSec = firstEp.durationSec,
+            resolution = resLabel,
+            coverUrl = firstEp.coverUrl.ifBlank { firstImg },
+            format = firstEp.format,
             headers = hdrs,
             series = seriesObj
         )
@@ -1040,9 +1110,70 @@ object VideoParser {
     internal fun cleanResourceWatermarkUrl(rawUrl: String): String {
         val s0 = stripDouyinWatermarkUrl(rawUrl)
         if (!s0.startsWith("http://") && !s0.startsWith("https://")) return s0
-        val afterKs = stripKuaishouWatermarkUrl(s0)
+        var u = stripKuaishouWatermarkUrl(s0)
         // 小红书无水印图片模板后缀替换
-        return Regex("!nd_(?:dft|prv)_wlteh_").replace(afterKs, "!nd_dft_wgth_")
+        u = Regex("!nd_(?:dft|prv)_wlteh_").replace(u, "!nd_dft_wgth_")
+        // 微博图床缩略/水印规格升级为无水印原图 large（兼容 GIF 动图）
+        if (u.contains("sinaimg.cn/", ignoreCase = true)) {
+            u = Regex("(sinaimg\\.cn/)(?:mw690|mw1024|bmiddle|orj360|orj480|thumb150|thumb180|wap180|small|square)(/)", RegexOption.IGNORE_CASE)
+                .replace(u) { m -> "${m.groupValues[1]}large${m.groupValues[2]}" }
+        }
+        // 非签名通用云存储图片水印参数清理（OSS / COS / 七牛）
+        try {
+            val uri = android.net.Uri.parse(u)
+            val qLow = (uri.query ?: "").lowercase()
+            val hasSig = listOf("signature=", "x-signature=", "x-expires=", "sign=", "auth_key=", "q-sign-algorithm=", "tk=", "token=", "e=").any { qLow.contains(it) }
+            if (!hasSig && listOf("watermark", "x-oss-process", "imagemogr2", "imageview2").any { qLow.contains(it) }) {
+                val b = uri.buildUpon().clearQuery()
+                var changed = false
+                for (name in uri.queryParameterNames) {
+                    val kl = name.lowercase()
+                    val valStr = uri.getQueryParameter(name) ?: ""
+                    if (kl in setOf("watermark", "is_watermark", "wm", "logo_name")) {
+                        changed = true
+                        continue
+                    }
+                    if (kl == "x-oss-process" && valStr.contains("/watermark", ignoreCase = true)) {
+                        val v2 = Regex("/watermark,[^/]*", RegexOption.IGNORE_CASE).replace(valStr, "")
+                        if (v2 != valStr) changed = true
+                        if (v2.isNotBlank() && !v2.equals("image", ignoreCase = true)) b.appendQueryParameter(name, v2)
+                        continue
+                    }
+                    if (kl in setOf("imagemogr2", "imageview2") && valStr.contains("/watermark", ignoreCase = true)) {
+                        val v2 = Regex("/watermark/[^/]*", RegexOption.IGNORE_CASE).replace(valStr, "")
+                        if (v2 != valStr) changed = true
+                        if (v2.isNotBlank()) b.appendQueryParameter(name, v2)
+                        continue
+                    }
+                    b.appendQueryParameter(name, valStr)
+                }
+                if (changed) u = b.build().toString()
+            }
+        } catch (_: Exception) {}
+        return u
+    }
+
+    private fun pickBestSrcsetUrl(srcsetVal: String): String {
+        if (srcsetVal.isBlank()) return ""
+        var bestU = ""
+        var bestScore = -1.0
+        for (part in srcsetVal.split(",")) {
+            val toks = part.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (toks.isEmpty()) continue
+            val cand = toks[0]
+            if (cand.startsWith("data:")) continue
+            var score = 1.0
+            if (toks.size > 1) {
+                val d = toks[1].lowercase()
+                Regex("^(\\d+)w$").find(d)?.let { score = it.groupValues[1].toDoubleOrNull() ?: 1.0 }
+                Regex("^([\\d.]+)x$").find(d)?.let { score = (it.groupValues[1].toDoubleOrNull() ?: 1.0) * 1000.0 }
+            }
+            if (score >= bestScore) {
+                bestScore = score
+                bestU = cand
+            }
+        }
+        return bestU
     }
 
     private fun decodeDouyinUrl(rawVal: String): String {
@@ -1162,9 +1293,15 @@ object VideoParser {
         }
 
         if (bestVUrl.isBlank()) {
-            val paUrls = video.optJSONObject("play_addr")?.optJSONArray("url_list")
-            if (paUrls != null && paUrls.length() > 0) {
-                bestVUrl = decodeDouyinUrl(paUrls.optString(0, ""))
+            for (paKey in listOf("play_addr_h264", "play_addr")) {
+                val paUrls = video.optJSONObject(paKey)?.optJSONArray("url_list")
+                if (paUrls != null && paUrls.length() > 0) {
+                    val cand = decodeDouyinUrl(paUrls.optString(0, ""))
+                    if (cand.startsWith("http")) {
+                        bestVUrl = cand
+                        break
+                    }
+                }
             }
         }
         val resLabel = if (bestHeight > 0) "${bestHeight}P" else "1080P"
@@ -1205,19 +1342,44 @@ object VideoParser {
         )
     }
 
+    private fun fetchDouyinDetailApi(awemeId: String, headers: Map<String, String>): JSONObject? {
+        if (awemeId.isBlank() || !awemeId.all { it.isDigit() }) return null
+        val apiUrl = "https://so.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=$awemeId&aid=6383"
+        val apiHdrs = LinkedHashMap<String, String>()
+        apiHdrs["User-Agent"] = headers["User-Agent"] ?: MOBILE_UA
+        apiHdrs["Referer"] = "https://www.iesdouyin.com/"
+        apiHdrs["Accept"] = "application/json, text/plain, */*"
+        return try {
+            val res = httpGetWithCookies(apiUrl, apiHdrs)
+            val body = res.body.trim()
+            if (res.code == 200 && body.startsWith("{")) {
+                val detail = JSONObject(body).optJSONObject("aweme_detail")
+                if (detail != null && (detail.has("images") || detail.has("video") || detail.has("aweme_id"))) {
+                    detail
+                } else null
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun parseDouyin(url: String): ParseResult {
         return try {
             val mobHeaders = mutableMapOf("User-Agent" to MOBILE_UA)
             val pageRes = httpGetWithCookies(url, mobHeaders)
             val finalUrl = pageRes.finalUrl
-            val vidMatch = Regex("/(?:video|note)/(\\d+)").find(finalUrl)
-                ?: Regex("(?:item_ids|modal_id)=(\\d+)").find(finalUrl)
+            val vidMatch = Regex("/(?:video|note|slides)/(\\d+)").find(finalUrl)
+                ?: Regex("(?:item_ids|modal_id|aweme_id)=(\\d+)").find(finalUrl)
                 ?: Regex("\"aweme_?[iI]d\"\\s*:\\s*\"(\\d+)\"").find(pageRes.body)
 
-            // 引擎 0: 使用移动端 UA 访问 iesdouyin /share/video/{id}/ 或 /share/note/{id}/ 解析内置 _ROUTER_DATA (绕过桌面 JS WAF，兼顾视频与图文)
+            // 引擎 0a: 优先请求 so.douyin.com 完整详情接口（保留实况图 images[i].video 动态流与高清源）
+            // 引擎 0b: 失败时回退至移动端 UA 访问 iesdouyin /share/video/{id}/ 或 /share/note/{id}/ 解析内置 _ROUTER_DATA
             if (vidMatch != null) {
                 val vid = vidMatch.groupValues[1]
-                val shareUrls = if (finalUrl.contains("/note/")) {
+                fetchDouyinDetailApi(vid, mobHeaders)?.let { detailItem ->
+                    buildDouyinParseResult(detailItem, "douyin_$vid", mobHeaders)?.let { return it }
+                }
+                val shareUrls = if (finalUrl.contains("/note/") || finalUrl.contains("/slides/")) {
                     listOf("https://www.iesdouyin.com/share/note/$vid/", "https://www.iesdouyin.com/share/video/$vid/")
                 } else {
                     listOf("https://www.iesdouyin.com/share/video/$vid/", "https://www.iesdouyin.com/share/note/$vid/")
@@ -1685,6 +1847,99 @@ object VideoParser {
             val unesc = unescapeWebHtml(html)
             val noteTitle = Regex("<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)
                 ?.groupValues?.get(1)?.take(60)?.trim()?.ifBlank { "小红书视频" } ?: "小红书视频"
+            val xhsTitle = Regex("<title>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
+                ?.replace("- 小红书", "")?.trim()?.ifBlank { noteTitle } ?: noteTitle
+            val probeCache = HashMap<String, Boolean>()
+
+            // 0. 优先解析 window.__INITIAL_STATE__ 的 imageList（同时提取无水印原图与 Live Photo 实况动图视频）
+            val initObj = extractJsonVar(unesc, "window.__INITIAL_STATE__")
+            if (initObj != null) {
+                val structEps = mutableListOf<SeriesEpisode>()
+                val seenS = HashSet<String>()
+                fun walkXhs(node: Any?) {
+                    when (node) {
+                        is JSONObject -> {
+                            val il = node.optJSONArray("imageList")
+                            if (il != null && il.length() > 0) {
+                                for (i in 0 until il.length()) {
+                                    val imObj = il.optJSONObject(i) ?: continue
+                                    val rawIm = imObj.optString("urlDefault").ifBlank { imObj.optString("url") }.ifBlank { imObj.optString("urlPre") }
+                                    val cl = if (rawIm.startsWith("http")) resolveXhsCleanImageUrl(rawIm, probeCache) else ""
+                                    var liveU = ""
+                                    if (imObj.optBoolean("livePhoto", false) || imObj.optJSONObject("stream") != null) {
+                                        val st = imObj.optJSONObject("stream")
+                                        for (ck in listOf("h264", "h265", "av1")) {
+                                            val arr = st?.optJSONArray(ck)
+                                            val first = arr?.optJSONObject(0)
+                                            val mu = first?.optString("masterUrl")?.ifBlank { first.optJSONArray("backupUrls")?.optString(0) ?: "" }.orEmpty()
+                                            if (mu.startsWith("http")) {
+                                                liveU = cleanResourceWatermarkUrl(mu)
+                                                break
+                                            }
+                                        }
+                                    }
+                                    if (liveU.isNotBlank() && seenS.add(liveU)) {
+                                        if (cl.isNotBlank()) seenS.add(cl)
+                                        structEps.add(
+                                            SeriesEpisode(
+                                                index = structEps.size + 1,
+                                                title = String.format("%s_图%02d_实况图", xhsTitle, i + 1),
+                                                pageUrl = liveU,
+                                                mediaType = "live_photo",
+                                                directUrl = liveU,
+                                                coverUrl = cl,
+                                                format = "jpg"
+                                            )
+                                        )
+                                    } else if (cl.isNotBlank() && seenS.add(cl)) {
+                                        structEps.add(
+                                            SeriesEpisode(
+                                                index = structEps.size + 1,
+                                                title = String.format("%s_图%02d", xhsTitle, i + 1),
+                                                pageUrl = cl,
+                                                mediaType = "image",
+                                                directUrl = cl,
+                                                coverUrl = cl,
+                                                format = inferUrlExtension(cl, defaultExt = "jpg")
+                                            )
+                                        )
+                                    }
+                                }
+                                return
+                            }
+                            val ks = node.keys()
+                            while (ks.hasNext()) walkXhs(node.opt(ks.next()))
+                        }
+                        is JSONArray -> {
+                            for (i in 0 until node.length()) walkXhs(node.opt(i))
+                        }
+                    }
+                }
+                walkXhs(initObj)
+                val liveCnt = structEps.count { it.mediaType == "live_photo" }
+                if (liveCnt > 0) {
+                    val first = structEps[0]
+                    val resLbl = when {
+                        structEps.size == 1 -> "动态实况图"
+                        liveCnt == structEps.size -> "动态实况图共 ${liveCnt} 张"
+                        else -> "图文共 ${structEps.size} 张 (含 ${liveCnt} 张实况图)"
+                    }
+                    val seriesObj = if (structEps.size > 1) SeriesInfo(xhsTitle, "gallery", structEps.size, 0, first.coverUrl.ifBlank { first.directUrl }, structEps) else null
+                    return ParseResult(
+                        success = true,
+                        title = xhsTitle,
+                        url = first.directUrl,
+                        audioUrl = first.audioUrl,
+                        mediaType = first.mediaType,
+                        resolution = resLbl,
+                        coverUrl = first.coverUrl,
+                        format = first.format,
+                        headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"),
+                        series = seriesObj
+                    )
+                }
+            }
+
             val mKey = Regex("\"originVideoKey\"\\s*:\\s*\"([^\"]+)\"").find(unesc)
             if (mKey != null) {
                 val key = mKey.groupValues[1].trimStart('/')
@@ -1694,11 +1949,8 @@ object VideoParser {
                 if (mMaster != null) {
                     return ParseResult(true, noteTitle, stripKuaishouWatermarkUrl(mMaster.groupValues[1]), mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"))
                 }
-                val xhsTitle = Regex("<title>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
-                    ?.replace("- 小红书", "")?.trim()?.ifBlank { noteTitle } ?: noteTitle
                 val xhsImgs = mutableListOf<Triple<String, String, String>>()
                 val seenStems = HashSet<String>()
-                val probeCache = HashMap<String, Boolean>()
                 for (re in listOf(
                     Regex("\"urlDefault\"\\s*:\\s*\"(https?://[^\"]+(?:xhscdn\\.com|xiaohongshu\\.com)[^\"]+)\"", RegexOption.IGNORE_CASE),
                     Regex("\"url\"\\s*:\\s*\"(https?://[^\"]+(?:xhscdn\\.com|xiaohongshu\\.com)[^\"]+)\"", RegexOption.IGNORE_CASE),
@@ -2016,14 +2268,17 @@ object VideoParser {
             val resItems = mutableListOf<Triple<String, String, String>>()
             val seenRes = HashSet<String>()
             val skipImgRe = Regex("(?:favicon|logo|icon|avatar|emoji|spacer|blank\\.gif|1x1|/assets/static/|badge|sprite)", RegexOption.IGNORE_CASE)
+            val wmImgRe = Regex("(?:tplv-dy-water|watermark=1|is_watermark=1|_wlteh_|/watermark/)", RegexOption.IGNORE_CASE)
 
-            fun pushWebRes(rawU: String, hintType: String, itemTitle: String = "") {
+            fun pushWebRes(rawU: String, hintType: String, itemTitle: String = "", allowSvg: Boolean = false) {
                 val ru = android.text.Html.fromHtml(rawU.trim(), android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim()
                 if (ru.isEmpty() || ru.startsWith("data:") || ru.startsWith("javascript:") || ru.startsWith("blob:") || ru.startsWith("#")) return
-                val absU = try { URL(URL(finalUrl), ru).toString() } catch (_: Exception) { return }
+                val absURaw = try { URL(URL(finalUrl), ru).toString() } catch (_: Exception) { return }
+                val absU = cleanResourceWatermarkUrl(absURaw)
                 if (!absU.startsWith("http") || !seenRes.add(absU)) return
                 val low = absU.lowercase()
-                if (hintType == "image" && (skipImgRe.containsMatchIn(low) || low.substringBefore("?").endsWith(".svg"))) return
+                if (hintType == "image" && (skipImgRe.containsMatchIn(low) || (!allowSvg && low.substringBefore("?").endsWith(".svg")))) return
+                if (hintType == "image" && wmImgRe.containsMatchIn(low)) return
                 val cls = classifyDirectResource(absU)
                 val mt = cls?.mediaType ?: hintType.ifBlank { "image" }
                 resItems.add(Triple(absU, mt, itemTitle))
@@ -2042,13 +2297,34 @@ object VideoParser {
                     val cls = classifyDirectResource(absHref)
                     if (cls != null && cls.mediaType in setOf("file", "audio", "video", "image")) {
                         val txt = cleanSiteTitleSuffix(m.groupValues[2]).take(60)
-                        pushWebRes(absHref, cls.mediaType, txt)
+                        pushWebRes(absHref, cls.mediaType, txt, allowSvg = true)
                     }
                 }
 
-            for (m in Regex("<img\\b[^>]*?(?:data-original|data-src|data-lazy-src|src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml)) {
+            for (m in Regex("<(?:source|img)\\b[^>]*?\\bsrcset=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml)) {
+                val bestSs = pickBestSrcsetUrl(m.groupValues[1])
+                if (bestSs.isNotBlank()) pushWebRes(bestSs, "image")
+                if (resItems.size >= 100) break
+            }
+
+            for (m in Regex("<img\\b[^>]*?(?:data-gif|data-webp|data-zoom-image|data-full|data-original|data-src|data-lazy-src|src)=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml)) {
                 pushWebRes(m.groupValues[1], "image")
-                if (resItems.size >= 80) break
+                if (resItems.size >= 100) break
+            }
+
+            for (m in Regex("<(?:embed|source)\\b[^>]+src=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(html)) {
+                val absE = try { URL(URL(finalUrl), m.groupValues[1].trim()).toString() } catch (_: Exception) { continue }
+                classifyDirectResource(absE)?.let { pushWebRes(absE, it.mediaType, allowSvg = true) }
+            }
+            for (m in Regex("<object\\b[^>]+data=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(html)) {
+                val absO = try { URL(URL(finalUrl), m.groupValues[1].trim()).toString() } catch (_: Exception) { continue }
+                classifyDirectResource(absO)?.let { pushWebRes(absO, it.mediaType, allowSvg = true) }
+            }
+            for (m in Regex("background(?:-image)?\\s*:\\s*[^;}]*url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)", RegexOption.IGNORE_CASE).findAll(html)) {
+                val absBg = try { URL(URL(finalUrl), m.groupValues[1].trim()).toString() } catch (_: Exception) { continue }
+                val clsBg = classifyDirectResource(absBg)
+                if (clsBg != null && clsBg.mediaType == "image") pushWebRes(absBg, "image")
+                if (resItems.size >= 120) break
             }
 
             if (resItems.isNotEmpty()) {
@@ -2307,6 +2583,7 @@ object VideoParser {
                     ep.directUrl.isNotBlank() -> {
                         val cleanDirect = cleanResourceWatermarkUrl(ep.directUrl)
                         val cleanAud = if (ep.audioUrl.isNotBlank()) cleanResourceWatermarkUrl(ep.audioUrl) else ""
+                        val cleanCover = if (ep.coverUrl.isNotBlank()) cleanResourceWatermarkUrl(ep.coverUrl) else ""
                         val directHdrs = mutableMapOf<String, String>()
                         if (extraHeaders["Referer"].isNullOrBlank()) {
                             directHdrs["Referer"] = ep.pageUrl.ifBlank { cleanDirect }
@@ -2318,7 +2595,8 @@ object VideoParser {
                             audioUrl = cleanAud,
                             mediaType = ep.mediaType,
                             durationSec = ep.durationSec,
-                            resolution = if (ep.mediaType == "image") "原图" else "高清",
+                            resolution = if (ep.mediaType == "live_photo") "动态实况图" else (if (ep.mediaType == "image") "原图" else "高清"),
+                            coverUrl = cleanCover,
                             format = ep.format,
                             headers = directHdrs
                         )
@@ -2351,12 +2629,14 @@ object VideoParser {
                         title = title,
                         url = res.url,
                         audioUrl = res.audioUrl,
+                        coverUrl = res.coverUrl.ifBlank { ep.coverUrl },
                         pageUrl = ep.pageUrl,
                         mediaType = res.mediaType,
                         resolution = res.resolution,
                         durationSec = ep.durationSec,
                         subDir = safeSubDir,
-                        headers = mergedHeaders
+                        headers = mergedHeaders,
+                        targetFormat = if (res.mediaType == "live_photo") "jpg" else ""
                     )
                     TaskManager.addTask(context, task, autoStart = true)
                     okCount++

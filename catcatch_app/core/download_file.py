@@ -83,6 +83,14 @@ def convert_output_to_target_format(file_path, target_format="", on_log=None, de
     if not fmt or fmt in ("auto", "original", "keep"):
         return check_auto_convert_mp4(file_path, on_log=on_log)
     cur_ext = os.path.splitext(file_path)[1].lower().lstrip(".")
+    # 图片/动图/文档/压缩包/字体等非视频资源直接保留原样，避免 FFmpeg 误转码损坏动图或文件
+    if cur_ext in {
+        "jpg", "jpeg", "jfif", "png", "apng", "webp", "gif", "bmp", "avif", "heic", "heif", "jxl", "svg", "ico", "tif", "tiff",
+        "pdf", "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "apk", "exe", "msi", "dmg", "deb", "rpm", "pkg",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "json", "xml", "yaml", "yml", "toml", "sql", "log",
+        "epub", "srt", "ass", "vtt", "lrc", "ttf", "otf", "woff", "woff2", "psd", "ai", "sketch", "fig", "glb", "gltf", "obj", "stl",
+    }:
+        return file_path
     if cur_ext == fmt:
         return file_path
     ff_exe = get_ffmpeg_path()
@@ -500,6 +508,18 @@ class FileDownloadTask:
             if audio_url:
                 self.task_data["audio_url"] = audio_url
 
+        if self.task_data.get("media_type") == "live_photo":
+            self._download_live_photo(
+                url,
+                audio_url,
+                (self.task_data.get("cover_url") or self.task_data.get("coverUrl") or "").strip(),
+                req_headers,
+                save_dir,
+                save_name,
+                audio_headers=audio_headers,
+            )
+            return
+
         if audio_url or self.task_data.get("media_type") in ("bili_dash", "dual_dash"):
             if audio_url:
                 self._download_dual_stream(url, audio_url, req_headers, save_dir, save_name, audio_headers=audio_headers)
@@ -608,9 +628,11 @@ class FileDownloadTask:
         valid_exts = {
             ".mp4", ".flv", ".webm", ".mkv", ".ts", ".mov", ".m4a", ".mp3", ".aac", ".avi",
             ".wav", ".flac", ".ogg", ".opus", ".wma", ".m4v", ".3gp",
-            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic", ".heif", ".svg", ".ico", ".tif", ".tiff",
-            ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".apk", ".exe", ".msi", ".dmg",
-            ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".json", ".xml", ".epub", ".srt", ".ass", ".vtt",
+            ".jpg", ".jpeg", ".jfif", ".png", ".apng", ".webp", ".gif", ".bmp", ".avif", ".heic", ".heif", ".jxl", ".svg", ".ico", ".tif", ".tiff",
+            ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso", ".apk", ".exe", ".msi", ".dmg", ".deb", ".rpm", ".pkg",
+            ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".toml", ".sql", ".log",
+            ".epub", ".srt", ".ass", ".vtt", ".lrc", ".ttf", ".otf", ".woff", ".woff2",
+            ".psd", ".ai", ".sketch", ".fig", ".glb", ".gltf", ".obj", ".stl",
         }
         if existing_ext.lower() not in valid_exts:
             from .video_parser import CONTENT_TYPE_EXT_MAP, _infer_url_extension
@@ -936,6 +958,101 @@ class FileDownloadTask:
             return (0 if is_upos else (2 if is_pcdn else 1))
         uniq.sort(key=_tier)
         return uniq
+
+    def _download_live_photo(self, video_url, audio_url, cover_url, req_headers, save_dir, save_name, audio_headers=None):
+        """下载动态实况图：按目标手机系统封装为对应原生动态实况图（不额外生成散落的纯视频文件）"""
+        from .motion_photo import (
+            normalize_live_photo_profile,
+            format_live_photo_filename,
+            extract_cover_frame_from_video,
+            mux_motion_photo_file,
+        )
+        from .danmaku_engine import _resolve_ffmpeg
+
+        profile = normalize_live_photo_profile(
+            self.task_data.get("live_photo_profile") or self.task_data.get("livePhotoProfile") or "google"
+        )
+        clean_name = re.sub(r'[\\/*?:"<>|]', '_', (save_name or "")).strip()
+        if not clean_name:
+            clean_name = f"live_photo_{int(time.time())}"
+        base_name = re.sub(r'\.(?:jpg|jpeg|webp|png|mp4|mov|gif|livp)$', '', clean_name, flags=re.I)
+        out_filename = format_live_photo_filename(base_name, profile=profile)
+        final_live = os.path.join(save_dir, out_filename)
+        dur_ms = int(float(self.task_data.get("duration") or 0) * 1000) or 3000
+
+        task_id = self.task_data.get("id") or str(int(time.time() * 1000))
+        temp_dir = os.path.join(get_temp_segments_dir(), f"live_{task_id}")
+        os.makedirs(temp_dir, exist_ok=True)
+        tmp_video = os.path.join(temp_dir, "motion_raw.mp4")
+        tmp_audio = os.path.join(temp_dir, "motion_audio.m4s")
+        tmp_mp4 = os.path.join(temp_dir, "motion.mp4")
+        tmp_cover = os.path.join(temp_dir, "cover.img")
+        tmp_frame_jpg = os.path.join(temp_dir, "cover_frame.jpg")
+
+        if self.on_log:
+            self.on_log(f"[动态实况图] 正在提取实况流并按 [{profile}] 格式封装: {out_filename}")
+
+        try:
+            ok_v = self._download_track(video_url, req_headers, tmp_video, 0, 55, track_name="实况动态视频")
+            if self._is_cancelled or self._is_paused:
+                return
+            if not ok_v or not os.path.isfile(tmp_video) or os.path.getsize(tmp_video) < 256:
+                if self.on_finished:
+                    self.on_finished(False, "实况动态视频下载失败", "")
+                return
+
+            ff_res = _resolve_ffmpeg(get_ffmpeg_path() or None) or get_ffmpeg_path()
+            if audio_url:
+                ok_a = self._download_track(audio_url, audio_headers or req_headers, tmp_audio, 55, 72, track_name="实况音轨")
+                if ok_a and os.path.isfile(tmp_audio) and os.path.getsize(tmp_audio) > 256 and ff_res:
+                    rc, _, _ = self._run_cancellable_subprocess(
+                        [ff_res, "-y", "-i", tmp_video, "-i", tmp_audio, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", tmp_mp4],
+                        timeout=60,
+                    )
+                    if rc != 0 or not os.path.isfile(tmp_mp4) or os.path.getsize(tmp_mp4) < 256:
+                        shutil.copy2(tmp_video, tmp_mp4)
+                else:
+                    shutil.copy2(tmp_video, tmp_mp4)
+            else:
+                shutil.copy2(tmp_video, tmp_mp4)
+
+            cover_ready = ""
+            if profile != "gif":
+                if cover_url:
+                    ok_c = self._download_track(cover_url, req_headers, tmp_cover, 72, 90, track_name="实况封面原图")
+                    if self._is_cancelled or self._is_paused:
+                        return
+                    if ok_c and os.path.isfile(tmp_cover) and os.path.getsize(tmp_cover) > 128:
+                        cover_ready = tmp_cover
+                # 若封面下载失败，直接从视频首帧提取封面，确保绝不退化为纯视频文件
+                if not cover_ready and extract_cover_frame_from_video(tmp_mp4, tmp_frame_jpg, ffmpeg_path=ff_res):
+                    cover_ready = tmp_frame_jpg
+
+            if mux_motion_photo_file(cover_ready, tmp_mp4, final_live, ffmpeg_path=ff_res, profile=profile, duration_ms=dur_ms):
+                final_out = final_live
+                msg = f"动态实况图封装完成 ({profile})"
+                if self.on_log:
+                    self.on_log(f"[动态实况图] 已封装为 [{profile}] 动态实况图: {os.path.basename(final_live)}")
+            else:
+                fallback_mp4 = os.path.join(save_dir, f"{base_name}.mp4")
+                shutil.copy2(tmp_mp4, fallback_mp4)
+                final_out = fallback_mp4
+                msg = "实况图封装失败，已回退保存 MP4"
+
+            self.output_file = final_out
+            fsize = os.path.getsize(final_out) if os.path.isfile(final_out) else 0
+            if self.on_progress:
+                self.on_progress(100.0, "完成", "", fsize, fsize)
+            if self.on_finished:
+                self.on_finished(True, msg, final_out)
+        except Exception as e:
+            if self.on_finished:
+                self.on_finished(False, f"动态实况图封装异常: {e}", "")
+        finally:
+            try:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception:
+                pass
 
     def _download_dual_stream(self, video_url, audio_url, req_headers, save_dir, save_name, audio_headers=None):
         """音画分离双流下载与 FFmpeg 极速无损合并封装 (针对 B站 等 DASH 音视频分离平台；支持候选节点与重解析容灾)"""

@@ -997,12 +997,11 @@ class DownloadRunner(
                 outDir.mkdirs()
 
                 val isM3u8 = task.mediaType == "m3u8" || lowerUrl.contains(".m3u8") || lowerUrl.contains("/api/hls/")
-                var outFile: File = if (isM3u8) {
-                    downloadM3u8(outDir, safeName)
-                } else if (task.audioUrl.isNotBlank()) {
-                    downloadDashDualTrack(outDir, safeName)
-                } else {
-                    downloadSingleFile(outDir, safeName)
+                var outFile: File = when {
+                    isM3u8 -> downloadM3u8(outDir, safeName)
+                    task.mediaType == "live_photo" -> downloadLivePhoto(outDir, safeName)
+                    task.audioUrl.isNotBlank() -> downloadDashDualTrack(outDir, safeName)
+                    else -> downloadSingleFile(outDir, safeName)
                 }
 
                 if (cancelled.get()) {
@@ -1024,7 +1023,8 @@ class DownloadRunner(
                 }
 
                 val desiredFmt = task.targetFormat.trim().lowercase()
-                if (desiredFmt.isNotEmpty() && desiredFmt !in setOf("auto", "original") &&
+                if (task.mediaType != "live_photo" && task.mediaType != "image" &&
+                    desiredFmt.isNotEmpty() && desiredFmt !in setOf("auto", "original") &&
                     outFile.extension.lowercase() != desiredFmt
                 ) {
                     task.status = TaskStatus.MUXING
@@ -1090,7 +1090,11 @@ class DownloadRunner(
                 var exported = ""
                 try {
                     if (AppConfig.saveToGallery || AppConfig.customSaveUri.isNotBlank()) {
-                        exported = AndroidMediaMuxer.exportToPublicDownloads(context, outFile, task.subDir)
+                        if (task.mediaType == "live_photo" && outFile.extension.lowercase() !in setOf("mp4", "mov")) {
+                            exported = AndroidMediaMuxer.exportSingleLivePhotoToGallery(context, outFile, AppConfig.livePhotoProfile)
+                        } else {
+                            exported = AndroidMediaMuxer.exportToPublicDownloads(context, outFile, task.subDir)
+                        }
                     }
                 } catch (_: Throwable) {}
                 task.exportedUri = exported
@@ -1751,6 +1755,83 @@ class DownloadRunner(
         }
     }
 
+    private suspend fun downloadLivePhoto(outDir: File, safeName: String): File = coroutineScope {
+        val baseName = safeName.removeSuffix(".jpg").removeSuffix(".jpeg").removeSuffix(".mp4").removeSuffix(".webp")
+        val profile = AndroidMediaMuxer.resolveLivePhotoProfile(AppConfig.livePhotoProfile)
+        val outFileName = AndroidMediaMuxer.formatLivePhotoFilename(task.id, profile)
+        val tmpDir = File(context.cacheDir, "live_${task.id}").apply { mkdirs() }
+        val coverTmp = File(tmpDir, "cover.img")
+        val frameTmp = File(tmpDir, "cover_frame.jpg")
+        val totalDl = AtomicLong(0)
+        val monitor = ThrottleMonitor()
+        try {
+            task.speedText = "正在下载实况动态流..."
+            onProgress()
+            val motionFile = if (task.audioUrl.isNotBlank()) {
+                downloadDashDualTrack(tmpDir, "motion")
+            } else {
+                val mp4Tmp = File(tmpDir, "motion.mp4")
+                downloadTrackResumable({ task.url }, mp4Tmp, totalDl, monitor, 0, 72)
+                mp4Tmp
+            }
+
+            if (cancelled.get()) throw CancellationException()
+            var coverToUse: File? = null
+            if (profile != "gif") {
+                val coverUrl = task.coverUrl.trim()
+                if (coverUrl.startsWith("http")) {
+                    task.speedText = "正在下载实况无水印封面..."
+                    onProgress()
+                    try {
+                        downloadTrackResumable({ coverUrl }, coverTmp, totalDl, monitor, 72, 88)
+                        if (coverTmp.exists() && coverTmp.length() > 128) {
+                            coverToUse = coverTmp
+                        }
+                    } catch (_: Throwable) {}
+                }
+                // 封面下载失败时，直接用原生 MediaMetadataRetriever 抽取视频首帧作为封面，绝不降级成纯视频文件
+                if (coverToUse == null && AndroidMediaMuxer.extractCoverFrameFromVideo(motionFile, frameTmp)) {
+                    coverToUse = frameTmp
+                }
+            }
+
+            task.status = TaskStatus.MUXING
+            task.speedText = when (profile) {
+                "gif" -> "正在合成通用动态图 (.gif)..."
+                "apple" -> "正在封装 iOS Live Photo (.livp)..."
+                else -> "正在封装 [$profile] 原生动态实况图..."
+            }
+            task.progress = 94
+            onProgress()
+
+            val outLive = File(outDir, outFileName)
+            val durMs = (task.durationSec.toLong() * 1000L).takeIf { it > 0L } ?: 3000L
+            val muxOk = if (profile == "gif") {
+                AndroidMediaMuxer.muxMotionPhoto(frameTmp, motionFile, outLive, profile = "gif", durationMs = durMs)
+            } else if (coverToUse != null) {
+                AndroidMediaMuxer.muxMotionPhoto(coverToUse, motionFile, outLive, profile = profile, durationMs = durMs)
+            } else {
+                false
+            }
+            if (muxOk) {
+                task.outputPath = outLive.absolutePath
+                return@coroutineScope outLive
+            }
+            // 极少数异常回退：保存为动态 GIF（仍为动态图），最后才回退 MP4
+            val fallbackGif = File(outDir, "${outLive.nameWithoutExtension.removeSuffix(".MP")}.gif")
+            if (AndroidMediaMuxer.muxMotionPhoto(frameTmp, motionFile, fallbackGif, profile = "gif", durationMs = durMs)) {
+                task.outputPath = fallbackGif.absolutePath
+                return@coroutineScope fallbackGif
+            }
+            val fallbackMp4 = File(outDir, "$baseName.mp4")
+            motionFile.copyTo(fallbackMp4, overwrite = true)
+            task.outputPath = fallbackMp4.absolutePath
+            fallbackMp4
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
     private suspend fun downloadSingleFile(outDir: File, safeName: String): File = coroutineScope {
         var resolvedExt = VideoParser.inferUrlExtension(task.url)
         if (resolvedExt !in VideoParser.ALL_RESOURCE_EXTS) {
@@ -1803,7 +1884,7 @@ class DownloadRunner(
 
         downloadTrackResumable({ task.url }, outFile, totalDl, monitor, 0, 98)
 
-        if (ext in listOf("flv", "ts", "mkv", "webm") && AppConfig.autoConvertMp4 && task.mediaType != "file") {
+        if (ext in listOf("flv", "ts", "mkv", "webm") && AppConfig.autoConvertMp4 && task.mediaType != "file" && task.mediaType != "image") {
             val mp4Out = File(outDir, "$safeName.mp4")
             if (mp4Out.absolutePath != outFile.absolutePath) {
                 task.status = TaskStatus.MUXING

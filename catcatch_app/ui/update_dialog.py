@@ -10,9 +10,11 @@ import tempfile
 import urllib.request
 from urllib.parse import urlparse
 import subprocess
+import html
+import re
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QTextEdit, QProgressBar, QMessageBox, QApplication,
+    QTextEdit, QTextBrowser, QProgressBar, QMessageBox, QApplication,
     QLineEdit, QFileDialog, QGroupBox
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
@@ -23,6 +25,222 @@ from catcatch_app.core.i18n import t
 from catcatch_app.ui.icons import get_icon, get_app_icon
 from catcatch_app.ui.styles import get_current_theme, get_standard_font
 from catcatch_app.core.download_file import format_size
+
+
+def _format_inline_markdown(text: str, th: dict) -> str:
+    """将行内 Markdown（粗体、斜体、行内代码、链接）转为安全 HTML"""
+    placeholders = []
+
+    def _stash(html_frag: str) -> str:
+        idx = len(placeholders)
+        placeholders.append(html_frag)
+        return f"\x00PH{idx}\x00"
+
+    # 1. 行内代码先提取，避免内部符号被误解析
+    def _code_sub(m):
+        code_html = (
+            f'<code style="background-color:{th["bg_input"]};'
+            f'border:1px solid {th["border"]};border-radius:3px;'
+            f'padding:1px 4px;font-family:Consolas,monospace;font-size:11.5px;">'
+            f'{html.escape(m.group(1))}</code>'
+        )
+        return _stash(code_html)
+
+    text = re.sub(r'`([^`\n]+)`', _code_sub, text)
+
+    # 2. Markdown 链接 [label](url)
+    def _link_sub(m):
+        label = html.escape(m.group(1))
+        url = m.group(2).strip()
+        if url.lower().startswith(("http://", "https://")):
+            return _stash(f'<a href="{html.escape(url, quote=True)}" style="color:{th["accent"]};text-decoration:none;">{label}</a>')
+        return _stash(label)
+
+    text = re.sub(r'\[([^\]]+)\]\(([^)\s]+)\)', _link_sub, text)
+
+    # 3. 转义其余 HTML 特殊字符
+    text = html.escape(text)
+
+    # 4. 粗斜体 / 粗体 / 斜体 / 删除线
+    text = re.sub(r'\*\*\*(.+?)\*\*\*', r'<b><i>\1</i></b>', text)
+    text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
+    text = re.sub(r'(?<!\*)\*([^*\n]+?)\*(?!\*)', r'<i>\1</i>', text)
+    text = re.sub(r'~~(.+?)~~', r'<s>\1</s>', text)
+
+    # 5. 还原占位符
+    for idx, frag in enumerate(placeholders):
+        text = text.replace(f"\x00PH{idx}\x00", frag)
+    return text
+
+
+def render_release_notes_html(md_text: str, th: dict) -> str:
+    """将 GitHub Releases Markdown 更新公告渲染为带主题样式的富文本 HTML"""
+    raw = (md_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    lines = raw.split("\n")
+    out = [
+        f'<div style="color:{th["text_main"]};font-size:12.5px;line-height:1.6;">'
+    ]
+    in_code = False
+    code_buf = []
+    list_tag = None  # "ul" | "ol"
+    in_table = False
+
+    def _close_list():
+        nonlocal list_tag
+        if list_tag:
+            out.append(f"</{list_tag}>")
+            list_tag = None
+
+    def _close_table():
+        nonlocal in_table
+        if in_table:
+            out.append("</table>")
+            in_table = False
+
+    def _flush_code():
+        nonlocal code_buf
+        if code_buf:
+            code_escaped = html.escape("\n".join(code_buf))
+            out.append(
+                f'<pre style="background-color:{th["bg_input"]};border:1px solid {th["border"]};'
+                f'border-radius:4px;padding:8px;font-family:Consolas,monospace;font-size:11.5px;'
+                f'white-space:pre-wrap;margin:6px 0;">{code_escaped}</pre>'
+            )
+            code_buf = []
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+
+        if stripped.startswith("```"):
+            _close_list()
+            _close_table()
+            if in_code:
+                _flush_code()
+                in_code = False
+            else:
+                in_code = True
+            i += 1
+            continue
+
+        if in_code:
+            code_buf.append(line)
+            i += 1
+            continue
+
+        if not stripped:
+            _close_list()
+            _close_table()
+            i += 1
+            continue
+
+        # 忽略 HTML 注释行
+        if stripped.startswith("<!--") and stripped.endswith("-->"):
+            i += 1
+            continue
+
+        # 分隔线
+        if re.match(r'^(-{3,}|\*{3,}|_{3,})$', stripped):
+            _close_list()
+            _close_table()
+            out.append(f'<hr style="border:none;border-top:1px solid {th["border"]};margin:10px 0;"/>')
+            i += 1
+            continue
+
+        # 标题
+        m_hdr = re.match(r'^(#{1,6})\s+(.*)$', stripped)
+        if m_hdr:
+            _close_list()
+            _close_table()
+            lvl = len(m_hdr.group(1))
+            size_px = {1: 16, 2: 14.5, 3: 13.5}.get(lvl, 12.5)
+            color = th["accent"] if lvl <= 2 else th["text_main"]
+            title_html = _format_inline_markdown(m_hdr.group(2).strip(), th)
+            out.append(
+                f'<div style="color:{color};font-size:{size_px}px;font-weight:700;'
+                f'margin:10px 0 4px 0;">{title_html}</div>'
+            )
+            i += 1
+            continue
+
+        # Markdown 表格
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if all(re.match(r'^:?-{2,}:?$', c) for c in cells if c):
+                i += 1
+                continue
+            _close_list()
+            is_header = (
+                not in_table
+                and i + 1 < len(lines)
+                and bool(re.match(r'^\s*\|[\s:\-|]+\|\s*$', lines[i + 1]))
+            )
+            if not in_table:
+                out.append(
+                    f'<table style="border-collapse:collapse;width:100%;margin:6px 0;font-size:12px;">'
+                )
+                in_table = True
+            row_cells = []
+            for c in cells:
+                tag = "th" if is_header else "td"
+                bg = f'background-color:{th["bg_input"]};' if is_header else ""
+                row_cells.append(
+                    f'<{tag} style="border:1px solid {th["border"]};padding:4px 8px;text-align:left;{bg}">'
+                    f'{_format_inline_markdown(c, th)}</{tag}>'
+                )
+            out.append("<tr>" + "".join(row_cells) + "</tr>")
+            i += 1
+            continue
+        else:
+            _close_table()
+
+        # 引用块
+        if stripped.startswith(">"):
+            _close_list()
+            q_text = re.sub(r'^>\s*', '', stripped)
+            out.append(
+                f'<div style="border-left:3px solid {th["accent"]};padding:3px 10px;'
+                f'margin:4px 0;color:{th["text_muted"]};">{_format_inline_markdown(q_text, th)}</div>'
+            )
+            i += 1
+            continue
+
+        # 无序列表
+        m_ul = re.match(r'^[-*+]\s+(.*)$', stripped)
+        if m_ul:
+            if list_tag != "ul":
+                _close_list()
+                out.append('<ul style="margin:4px 0 4px 18px;padding:0;">')
+                list_tag = "ul"
+            out.append(f'<li style="margin:2px 0;">{_format_inline_markdown(m_ul.group(1).strip(), th)}</li>')
+            i += 1
+            continue
+
+        # 有序列表
+        m_ol = re.match(r'^\d+\.\s+(.*)$', stripped)
+        if m_ol:
+            if list_tag != "ol":
+                _close_list()
+                out.append('<ol style="margin:4px 0 4px 18px;padding:0;">')
+                list_tag = "ol"
+            out.append(f'<li style="margin:2px 0;">{_format_inline_markdown(m_ol.group(1).strip(), th)}</li>')
+            i += 1
+            continue
+
+        # 普通段落
+        _close_list()
+        out.append(f'<p style="margin:4px 0;">{_format_inline_markdown(stripped, th)}</p>')
+        i += 1
+
+    if in_code:
+        _flush_code()
+    _close_list()
+    _close_table()
+    out.append("</div>")
+    return "".join(out)
 
 
 def compare_versions(v1: str, v2: str) -> int:
@@ -393,18 +611,19 @@ class UpdateDialog(QDialog):
         log_lbl.setStyleSheet(f"color: {th['text_main']}; font-weight: 600; font-size: 12px;")
         layout.addWidget(log_lbl)
 
-        self.log_edit = QTextEdit()
+        self.log_edit = QTextBrowser()
         self.log_edit.setReadOnly(True)
-        self.log_edit.setPlainText(self.release_body or t("upd_notes_empty"))
+        self.log_edit.setOpenExternalLinks(True)
+        notes_md = self.release_body or t("upd_notes_empty")
+        self.log_edit.setHtml(render_release_notes_html(notes_md, th))
         self.log_edit.setStyleSheet(f"""
-            QTextEdit {{
+            QTextBrowser {{
                 background-color: {th['bg_input']};
                 color: {th['text_main']};
                 border: 1px solid {th['border']};
                 border-radius: 6px;
                 padding: 10px;
                 font-size: 12px;
-                line-height: 1.5;
             }}
         """)
         layout.addWidget(self.log_edit, 1)

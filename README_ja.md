@@ -33,26 +33,26 @@
 <br>
 
 <p align="center">
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_v3.4.1_Portable.zip">
-    <img src="https://img.shields.io/badge/ポータブル版-StarStream_v3.4.1_Portable.zip-2563eb?style=for-the-badge" alt="ポータブルパッケージをダウンロード">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_v3.4.2_Portable.zip">
+    <img src="https://img.shields.io/badge/ポータブル版-StarStream_v3.4.2_Portable.zip-2563eb?style=for-the-badge" alt="ポータブルパッケージをダウンロード">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream.exe">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream.exe">
     <img src="https://img.shields.io/badge/単体プログラム-StarStream.exe-059669?style=for-the-badge" alt="単体実行ファイルをダウンロード">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_Browser_Extension_v3.4.1.zip">
-    <img src="https://img.shields.io/badge/ブラウザ拡張機能-Extension_v3.4.1.zip-7c3aed?style=for-the-badge" alt="ブラウザ拡張機能をダウンロード">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_Browser_Extension_v3.4.2.zip">
+    <img src="https://img.shields.io/badge/ブラウザ拡張機能-Extension_v3.4.2.zip-7c3aed?style=for-the-badge" alt="ブラウザ拡張機能をダウンロード">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream-Android-v3.4.1.apk">
-    <img src="https://img.shields.io/badge/Android%20APK-StarStream--Android--v3.4.1.apk-0284c7?style=for-the-badge" alt="Android APK をダウンロード">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream-Android-v3.4.2.apk">
+    <img src="https://img.shields.io/badge/Android%20APK-StarStream--Android--v3.4.2.apk-0284c7?style=for-the-badge" alt="Android APK をダウンロード">
   </a>
 </p>
 
 > [!IMPORTANT]
-> ### デスクトップ・ブラウザ拡張・Android を連携させる三端一体型体験 (`v3.4.1`)
-> - **v3.4.1 アップデート**: 3端末向けライト/ダーク統一テーマUI、弾幕取得と動画合成、リアルタイムFFmpeg互換トランスコードプレビュー、一括全選択/全解除、モバイル統合解析カードと透かしなし高画質一括保存、アダプティブ二層ストリーム抽出強化に対応。
+> ### デスクトップ・ブラウザ拡張・Android を連携させる三端一体型体験 (`v3.4.2`)
+> - **v3.4.2 アップデート**: 3端末向けライト/ダーク統一テーマUI、弾幕取得と動画合成、リアルタイムFFmpeg互換トランスコードプレビュー、一括全選択/全解除、モバイル統合解析カードと透かしなし高画質一括保存、アダプティブ二層ストリーム抽出強化に対応。
 > - **ブラウザ拡張機能 (Manifest V3)**：HLS (M3U8)、DASH (MPD)、MP4 などの実際のメディアストリームを自動取得。**サイトルール＆複数優先度設定センター**では、DOM タイトルやストリーム位置の特徴を学習し、サイト全体の優先固定・除外ルールを設定でき、デスクトップと双方向で同期します。M3U8 広告セグメントの選択削除やフローティングダウンロードカプセルも搭載。
 > - **デスクトップクライアント (PyQt5 + N_m3u8DL-RE + FFmpeg)**：工業級のマルチスレッド分割ダウンロード、音声・映像のロスレスミックス MP4、AES-128 復号、タスク詳細での名前変更・プロキシ・フォーマット・トークン切替・欠落セグメント補完、M3U8 単一セグメントプレビューによる広告除去、スポットライト式の操作ガイド。
 > - **Android クライアント (Kotlin + FFmpegKit)**：シークレット/複数カーネル対応のミニマルなスニファブラウザ、ダウンロードリストのリアルタイム検索、**万能メディアツールボックス**（フォーマット変換とリネーム、端末全体の 27 種類のフォーマットスキャンと並べ替え・属性表示、共有カスタムパスと指定フォルダ範囲スキャン、ローカル M3U8/暗号化セグメントの復号後マージと形式変換・アルバム出力）、ダウンロードしながら再生、外部プレイヤーでのオンラインプレビュー。
@@ -181,10 +181,10 @@ Android のネイティブソースは [android_app/](android_app/) にあり、
 
 | リリース | 同梱コンポーネント | 用途 | リンク |
 |---|---|---|---|
-| **デスクトップ完全ポータブル版** | `StarStream.exe` + `N_m3u8DL-RE` + `FFmpeg` + ドキュメント | **環境構築が不要なユーザーに推奨**。展開するだけで利用可能 | [StarStream_v3.4.1_Portable.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_v3.4.1_Portable.zip) |
-| **単体デスクトップ版** | ローカルエンジンを自動検出する単一実行ファイル | 既に `FFmpeg` があるユーザー向け。空のフォルダに配置して実行 | [StarStream.exe](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream.exe) |
-| **ブラウザ拡張機能パッケージ** | Manifest V3 の拡張機能ソースディレクトリ | デスクトップと連携し、Web の浮遊スニファと一括送信を利用 | [StarStream_Browser_Extension_v3.4.1.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_Browser_Extension_v3.4.1.zip) |
-| **Android APK** | ブラウザ・ツールボックス・ハードウェアミックスを含む Kotlin パッケージ | モバイル単体でのスニファ、変換、ながら再生、アルバム出力 | [StarStream-Android-v3.4.1.apk](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream-Android-v3.4.1.apk) |
+| **デスクトップ完全ポータブル版** | `StarStream.exe` + `N_m3u8DL-RE` + `FFmpeg` + ドキュメント | **環境構築が不要なユーザーに推奨**。展開するだけで利用可能 | [StarStream_v3.4.2_Portable.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_v3.4.2_Portable.zip) |
+| **単体デスクトップ版** | ローカルエンジンを自動検出する単一実行ファイル | 既に `FFmpeg` があるユーザー向け。空のフォルダに配置して実行 | [StarStream.exe](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream.exe) |
+| **ブラウザ拡張機能パッケージ** | Manifest V3 の拡張機能ソースディレクトリ | デスクトップと連携し、Web の浮遊スニファと一括送信を利用 | [StarStream_Browser_Extension_v3.4.2.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_Browser_Extension_v3.4.2.zip) |
+| **Android APK** | ブラウザ・ツールボックス・ハードウェアミックスを含む Kotlin パッケージ | モバイル単体でのスニファ、変換、ながら再生、アルバム出力 | [StarStream-Android-v3.4.2.apk](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream-Android-v3.4.2.apk) |
 
 ---
 
@@ -204,7 +204,7 @@ Android のネイティブソースは [android_app/](android_app/) にあり、
 <a id="extension"></a>
 ## 🧩 ブラウザ拡張機能の導入
 
-1. [StarStream_Browser_Extension_v3.4.1.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_Browser_Extension_v3.4.1.zip) をダウンロードして展開するか、リポジトリ内の [m3u8-sniffer-extension/](m3u8-sniffer-extension/) を直接使用します。
+1. [StarStream_Browser_Extension_v3.4.2.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_Browser_Extension_v3.4.2.zip) をダウンロードして展開するか、リポジトリ内の [m3u8-sniffer-extension/](m3u8-sniffer-extension/) を直接使用します。
 2. 対応ブラウザの拡張機能ページを開き、右上の **開発者モード** を有効化します。
 3. **解凍した拡張機能を読み込む** をクリックし、`m3u8-sniffer-extension` フォルダを選択。ツールバーに固定するとデスクトップと連携できます。
 

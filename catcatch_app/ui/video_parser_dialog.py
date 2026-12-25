@@ -277,6 +277,13 @@ class VideoParserDialog(QDialog):
         self.dm_mode_combo.addItem("弹幕: 暂不爬取", "")
         self.dm_mode_combo.addItem("弹幕: 同步下载原生弹幕 (XML+ASS，不封装)", "save_only")
 
+        self.live_photo_combo = QComboBox()
+        self.live_photo_combo.setToolTip("按目标手机系统选择动态实况图封装格式（也可以直接导出通用 .gif 动态图）")
+        from catcatch_app.core.motion_photo import LIVE_PHOTO_PROFILES
+        for _key, _label in LIVE_PHOTO_PROFILES:
+            self.live_photo_combo.addItem(f"实况格式: {_label}", _key)
+        self.live_photo_combo.hide()
+
         self.download_btn = QPushButton(t("vp_add_download"))
         self.download_btn.setIcon(get_icon("download", th["accent_text"], 16))
         self.download_btn.setEnabled(False)
@@ -290,6 +297,7 @@ class VideoParserDialog(QDialog):
         btn_bar.addWidget(self.save_pref_btn)
         btn_bar.addWidget(self.crawl_dm_btn)
         btn_bar.addWidget(self.dm_mode_combo)
+        btn_bar.addWidget(self.live_photo_combo)
         btn_bar.addStretch()
         btn_bar.addWidget(self.download_btn)
         res_layout.addLayout(btn_bar)
@@ -466,6 +474,13 @@ class VideoParserDialog(QDialog):
         series = res.get("series")
         self._populate_series_panel(series)
 
+        has_live = (res.get("media_type") == "live_photo") or any(
+            (e.get("media_type") == "live_photo") for e in ((series or {}).get("episodes") or [])
+        )
+        self.live_photo_combo.setVisible(has_live)
+        self.dm_mode_combo.setVisible(not has_live)
+        self.crawl_dm_btn.setVisible(not has_live)
+
         if has_single_url:
             if series and series.get("has_series"):
                 self.status_lbl.setText(t("vp_series_found_ok", count=series.get("total", 0)))
@@ -497,12 +512,14 @@ class VideoParserDialog(QDialog):
             self.series_title_lbl.setText(t("vp_series_total", title=s_title, count=len(episodes)))
 
         th = get_current_theme()
-        type_badge_map = {"image": "[图片] ", "audio": "[音频] ", "file": "[文件] ", "dual_dash": "[实况/双流] "}
+        type_badge_map = {"image": "[图片] ", "live_photo": "[实况图] ", "audio": "[音频] ", "file": "[文件] ", "dual_dash": "[实况/双流] "}
         for i, ep in enumerate(episodes):
             dur = int(ep.get("duration") or 0)
             dur_str = f"  [{dur // 60:02d}:{dur % 60:02d}]" if dur > 0 else ""
             cur_mark = t("vp_cur_ep") if i == cur_idx else ""
             t_badge = type_badge_map.get(ep.get("media_type") or "", "")
+            if (ep.get("media_type") or "") == "image" and str(ep.get("format") or "").lower().lstrip(".") in ("gif", "apng"):
+                t_badge = "[动图] "
             label = f"{int(ep.get('index') or (i + 1)):02d}. {t_badge}{ep.get('title') or t('vp_ep_fmt', idx=i+1)}{dur_str}{cur_mark}"
             item = QListWidgetItem(label)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
@@ -581,6 +598,7 @@ class VideoParserDialog(QDialog):
             add_index_prefix=self.chk_series_prefix.isChecked(),
             proxy=config.get_effective_proxy(),
             extra_headers=(self._current_result or {}).get("headers") or {},
+            live_photo_profile=(self.live_photo_combo.currentData() or "google"),
         )
         QMessageBox.information(
             self, t("notice"),
@@ -693,6 +711,8 @@ class VideoParserDialog(QDialog):
         task_info = {
             "url": url,
             "audio_url": audio_url,
+            "cover_url": self._current_result.get("cover_url") or self._current_result.get("cover") or "",
+            "live_photo_profile": (self.live_photo_combo.currentData() or "google"),
             "title": title,
             "save_name": title,
             "save_dir": config.get("save_dir"),

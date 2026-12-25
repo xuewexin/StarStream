@@ -33,26 +33,26 @@
 <br>
 
 <p align="center">
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_v3.4.1_Portable.zip">
-    <img src="https://img.shields.io/badge/Портативный_пакет-StarStream_v3.4.1_Portable.zip-2563eb?style=for-the-badge" alt="Скачать портативный пакет">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_v3.4.2_Portable.zip">
+    <img src="https://img.shields.io/badge/Портативный_пакет-StarStream_v3.4.2_Portable.zip-2563eb?style=for-the-badge" alt="Скачать портативный пакет">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream.exe">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream.exe">
     <img src="https://img.shields.io/badge/Отдельная_программа-StarStream.exe-059669?style=for-the-badge" alt="Скачать отдельный исполняемый файл">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_Browser_Extension_v3.4.1.zip">
-    <img src="https://img.shields.io/badge/Расширение_сниффер-Extension_v3.4.1.zip-7c3aed?style=for-the-badge" alt="Скачать расширение браузера">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_Browser_Extension_v3.4.2.zip">
+    <img src="https://img.shields.io/badge/Расширение_сниффер-Extension_v3.4.2.zip-7c3aed?style=for-the-badge" alt="Скачать расширение браузера">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream-Android-v3.4.1.apk">
-    <img src="https://img.shields.io/badge/Android%20APK-StarStream--Android--v3.4.1.apk-0284c7?style=for-the-badge" alt="Скачать Android APK">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream-Android-v3.4.2.apk">
+    <img src="https://img.shields.io/badge/Android%20APK-StarStream--Android--v3.4.2.apk-0284c7?style=for-the-badge" alt="Скачать Android APK">
   </a>
 </p>
 
 > [!IMPORTANT]
-> ### Единый опыт для десктопа, расширения и Android (`v3.4.1`)
-> - **Обновление v3.4.1**: Единые светлая и тёмная темы UI на 3 платформах, загрузка и сведение данмаку, предпросмотр с резервным транскодированием FFmpeg в реальном времени, массовый выбор/сброс, объединённая мобильная карточка парсера, загрузка без водяных знаков и улучшенный захват адаптивных потоков.
+> ### Единый опыт для десктопа, расширения и Android (`v3.4.2`)
+> - **Обновление v3.4.2**: Единые светлая и тёмная темы UI на 3 платформах, загрузка и сведение данмаку, предпросмотр с резервным транскодированием FFmpeg в реальном времени, массовый выбор/сброс, объединённая мобильная карточка парсера, загрузка без водяных знаков и улучшенный захват адаптивных потоков.
 > - **Расширение‑сниффер (Manifest V3)**: автоматически перехватывает реальные потоки HLS (M3U8), DASH (MPD) и MP4. Встроен **центр правил сайтов и множественных приоритетов**: обучение по заголовкам DOM и расположению потоков, приоритетное закрепление и исключения для целых доменов, двусторонняя синхронизация с десктопом. Также поддерживается выборочное удаление рекламных сегментов M3U8 и плавающая капсула загрузки.
 > - **Десктоп‑клиент (PyQt5 + N_m3u8DL-RE + FFmpeg)**: промышленная многопоточная загрузка блоками, бесшовное микширование аудио и видео в MP4, расшифровка AES‑128, полное редактирование задач (переименование, прокси, формат, переключатели токенов, восстановление недостающих сегментов), предварительный просмотр отдельных сегментов M3U8 для удаления рекламы и пошаговое обучение.
 > - **Android‑клиент (нативный Kotlin + FFmpegKit)**: минималистичный браузер с режимом инкогнито и несколькими ядрами, поиск по списку загрузок в реальном времени, **универсальный мультимедийный инструментарий** (конвертация и переименование, сканирование 27 форматов на устройстве с сортировкой и метаданными, общие пользовательские пути и сканирование выбранных папок, локальная расшифровка M3U8/сегментов перед объединением и экспорт в галерею), просмотр во время загрузки и предпросмотр во внешнем плеере.
@@ -181,10 +181,10 @@
 
 | Релиз | Компоненты | Для кого | Ссылка |
 |---|---|---|---|
-| **Полный портативный пакет** | `StarStream.exe` + `N_m3u8DL-RE` + `FFmpeg` + документация | **Рекомендуется пользователям без настроенного окружения**; распаковать и запустить | [StarStream_v3.4.1_Portable.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_v3.4.1_Portable.zip) |
-| **Отдельный десктоп‑файл** | Один исполняемый файл с автоопределением движка | Пользователи с уже установленным `FFmpeg`; запускать в отдельной пустой папке | [StarStream.exe](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream.exe) |
-| **Пакет расширения** | Каталог расширения Manifest V3 | Для работы с десктопом, плавающим сниффингом и пакетной отправкой | [StarStream_Browser_Extension_v3.4.1.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_Browser_Extension_v3.4.1.zip) |
-| **Android APK** | Нативный Kotlin‑пакет с браузером, инструментами и аппаратным микшированием | Мобильный сниффинг, конвертация, просмотр во время загрузки и экспорт в галерею | [StarStream-Android-v3.4.1.apk](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream-Android-v3.4.1.apk) |
+| **Полный портативный пакет** | `StarStream.exe` + `N_m3u8DL-RE` + `FFmpeg` + документация | **Рекомендуется пользователям без настроенного окружения**; распаковать и запустить | [StarStream_v3.4.2_Portable.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_v3.4.2_Portable.zip) |
+| **Отдельный десктоп‑файл** | Один исполняемый файл с автоопределением движка | Пользователи с уже установленным `FFmpeg`; запускать в отдельной пустой папке | [StarStream.exe](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream.exe) |
+| **Пакет расширения** | Каталог расширения Manifest V3 | Для работы с десктопом, плавающим сниффингом и пакетной отправкой | [StarStream_Browser_Extension_v3.4.2.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_Browser_Extension_v3.4.2.zip) |
+| **Android APK** | Нативный Kotlin‑пакет с браузером, инструментами и аппаратным микшированием | Мобильный сниффинг, конвертация, просмотр во время загрузки и экспорт в галерею | [StarStream-Android-v3.4.2.apk](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream-Android-v3.4.2.apk) |
 
 ---
 
@@ -204,7 +204,7 @@
 <a id="extension"></a>
 ## 🧩 Установка расширения
 
-1. Скачайте и распакуйте [StarStream_Browser_Extension_v3.4.1.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.1/StarStream_Browser_Extension_v3.4.1.zip) или используйте каталог [m3u8-sniffer-extension/](m3u8-sniffer-extension/) из репозитория.
+1. Скачайте и распакуйте [StarStream_Browser_Extension_v3.4.2.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.2/StarStream_Browser_Extension_v3.4.2.zip) или используйте каталог [m3u8-sniffer-extension/](m3u8-sniffer-extension/) из репозитория.
 2. Откройте страницу расширений браузера и включите **режим разработчика**.
 3. Нажмите **Загрузить распакованное расширение**, выберите `m3u8-sniffer-extension` и закрепите его на панели инструментов.
 

@@ -12,8 +12,9 @@ data class DownloadTask(
     var title: String,
     var url: String,
     var audioUrl: String = "",
+    var coverUrl: String = "",
     var pageUrl: String = "",
-    var mediaType: String = "video", // m3u8, video, audio, bili_dash, file
+    var mediaType: String = "video", // m3u8, video, audio, bili_dash, image, live_photo, file
     var resolution: String = "",
     var durationSec: Int = 0,
     var subDir: String = "",
@@ -83,6 +84,7 @@ data class SeriesEpisode(
     val mediaType: String = "video",
     val directUrl: String = "",
     val audioUrl: String = "",
+    val coverUrl: String = "",
     val format: String = "",
     var selected: Boolean = true
 )
@@ -148,6 +150,10 @@ object AppConfig {
     var autoFilterM3u8Ads: Boolean
         get() = prefs.getBoolean("auto_filter_m3u8_ads", true)
         set(v) = prefs.edit().putBoolean("auto_filter_m3u8_ads", v).apply()
+
+    var livePhotoProfile: String
+        get() = prefs.getString("live_photo_profile", "auto") ?: "auto"
+        set(v) = prefs.edit().putString("live_photo_profile", v.trim().lowercase().ifBlank { "auto" }).apply()
 
     var starPromptPeriodWeeks: Int
         get() = prefs.getInt("star_prompt_period_weeks", 1).coerceIn(1, 12)

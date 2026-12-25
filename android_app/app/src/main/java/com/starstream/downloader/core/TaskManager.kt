@@ -67,6 +67,7 @@ object TaskManager {
                     title = o.optString("title", "未命名任务"),
                     url = o.optString("url"),
                     audioUrl = o.optString("audioUrl"),
+                    coverUrl = o.optString("coverUrl"),
                     pageUrl = o.optString("pageUrl"),
                     mediaType = o.optString("mediaType", "video"),
                     resolution = o.optString("resolution"),
@@ -295,6 +296,7 @@ object TaskManager {
                 put("title", t.title)
                 put("url", t.url)
                 put("audioUrl", t.audioUrl)
+                put("coverUrl", t.coverUrl)
                 put("pageUrl", t.pageUrl)
                 put("mediaType", t.mediaType)
                 put("resolution", t.resolution)
@@ -364,6 +366,7 @@ object TaskManager {
                     title = o.optString("title", "未命名任务"),
                     url = o.optString("url"),
                     audioUrl = o.optString("audioUrl"),
+                    coverUrl = o.optString("coverUrl"),
                     pageUrl = o.optString("pageUrl"),
                     mediaType = o.optString("mediaType", "video"),
                     resolution = o.optString("resolution"),

@@ -153,6 +153,7 @@ class SeriesAdapter(
         val ep = items[position]
         val durStr = if (ep.durationSec > 0) String.format(" [%02d:%02d]", ep.durationSec / 60, ep.durationSec % 60) else ""
         val typeTag = when (ep.mediaType) {
+            "live_photo" -> "[实况图] "
             "image" -> "[图片] "
             "audio" -> "[音频] "
             "file" -> "[文件] "
