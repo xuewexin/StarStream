@@ -98,11 +98,13 @@
     }
   }
 
-  function renderMarkdownSafely(container, md) {
+  function renderMarkdownSafely(container, md, dupHeading = "") {
     container.textContent = "";
     const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+    const normDup = String(dupHeading || "").trim().toLowerCase();
     let ul = null;
     let table = null;
+    let skippedTopHeading = false;
 
     function closeList() { ul = null; }
     function closeTable() { table = null; }
@@ -116,6 +118,10 @@
       }
       const hm = /^#{1,4}\s+(.*)$/.exec(raw);
       if (hm) {
+        if (!skippedTopHeading && normDup && hm[1].trim().toLowerCase() === normDup) {
+          skippedTopHeading = true;
+          continue;
+        }
         closeList();
         closeTable();
         const h = document.createElement(raw.startsWith("## ") ? "h3" : "h4");
@@ -279,33 +285,49 @@
       });
     }
 
-    if (latest) {
+    function renderSelectedRelease(rel) {
+      if (!rel) return;
+      const rTag = rel.tagName || tag;
+      const rTitle = rel.name || `StarStream Pro ${rTag}`;
       const clTitle = document.getElementById("cl-title");
       const clDate = document.getElementById("cl-date");
       const clBody = document.getElementById("cl-body");
       const clLink = document.getElementById("cl-link");
-      if (clTitle) clTitle.textContent = latest.name || `StarStream Pro ${tag}`;
-      if (clDate) clDate.textContent = formatDate(latest.publishedAt);
-      if (clBody) renderMarkdownSafely(clBody, latest.body || "请前往 GitHub Releases 查看完整更新说明。");
-      if (clLink && latest.htmlUrl) clLink.href = safeUrl(latest.htmlUrl);
+      if (clTitle) clTitle.textContent = rTitle;
+      if (clDate) clDate.textContent = formatDate(rel.publishedAt);
+      if (clBody) {
+        renderMarkdownSafely(clBody, rel.body || "请前往 GitHub Releases 查看完整更新说明。", rTitle);
+        clBody.scrollTop = 0;
+      }
+      if (clLink && rel.htmlUrl) clLink.href = safeUrl(rel.htmlUrl);
+    }
+
+    if (latest) {
+      renderSelectedRelease(latest);
     }
 
     const histEl = document.getElementById("release-history");
     if (histEl && Array.isArray(stats.releases) && stats.releases.length > 0) {
       histEl.textContent = "";
       stats.releases.forEach((rel) => {
-        const a = document.createElement("a");
-        a.className = "release-item";
-        a.href = safeUrl(rel.htmlUrl);
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "release-item";
+        if (latest && rel.tagName === latest.tagName) {
+          btn.classList.add("active");
+        }
         const left = document.createElement("strong");
         left.textContent = rel.tagName;
         const right = document.createElement("span");
         right.textContent = `${Number(rel.downloads || 0).toLocaleString("zh-CN")} 下载`;
-        a.appendChild(left);
-        a.appendChild(right);
-        histEl.appendChild(a);
+        btn.appendChild(left);
+        btn.appendChild(right);
+        btn.addEventListener("click", () => {
+          histEl.querySelectorAll(".release-item").forEach((el) => el.classList.remove("active"));
+          btn.classList.add("active");
+          renderSelectedRelease(rel);
+        });
+        histEl.appendChild(btn);
       });
     }
 

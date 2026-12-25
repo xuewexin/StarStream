@@ -776,22 +776,30 @@ img, video {
   display: grid;
   grid-template-columns: 1.45fr 0.75fr;
   gap: 20px;
-  align-items: start;
+  align-items: stretch;
 }
 .card-surface {
-  padding: 28px;
+  padding: 24px 26px;
   border-radius: var(--radius-md);
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-sm);
 }
+.changelog-main,
+.changelog-side {
+  display: flex;
+  flex-direction: column;
+  height: 540px;
+  overflow: hidden;
+}
 .card-head {
+  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 16px;
-  margin-bottom: 16px;
+  padding-bottom: 14px;
+  margin-bottom: 14px;
   border-bottom: 1px solid var(--border);
 }
 .card-head h2, .card-head h3 {
@@ -807,13 +815,40 @@ img, video {
   white-space: nowrap;
 }
 .notes-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 10px;
   font-size: 14.5px;
   color: var(--ink-secondary);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.notes-body::-webkit-scrollbar,
+.release-list::-webkit-scrollbar {
+  width: 6px;
+}
+.notes-body::-webkit-scrollbar-track,
+.release-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.notes-body::-webkit-scrollbar-thumb,
+.release-list::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+.notes-body::-webkit-scrollbar-thumb:hover,
+.release-list::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
 }
 .notes-body h3, .notes-body h4 {
-  margin: 16px 0 8px;
+  margin: 14px 0 6px;
   color: var(--ink);
   font-size: 15.5px;
+}
+.notes-body > :first-child {
+  margin-top: 0;
 }
 .notes-body ul {
   margin: 6px 0 12px;
@@ -850,7 +885,8 @@ img, video {
   color: var(--ink);
 }
 .card-foot {
-  margin-top: 20px;
+  flex-shrink: 0;
+  margin-top: 14px;
   padding-top: 14px;
   border-top: 1px solid var(--border);
   display: flex;
@@ -866,27 +902,46 @@ img, video {
 }
 
 .release-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 6px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }
 .release-item {
+  width: 100%;
+  border: 1px solid transparent;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 12px;
+  padding: 11px 14px;
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
   font-size: 13px;
-  transition: background-color 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
 }
-a.release-item:hover {
+.release-item:hover {
   background: var(--accent-soft);
+}
+.release-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
 }
 .release-item strong {
   font-family: var(--font-mono);
   color: var(--ink);
+}
+.release-item.active strong {
+  color: var(--accent);
 }
 .release-item span {
   font-family: var(--font-mono);
@@ -896,6 +951,7 @@ a.release-item:hover {
 .release-item.muted {
   color: var(--ink-muted);
   justify-content: center;
+  cursor: default;
 }
 
 /* Final CTA */
@@ -1100,6 +1156,12 @@ a.release-item:hover {
   }
   .changelog-layout, .android-showcase {
     grid-template-columns: 1fr;
+  }
+  .changelog-main {
+    height: 460px;
+  }
+  .changelog-side {
+    height: 300px;
   }
 }
 
