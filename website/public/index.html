@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="StarStream Pro 星流 — 三端协同的开源全协议媒体嗅探、多线程下载与 FFmpeg 无损封装工具。支持 Windows 桌面端、Manifest V3 浏览器扩展与 Android 原生客户端。">
+  <meta name="theme-color" content="#F5F3EE" id="meta-theme-color">
+  <meta property="og:title" content="StarStream Pro 星流 — 优雅、高速、全开源的三端媒体下载工作台">
+  <meta property="og:description" content="桌面客户端 + 浏览器嗅探扩展 + Android 原生移动端。自动从 GitHub 同步最新版本、总下载量与 Star 数。">
+  <meta property="og:image" content="assets/images/hero_banner.png">
+  <meta property="og:type" content="website">
+  <link rel="icon" type="image/png" href="assets/images/starstream_logo.png">
+  <link rel="stylesheet" href="styles.css">
+  <title>StarStream Pro 星流 — 开源三端媒体嗅探与下载器</title>
+</head>
+<body>
+  <div class="bg-orb orb-1" aria-hidden="true"></div>
+  <div class="bg-orb orb-2" aria-hidden="true"></div>
+
+  <!-- Sticky Navigation -->
+  <header class="navbar" id="navbar">
+    <div class="container nav-inner">
+      <a href="#top" class="brand" aria-label="StarStream Pro 首页">
+        <img src="assets/images/starstream_logo.png" alt="StarStream Logo" class="brand-logo" width="32" height="32">
+        <span class="brand-text">
+          <strong>StarStream</strong>
+          <span class="brand-badge" id="nav-version">v3.4.2</span>
+        </span>
+      </a>
+
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#video">宣传片</a>
+        <a href="#features">核心特性</a>
+        <a href="#showcase">实机展示</a>
+        <a href="#download">版本下载</a>
+        <a href="#changelog">更新日志</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button type="button" class="icon-btn" id="theme-toggle" title="切换浅色 / 深色主题" aria-label="切换主题">
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+        </button>
+        <a href="https://github.com/xuewexin/StarStream" target="_blank" rel="noopener noreferrer" class="btn btn-star btn-sm" id="nav-star-btn">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
+          <span>Star</span>
+          <span class="star-count" id="nav-star-count">20</span>
+        </a>
+        <a href="#download" class="btn btn-primary btn-sm nav-dl-btn">立即下载</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero container">
+      <div class="hero-copy reveal">
+        <div class="pill-row">
+          <span class="status-pill">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="live-status-text">实时同步 GitHub Releases · </span>
+            <strong id="hero-latest-tag">v3.4.2</strong>
+          </span>
+          <span class="meta-pill">MIT 开源 · 零广告 · 本地运行</span>
+        </div>
+
+        <h1 class="hero-title">
+          把网页里的光影，<br>
+          <span class="accent-serif">安静地</span> 存到本地。
+        </h1>
+
+        <p class="hero-subtitle">
+          StarStream Pro（星流）是一套<strong>桌面端 + 浏览器扩展 + Android 原生端</strong>一体化开源媒体下载工作台。深度嗅探 HLS / DASH / 实况动态图，内置 FFmpeg 无损混流与弹幕处理，没有弹窗广告，也不拖泥带水。
+        </p>
+
+        <div class="hero-cta">
+          <a href="#download" class="btn btn-primary btn-lg">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span id="hero-cta-label">下载最新版 v3.4.2</span>
+          </a>
+          <a href="https://github.com/xuewexin/StarStream" target="_blank" rel="noopener noreferrer" class="btn btn-star btn-lg">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
+            <span>点个 Star 支持开源</span>
+          </a>
+        </div>
+
+        <!-- Live Stats Strip -->
+        <div class="kpi-strip" aria-label="项目实时数据">
+          <div class="kpi-item">
+            <div class="kpi-value" id="stat-total-downloads">457</div>
+            <div class="kpi-label">全版本累计下载</div>
+          </div>
+          <div class="kpi-divider" aria-hidden="true"></div>
+          <div class="kpi-item">
+            <div class="kpi-value" id="stat-stars">20</div>
+            <div class="kpi-label">GitHub Stars</div>
+          </div>
+          <div class="kpi-divider" aria-hidden="true"></div>
+          <div class="kpi-item">
+            <div class="kpi-value" id="stat-releases">8</div>
+            <div class="kpi-label">已发布版本</div>
+          </div>
+          <div class="kpi-divider" aria-hidden="true"></div>
+          <div class="kpi-item">
+            <div class="kpi-value">3</div>
+            <div class="kpi-label">协同运行终端</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Hero Visual Showcase -->
+      <div class="hero-visual reveal" style="--delay: 0.12s">
+        <div class="cinema-frame" id="video">
+          <div class="cinema-chrome" aria-hidden="true">
+            <span class="chrome-dot"></span>
+            <span class="chrome-dot"></span>
+            <span class="chrome-dot"></span>
+            <span class="chrome-title">StarStream Pro · 官方宣传短片 (00:50 · 1080P)</span>
+          </div>
+          <div class="video-wrap">
+            <video
+              id="promo-video"
+              src="assets/video/promo.mp4"
+              poster="assets/video/promo_poster.jpg"
+              preload="metadata"
+              playsinline
+              controls
+              controlslist="nodownload"
+              aria-label="StarStream Pro 宣传视频"
+            ></video>
+            <button type="button" class="video-play-overlay" id="video-play-btn" aria-label="播放宣传视频">
+              <span class="play-circle">
+                <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              </span>
+              <span class="play-caption">点击观看 50 秒产品短片</span>
+            </button>
+          </div>
+          <div class="cinema-foot">
+            <span>纸感极简界面 · 离线无损封装 · Cloudflare 边缘加速分发</span>
+            <button type="button" class="text-btn" id="video-replay-btn">从头播放</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- GitHub Star Appreciation Banner -->
+    <section class="container reveal">
+      <div class="star-banner">
+        <div class="star-banner-left">
+          <img src="assets/images/starstream_logo.png" alt="StarStream" class="star-banner-logo" width="44" height="44">
+          <div>
+            <h2>如果 StarStream 帮到你，欢迎点一颗 <span class="gold-text">★ Star</span></h2>
+            <p>项目完全开源、零收费、无广告。你的每一个 Star 都是持续适配新格式与维护三端更新的最大动力。</p>
+          </div>
+        </div>
+        <div class="star-banner-actions">
+          <a href="https://github.com/xuewexin/StarStream" target="_blank" rel="noopener noreferrer" class="btn btn-star">
+            前往 GitHub 点 Star
+          </a>
+          <button type="button" class="btn btn-ghost" id="btn-copy-share">复制分享链接</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Three-Platform Core Architecture -->
+    <section class="section container" id="features">
+      <div class="section-head reveal">
+        <span class="eyebrow">ONE ECOSYSTEM · THREE PLATFORMS</span>
+        <h2>三端协同，从嗅探到封装一条链路打通</h2>
+        <p>不再在多个冷门工具间来回倒腾，每个平台都为真实下载场景打磨到位。</p>
+      </div>
+
+      <div class="bento-grid">
+        <article class="bento-card bento-wide reveal">
+          <div class="bento-icon">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          </div>
+          <h3>Windows 桌面客户端</h3>
+          <p>基于 PyQt5 + N_m3u8DL-RE + FFmpeg 打造。支持多线程分块、AES-128 解密、音画分离双轨无损混流 MP4、动态实况图按系统原生封装、任务详情全量编辑与缺失分片补齐。</p>
+          <ul class="chip-list">
+            <li>多线程并发引擎</li>
+            <li>M3U8 广告分片预览剔除</li>
+            <li>弹幕 XML/ASS 抓取合成</li>
+            <li>软件内覆盖式热更新</li>
+          </ul>
+        </article>
+
+        <article class="bento-card reveal" style="--delay: 0.08s">
+          <div class="bento-icon">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><line x1="21.17" y1="8" x2="12" y2="8"/><line x1="3.95" y1="6.06" x2="8.54" y2="14"/><line x1="10.88" y1="21.94" x2="15.46" y2="14"/></svg>
+          </div>
+          <h3>Manifest V3 嗅探扩展</h3>
+          <p>精准捕获 HLS / DASH / MP4 真实播放流，自动继承页面鉴权上下文，内置域名规则与多偏好优先级中心，并与桌面端实时双向同步。</p>
+          <ul class="chip-list">
+            <li>悬浮下载胶囊</li>
+            <li>FFmpeg 实时转码预览</li>
+            <li>全选 / 全不选批量推送</li>
+          </ul>
+        </article>
+
+        <article class="bento-card reveal" style="--delay: 0.12s">
+          <div class="bento-icon">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          </div>
+          <h3>Android 原生客户端</h3>
+          <p>集成 FFmpegKit 与极简无痕嗅探浏览器。独立完成音画合一、动态实况图封装（对齐 vivo OriginOS 单文件实况规范）、全格式扫片、解密合并分片与相册导出。</p>
+          <ul class="chip-list">
+            <li>超级媒体工具箱</li>
+            <li>多系统实况封装</li>
+            <li>边下边看预览</li>
+          </ul>
+        </article>
+
+        <article class="bento-card bento-wide reveal" style="--delay: 0.16s">
+          <div class="bento-icon">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          </div>
+          <h3>自动更新与边缘安全防护</h3>
+          <p>官网结合 <strong>GitHub Releases</strong> 与 <strong>Cloudflare Workers</strong> 实时联动：每次发布新版本后，版本号、更新公告、下载链接与全版本累计下载总数都会自动同步，并通过严格 CSP、HSTS、防点击劫持与白名单重定向保护访问安全。</p>
+          <ul class="chip-list">
+            <li>边缘缓存防限流</li>
+            <li>严格 CSP &amp; HSTS</li>
+            <li>安全下载重定向</li>
+            <li>零追踪统计 Cookie</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <!-- Visual Showcase Gallery -->
+    <section class="section container" id="showcase">
+      <div class="section-head reveal">
+        <span class="eyebrow">SCREENSHOTS &amp; GALLERY</span>
+        <h2>来自仓库实机的多端界面展示</h2>
+        <p>点击任意截图可放大预览细节，全部界面源自 GitHub 仓库官方资源。</p>
+      </div>
+
+      <div class="gallery-hero reveal">
+        <button type="button" class="shot-card shot-banner" data-full="assets/images/hero_banner.png" data-caption="StarStream Pro 全平台视觉总览">
+          <img src="assets/images/hero_banner.png" alt="StarStream Pro 全平台视觉横幅" loading="lazy">
+          <span class="shot-caption">StarStream Pro · 全平台架构总览</span>
+        </button>
+      </div>
+
+      <div class="gallery-grid reveal">
+        <button type="button" class="shot-card" data-full="assets/images/showcase_tile_main.png" data-caption="Windows 桌面主界面：任务列表、并发进度与多主题切换">
+          <img src="assets/images/showcase_tile_main.png" alt="桌面客户端主界面" loading="lazy">
+          <span class="shot-caption">桌面客户端主界面</span>
+        </button>
+        <button type="button" class="shot-card" data-full="assets/images/showcase_tile_extension_popup.png" data-caption="浏览器扩展嗅探弹窗：精准流识别、批量选择与网站偏好">
+          <img src="assets/images/showcase_tile_extension_popup.png" alt="浏览器扩展弹窗" loading="lazy">
+          <span class="shot-caption">浏览器扩展嗅探弹窗</span>
+        </button>
+        <button type="button" class="shot-card" data-full="assets/images/showcase_tile_web_capsule.png" data-caption="网页播放器智能悬浮胶囊：一键抓取与快速推送">
+          <img src="assets/images/showcase_tile_web_capsule.png" alt="网页悬浮胶囊" loading="lazy">
+          <span class="shot-caption">网页悬浮下载胶囊</span>
+        </button>
+        <button type="button" class="shot-card" data-full="assets/images/showcase_tile_ffmpeg.png" data-caption="FFmpeg 无损工具箱：格式转换、剪辑提取与音频混流">
+          <img src="assets/images/showcase_tile_ffmpeg.png" alt="FFmpeg 工具箱" loading="lazy">
+          <span class="shot-caption">FFmpeg 多媒体工具箱</span>
+        </button>
+        <button type="button" class="shot-card" data-full="assets/images/showcase_tile_scheduler.png" data-caption="批量任务调度与断点续传队列">
+          <img src="assets/images/showcase_tile_scheduler.png" alt="批量调度中心" loading="lazy">
+          <span class="shot-caption">批量任务与调度</span>
+        </button>
+        <button type="button" class="shot-card" data-full="assets/images/showcase_tile_settings.png" data-caption="深度设置中心：代理池、内核偏好、更新检查与主题定制">
+          <img src="assets/images/showcase_tile_settings.png" alt="设置中心" loading="lazy">
+          <span class="shot-caption">设置中心与主题</span>
+        </button>
+      </div>
+
+      <div class="android-showcase reveal">
+        <div class="android-copy">
+          <span class="eyebrow">ANDROID NATIVE</span>
+          <h3>手机上一样顺手、清爽、功能完整</h3>
+          <p>原生 Kotlin 编写，内置无痕嗅探浏览器、边下边看代理、27 种格式全机扫片与多系统原生动态实况图封装（含 vivo OriginOS、OPPO ColorOS、小米 HyperOS、华为 HarmonyOS、三星 One UI 等）。</p>
+        </div>
+        <div class="phone-row">
+          <button type="button" class="phone-card" data-full="assets/images/showcase_android_downloads.jpg" data-caption="Android 下载列表与实时搜索">
+            <img src="assets/images/showcase_android_downloads.jpg" alt="Android 下载列表" loading="lazy">
+          </button>
+          <button type="button" class="phone-card" data-full="assets/images/showcase_android_browser.jpg" data-caption="Android 内置无痕嗅探浏览器">
+            <img src="assets/images/showcase_android_browser.jpg" alt="Android 内置浏览器" loading="lazy">
+          </button>
+          <button type="button" class="phone-card" data-full="assets/images/showcase_android_player.jpg" data-caption="Android 边下边看播放器">
+            <img src="assets/images/showcase_android_player.jpg" alt="Android 内置播放器" loading="lazy">
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Download Section (Auto-Updated) -->
+    <section class="section container" id="download">
+      <div class="section-head reveal">
+        <span class="eyebrow">AUTO-UPDATED RELEASES</span>
+        <h2>选择你的平台，即刻下载 <span id="dl-section-tag">v3.4.2</span></h2>
+        <p id="dl-meta-line">所有下载直连 GitHub 官方 Release · 累计下载总数实时统计：<strong id="dl-total-inline">457</strong> 次</p>
+      </div>
+
+      <div class="download-grid reveal" id="download-cards">
+        <article class="dl-card featured" data-kind="portable">
+          <div class="dl-top">
+            <span class="dl-badge">推荐 · 开箱即用</span>
+            <span class="dl-count" data-role="count">实时统计中</span>
+          </div>
+          <h3>Windows 桌面便携包</h3>
+          <p>完整打包主程序，解压即用，无需配置运行环境。</p>
+          <div class="dl-meta">
+            <span data-role="filename">StarStream_v3.4.2_Portable.zip</span>
+            <span data-role="size">约 127 MB</span>
+          </div>
+          <a href="https://github.com/xuewexin/StarStream/releases/latest" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-block" data-role="link">下载便携包</a>
+        </article>
+
+        <article class="dl-card" data-kind="exe">
+          <div class="dl-top">
+            <span class="dl-badge neutral">单文件</span>
+            <span class="dl-count" data-role="count">实时统计中</span>
+          </div>
+          <h3>Windows 独立主程序</h3>
+          <p>单文件 <code>StarStream.exe</code>，推荐置于独立文件夹运行。</p>
+          <div class="dl-meta">
+            <span data-role="filename">StarStream.exe</span>
+            <span data-role="size">约 127 MB</span>
+          </div>
+          <a href="https://github.com/xuewexin/StarStream/releases/latest" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-block" data-role="link">下载 EXE</a>
+        </article>
+
+        <article class="dl-card" data-kind="apk">
+          <div class="dl-top">
+            <span class="dl-badge neutral">Android 7.0+</span>
+            <span class="dl-count" data-role="count">实时统计中</span>
+          </div>
+          <h3>Android 手机客户端</h3>
+          <p>含无痕嗅探浏览器、工具箱与多系统动态实况图封装。</p>
+          <div class="dl-meta">
+            <span data-role="filename">StarStream-Android-v3.4.2.apk</span>
+            <span data-role="size">约 85 MB</span>
+          </div>
+          <a href="https://github.com/xuewexin/StarStream/releases/latest" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-block" data-role="link">下载 APK</a>
+        </article>
+
+        <article class="dl-card" data-kind="extension">
+          <div class="dl-top">
+            <span class="dl-badge neutral">Manifest V3</span>
+            <span class="dl-count" data-role="count">实时统计中</span>
+          </div>
+          <h3>浏览器嗅探扩展</h3>
+          <p>开启浏览器开发者模式后解压加载，配合桌面端使用。</p>
+          <div class="dl-meta">
+            <span data-role="filename">StarStream_Browser_Extension_v3.4.2.zip</span>
+            <span data-role="size">约 305 KB</span>
+          </div>
+          <a href="https://github.com/xuewexin/StarStream/releases/latest" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-block" data-role="link">下载扩展包</a>
+        </article>
+      </div>
+    </section>
+
+    <!-- Auto-Updated Changelog & Version History -->
+    <section class="section container" id="changelog">
+      <div class="changelog-layout reveal">
+        <div class="changelog-main card-surface">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">RELEASE NOTES</span>
+              <h2 id="cl-title">StarStream Pro v3.4.2</h2>
+            </div>
+            <span class="date-tag" id="cl-date">2026-12-25</span>
+          </div>
+          <div class="notes-body" id="cl-body">
+            <p>正在同步最新 GitHub Release 更新说明…</p>
+          </div>
+          <div class="card-foot">
+            <a id="cl-link" href="https://github.com/xuewexin/StarStream/releases" target="_blank" rel="noopener noreferrer" class="text-btn">在 GitHub 查看完整发布页 →</a>
+            <span class="sync-note" id="sync-note">数据源：GitHub API</span>
+          </div>
+        </div>
+
+        <aside class="changelog-side card-surface">
+          <div class="card-head">
+            <h3>历史版本与下载分布</h3>
+          </div>
+          <div class="release-list" id="release-history">
+            <div class="release-item muted">正在加载版本历史…</div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Final Star & Support Callout -->
+    <section class="section container reveal">
+      <div class="final-cta">
+        <h2>开源不易，一起把星流做得更好</h2>
+        <p>欢迎前往 GitHub 点 Star、提交建议或参与代码贡献；也可以请作者喝杯咖啡。</p>
+        <div class="hero-cta center">
+          <a href="https://github.com/xuewexin/StarStream" target="_blank" rel="noopener noreferrer" class="btn btn-star btn-lg">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
+            <span>Star on GitHub</span>
+          </a>
+          <button type="button" class="btn btn-outline btn-lg" id="btn-open-donate">赞赏支持作者</button>
+          <a href="https://github.com/xuewexin/StarStream/issues" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-lg">反馈问题</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/images/starstream_logo.png" alt="StarStream" width="24" height="24">
+        <span><strong>StarStream Pro</strong> · 开源免费 · MIT License</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/xuewexin/StarStream" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+        <a href="https://github.com/xuewexin/StarStream/releases" target="_blank" rel="noopener noreferrer">全部版本</a>
+        <a href="https://github.com/xuewexin/StarStream/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      </div>
+      <p class="footer-note">Powered by GitHub Releases &amp; Cloudflare Edge · 仅用于学习与合法个人备份用途</p>
+    </div>
+  </footer>
+
+  <!-- Screenshot Lightbox Modal -->
+  <div class="modal" id="lightbox" role="dialog" aria-modal="true" aria-label="截图预览" hidden>
+    <div class="modal-backdrop" data-close="lightbox"></div>
+    <div class="modal-content lightbox-box">
+      <button type="button" class="modal-close" data-close="lightbox" aria-label="关闭">×</button>
+      <img id="lightbox-img" src="" alt="预览截图">
+      <p id="lightbox-caption"></p>
+    </div>
+  </div>
+
+  <!-- Donate Modal -->
+  <div class="modal" id="donate-modal" role="dialog" aria-modal="true" aria-label="赞赏支持作者" hidden>
+    <div class="modal-backdrop" data-close="donate-modal"></div>
+    <div class="modal-content donate-box">
+      <button type="button" class="modal-close" data-close="donate-modal" aria-label="关闭">×</button>
+      <h3>感谢你的支持 ☕</h3>
+      <p class="donate-sub">软件全部功能永久免费开源。若觉得好用，一颗 <strong>GitHub Star</strong> 同样是最好的鼓励！</p>
+      <div class="qr-grid">
+        <figure>
+          <img src="assets/images/donate_wechat.jpg" alt="微信赞赏码" loading="lazy">
+          <figcaption>微信赞赏</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/images/donate_alipay.jpg" alt="支付宝赞赏码" loading="lazy">
+          <figcaption>支付宝赞赏</figcaption>
+        </figure>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
