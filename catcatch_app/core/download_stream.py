@@ -616,6 +616,73 @@ def analyze_m3u8_segments(m3u8_url: str, headers: dict = None, proxy: str = "", 
         return {"success": False, "error": str(e)}
 
 
+def write_filtered_m3u8(ana: dict, excluded_indices: set, out_path: str) -> tuple:
+    """
+    将 analyze_m3u8_segments 解析结果剔除广告/指定分片后，写出带完整绝对地址与精确加密 IV 的本地 VOD m3u8，
+    使 N_m3u8DL-RE.exe 可以全速原生并发下载去广告后的播放列表（避免退回低速纯 Python 引擎）。
+    返回: (ok: bool, kept_count: int, skipped_count: int)
+    """
+    import math
+    segs = list((ana or {}).get("segments") or [])
+    if not segs:
+        return False, 0, 0
+    excl = {int(x) for x in (excluded_indices or ()) if int(x) > 0}
+    kept = [s for s in segs if int(s.get("index") or 0) not in excl]
+    if not kept:
+        return False, 0, len(segs)
+
+    max_dur = max([float(s.get("duration") or 0.0) for s in kept] + [1.0])
+    target_dur = max(1, int(math.ceil(max_dur)))
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        f"#EXT-X-TARGETDURATION:{target_dur}",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+    ]
+    map_url = (ana.get("map_url") or "").strip()
+    if map_url:
+        lines.append(f'#EXT-X-MAP:URI="{map_url}"')
+
+    prev_grp = None
+    prev_seq = None
+    prev_key_tag = None
+    for s in kept:
+        cur_grp = s.get("group")
+        if prev_grp is not None and cur_grp != prev_grp:
+            lines.append("#EXT-X-DISCONTINUITY")
+        cur_seq = int(s.get("seq") or 0)
+        k_method = (s.get("key_method") or "").strip().upper()
+        k_url = (s.get("key_url") or "").strip()
+        k_iv = (s.get("key_iv") or "").strip()
+        if not k_method or k_method == "NONE" or not k_url:
+            key_tag = "#EXT-X-KEY:METHOD=NONE"
+            if prev_key_tag and prev_key_tag != key_tag:
+                lines.append(key_tag)
+                prev_key_tag = key_tag
+        else:
+            # 无显式 IV 时，由于过滤了广告片且 #EXT-X-MEDIA-SEQUENCE 重置为 0，逐片写入原始 seq IV 确保 AES-128 解密 100% 精确
+            iv_attr = f",IV={k_iv}" if k_iv else f",IV=0x{cur_seq:032x}"
+            key_tag = f'#EXT-X-KEY:METHOD={k_method},URI="{k_url}"{iv_attr}'
+            if key_tag != prev_key_tag:
+                lines.append(key_tag)
+                prev_key_tag = key_tag
+        dur = float(s.get("duration") or 0.0)
+        lines.append(f"#EXTINF:{dur:.3f},")
+        lines.append(str(s.get("url") or "").strip())
+        prev_grp = cur_grp
+        prev_seq = cur_seq
+
+    lines.append("#EXT-X-ENDLIST")
+    try:
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return True, len(kept), len(segs) - len(kept)
+    except Exception:
+        return False, 0, 0
+
+
 def reexport_completed_task(task_data: dict, new_target_format: str = "", keep_source: bool = True, exclusions_changed: bool = False) -> dict:
     """
     对已完成任务在修改格式或删减广告片段后，重新导出一份新文件：
@@ -1074,19 +1141,27 @@ class StreamDownloadTask:
                 else:
                     config.set("v3_cli_path", found_exe)
 
-        # 若指定了分片区间、剔除分片、或启用 M3U8 广告切片自动识别，优先采用内置原生流媒体引擎（支持逐片解密、去广告与时间轴修复）
+        # 仅在仅分片模式/禁止合并/显式强制内置引擎时跳过 CLI；
+        # 去广告与手动删片/区间下载优先生成干净本地 filtered.m3u8 交给 N_m3u8DL-RE 全速并发下载！
         has_exclusions = bool(self.task_data.get("excluded_segments"))
         has_seg_range = bool(self.task_data.get("segment_start") or self.task_data.get("segment_end"))
         if used_cli and (
             bool(self.task_data.get("segments_only"))
             or (self.task_data.get("auto_merge") is False)
-            or has_exclusions
             or has_seg_range
             or bool(self.task_data.get("force_internal_engine"))
         ):
             used_cli = ""
 
-        if used_cli and ".m3u8" in (self.task_data.get("url") or "").lower() and is_ad_filter_enabled(self.task_data):
+        self._filtered_m3u8_path = ""
+        url_lower = (self.task_data.get("url") or "").lower()
+        need_m3u8_filter = (
+            used_cli
+            and "RE" in os.path.basename(used_cli).upper()
+            and ".m3u8" in url_lower
+            and (has_exclusions or is_ad_filter_enabled(self.task_data))
+        )
+        if need_m3u8_filter:
             try:
                 pre_ana = analyze_m3u8_segments(
                     self.task_data.get("url"),
@@ -1094,12 +1169,30 @@ class StreamDownloadTask:
                     proxy=self.task_data.get("proxy", ""),
                     task_data=self.task_data,
                 )
-                if pre_ana.get("success") and pre_ana.get("ad_count", 0) > 0:
-                    if self.on_log:
-                        self.on_log(f"[智能去广告] 检测到 {pre_ana['ad_count']} 个疑似插播广告片段 ({pre_ana.get('ad_duration', 0):.1f}s)，自动切换内置引擎剥离广告后合成...")
-                    used_cli = ""
+                if pre_ana.get("success"):
+                    excl_set = {int(x) for x in (self.task_data.get("excluded_segments") or []) if int(x) > 0}
+                    if is_ad_filter_enabled(self.task_data):
+                        excl_set |= {int(x) for x in (pre_ana.get("ad_indices") or []) if int(x) > 0}
+                    if excl_set:
+                        save_name_tmp = re.sub(r'[\\/*?:"<>|]', '_', (self.task_data.get("save_name") or "video")).strip()
+                        tmp_dir_pre = resolve_video_segment_folder(
+                            url=self.task_data.get("url"),
+                            title=save_name_tmp,
+                            temp_root=get_temp_segments_dir(),
+                            explicit_folder=(self.task_data.get("target_folder") or "").strip(),
+                        )
+                        filt_path = os.path.join(tmp_dir_pre, "filtered.m3u8")
+                        ok_f, kept_cnt, skip_cnt = write_filtered_m3u8(pre_ana, excl_set, filt_path)
+                        if ok_f and kept_cnt > 0 and skip_cnt > 0:
+                            self._filtered_m3u8_path = filt_path
+                            if self.on_log:
+                                self.on_log(
+                                    f"[极速去广告] 识别并过滤 {skip_cnt} 个广告/排除分片（保留 {kept_cnt} 片），继续由 N_m3u8DL-RE 全速并发下载..."
+                                )
             except Exception:
                 pass
+        elif used_cli and has_exclusions:
+            used_cli = ""
 
         if used_cli:
             self._run_cli(used_cli)
@@ -1194,7 +1287,8 @@ class StreamDownloadTask:
                             self.on_log(f"[代理降级提示] 未发现其它活跃代理，尝试直连拉取...")
                         proxy = ""
 
-        cmd = [cli_path, url]
+        cli_input = self._filtered_m3u8_path if (is_re and getattr(self, "_filtered_m3u8_path", "") and os.path.isfile(self._filtered_m3u8_path)) else url
+        cmd = [cli_path, cli_input]
 
         # 关联 ffmpeg 与准备同一视频统一的分片临时目录
         ffmpeg_exe = get_ffmpeg_path()
@@ -1225,8 +1319,8 @@ class StreamDownloadTask:
             # 必须始终强制传递 --auto-select，彻底防止非控制台环境下因交互提示而崩溃
             cmd.append("--auto-select")
             cmd.append("--no-ansi-color")
-            # 关键：将主 M3U8 的 URL 鉴权/Token 参数自动拼接到每个分片中；若分片本身已有独立签名导致 403，自愈重试时跳过此参数
-            if not self._skip_append_params:
+            # 关键：仅当直接拉取远程 M3U8 时附加 --append-url-params；本地 filtered.m3u8 内已是完整分片地址，不再重复附加
+            if not self._skip_append_params and cli_input == url:
                 cmd.append("--append-url-params")
             retry_cnt = "10" if self._rate_limit_retried else "3"
             req_timeout = "15" if self._rate_limit_retried else "10"
@@ -1248,23 +1342,14 @@ class StreamDownloadTask:
                 tc_int = min(tc_int, 2)
                 if self.on_log:
                     self.on_log(f"[防限流调优] 已将并发线程降为 {tc_int} 并延长重试次数至 {retry_cnt} 次，避免触发 CDN 429 频率封锁")
-            elif proxy and tc_int > 8:
-                tc_int = 8
+            elif proxy and tc_int > 16:
+                tc_int = 16
                 if self.on_log:
-                    self.on_log(f"[并发调优] 代理链路下将并发收敛至 {tc_int} 线程，避免代理拥塞导致 2-3MB/s 限速及影响其他软件网速")
-            elif self._throttle_break_count >= 2 and getattr(self, "_last_had_429", False) and tc_int > 8:
-                tc_int = 8
+                    self.on_log(f"[并发调优] 代理链路下将并发收敛至 {tc_int} 线程，避免代理拥塞导致限速及影响其他软件网速")
+            elif self._throttle_break_count >= 2 and getattr(self, "_last_had_429", False) and tc_int > 16:
+                tc_int = 16
                 if self.on_log:
                     self.on_log(f"[并发调优] 检测到频繁 429 流控限制，自适应调整并发线程为 {tc_int} 以规避 CDN 频次封锁")
-            else:
-                try:
-                    max_conc = max(1, int(config.get("max_concurrent_tasks", 3) or 3))
-                    if max_conc >= 2 and tc_int > 16:
-                        tc_int = max(8, 24 // max_conc)
-                        if self.on_log:
-                            self.on_log(f"[多任务均衡] 当前并发上限 {max_conc} 任务，单任务线程均衡为 {tc_int} 以防抢占网卡/其他软件带宽")
-                except Exception:
-                    pass
             cmd.extend(["--thread-count", str(tc_int)])
 
             # 全局下载限速 (KB/s) 支持：按并发上限均分给 N_m3u8DL-RE，避免占满宽带影响其他软件
@@ -1747,7 +1832,8 @@ class StreamDownloadTask:
                 return self._run_cli(cli_path)
 
             if throttle_break_triggered and not self._is_cancelled:
-                # 刷新凭证、源站 Cookie 与 Token
+                # 刷新凭证、源站 Cookie 与 Token（清理旧 filtered.m3u8 避免沿用过期签名）
+                self._filtered_m3u8_path = ""
                 refresh_task_credentials(self.task_data, proxy=proxy, on_log=self.on_log)
                 time.sleep(0.3)
                 if self.on_log:
@@ -2582,9 +2668,9 @@ class StreamDownloadTask:
             from concurrent.futures import ThreadPoolExecutor
             threads = int(self.task_data.get("thread_count") or config.get("max_threads_per_task", 8) or 8)
             if proxy:
-                threads = min(max(threads, 2), 8)
+                threads = min(max(threads, 2), 16)
             else:
-                threads = min(max(threads, 4), 24)
+                threads = min(max(threads, 4), 64)
             if rate_limited:
                 threads = min(threads, 3)
                 if self.on_log:
