@@ -3749,7 +3749,11 @@
 
     document.getElementById('btnSegCancel')?.addEventListener('click', () => {
       segDownloadAborted = true;
-      chrome.runtime.sendMessage({ action: 'CANCEL_SEGMENT_JOB' }, () => { void chrome.runtime.lastError; });
+      chrome.runtime.sendMessage({
+        action: 'CANCEL_SEGMENT_JOB',
+        playlistUrl: currentSegPlaylistUrl || (currentSegItem && currentSegItem.url) || '',
+        itemUrl: (currentSegItem && currentSegItem.url) || ''
+      }, () => { void chrome.runtime.lastError; });
     });
     document.getElementById('btnCloseSegPreview')?.addEventListener('click', stopSingleSegmentPreview);
 
@@ -3854,7 +3858,17 @@
 
     chrome.runtime.onMessage.addListener((msg) => {
       if (msg && msg.action === 'SEGMENT_JOB_UPDATE' && msg.state) {
-        applySegmentJobStateToUI(msg.state);
+        const st = msg.state;
+        const curPl = currentSegPlaylistUrl || (currentSegItem && currentSegItem.url) || '';
+        const curIt = (currentSegItem && currentSegItem.url) || '';
+        if (!curPl && !curIt) return;
+        const sameJob = (
+          (st.playlistUrl && (st.playlistUrl === curPl || st.playlistUrl === curIt)) ||
+          (st.itemUrl && (st.itemUrl === curPl || st.itemUrl === curIt))
+        );
+        if (sameJob) {
+          applySegmentJobStateToUI(st);
+        }
       }
     });
   }
@@ -3941,6 +3955,9 @@
     currentSegExcludedSet = new Set();
     currentSegSuspectedAds = new Set();
     segDownloadAborted = false;
+    segDownloading = false;
+    const btnBrowserMerge = document.getElementById('btnSegBrowserMerge');
+    if (btnBrowserMerge) btnBrowserMerge.disabled = false;
     document.getElementById('segAdTipBar')?.classList.add('hidden');
     stopSingleSegmentPreview();
 
@@ -3968,10 +3985,18 @@
       }
     });
 
-    chrome.runtime.sendMessage({ action: 'GET_SEGMENT_JOB_STATE' }, (resp) => {
-      if (!chrome.runtime.lastError && resp && resp.state) {
+    chrome.runtime.sendMessage({
+      action: 'GET_SEGMENT_JOB_STATE',
+      playlistUrl: item.url,
+      itemUrl: item.url
+    }, (resp) => {
+      if (!chrome.runtime.lastError && resp && resp.state && currentSegItem === item) {
         const st = resp.state;
-        if (st.running || (st.playlistUrl && st.playlistUrl === item.url && st.statusText)) {
+        const matchesThis = (
+          (st.playlistUrl && (st.playlistUrl === item.url || st.playlistUrl === currentSegPlaylistUrl)) ||
+          (st.itemUrl && st.itemUrl === item.url)
+        );
+        if (matchesThis && (st.running || st.statusText)) {
           applySegmentJobStateToUI(st);
         }
       }
@@ -4589,11 +4614,12 @@
       : (mergeScope === 'current_only' && !segmentsOnly ? `${baseTitle}_seg${sIdx}-${eIdx}` : baseTitle);
     const keepSegments = segmentsOnly || !!document.getElementById('segKeepSegments').checked;
     const targetFolder = (document.getElementById('segTargetFolderSelect')?.value || '').trim();
-    const sessionId = 'ext_' + Date.now();
+    const sessionId = 'ext_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
 
     chrome.runtime.sendMessage({
       action: 'START_SEGMENT_JOB',
       data: {
+        jobKey: currentSegPlaylistUrl || currentSegItem.url,
         sessionId,
         targetFolder,
         totalPlaylistCount: currentSegList.length,

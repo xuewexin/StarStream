@@ -5,6 +5,33 @@
 
 ---
 
+## [v3.4.4] - 2026-12-28
+
+**主题：修复 PC 下载降速失败与手动分片时长偏差、浏览器多网站分片并发互不占用、后台多进程治理与启动窗口防抖、视频解析引擎升级**
+
+- **PC 端下载稳定性与限速自愈修复**：
+  - 修复 `download_stream.py` 中 `429` 限流检测因缩进错位失效的 Bug，确保频控退避与并发收敛正常生效；
+  - 完善 `write_filtered_m3u8()` 去广告清单生成，完整保留 `#EXT-X-BYTERANGE`、`#EXT-X-MAP BYTERANGE` 及原播放列表查询鉴权参数；
+  - 优化 `N_m3u8DL-RE` 重试参数（默认 `--download-retry-count 8`、`--http-request-timeout 15`），收紧主动打破限速阈值，避免正常网速波动时误杀重启并增加 `_cli_retry_depth` 与 `_proc_lock` 并发安全保护；
+  - 修复 `download_file.py` 在 `Range` 续传遇 HTTP `200` 时误用 `ab` 追加导致分块损坏的问题，增加 HTTP `429 Retry-After` 退避并串行化多线程凭证刷新。
+- **手动区间分片下载时长精确修复**：
+  - 修复 `_run_internal_python()` 原先“先删广告再按区间切片”导致的编号偏移与时长不一致，改为先按原始 1-based 编号截取区间（如 `1-500`、`501-1000`）再执行排除过滤；
+  - 修复 `_inspect_tmp_m3u8_and_segments()` 与 `server.py` 中 `#EXT-X-DISCONTINUITY` 分组映射错位问题，持久化 `disc_groups` 至 `seg_meta.json` 并在 `with_existing`/`current_only` 模式下均精准分组、排除 `init*` 头；
+  - `ffmpeg_engine.py` 优先使用 `-bsf:a aac_adtstoasc` 保障 `.ts -> .mp4` concat 音画时间戳完整。
+- **浏览器扩展多网站分片并发隔离**：
+  - 将单一全局 `activeSegJob` 改造为 `activeSegJobs` Map（最多 4 站点并发），并为每个下载任务分配独立 DNR 规则 ID（`20100~20199`）与 `requestDomains` 作用域，彻底解决 A 网站分片下载占用或覆盖 B 网站请求头与弹窗进度的问题；
+  - 弹窗进度监听与取消指令改为按 `playlistUrl`/`itemUrl` 精确匹配隔离。
+- **后台进程治理与退出清理**：
+  - `smart_fetch()` 中 `curl.exe` 兜底受 `BoundedSemaphore(4)` 限制并发并跳过常规 404/410/空 403；
+  - 提升 Native Messaging Host 转发超时至 `6.0s` 并支持 `localhost` 兜底，扩展推送超时不再盲目重复拉起进程；
+  - `TaskManager` 新增 `stop_all()` 并在主窗口退出时安全清理所有下载子进程与增强线程。
+- **PC 端启动窗口防抖修复**：
+  - 在主窗口 `show()` 前同步填充已缓存状态栏文本、设置最小尺寸 `960x600`、按屏幕可用区域完成自适应工具栏/分栏布局与居中，并移除 `_restore_hscroll_pos()` 中的 `QApplication.processEvents()`，彻底消除启动时“先窄后突然弹开”的现象。
+- **多端视频解析引擎增强**：
+  - 同步包含 PC 端 (`video_parser.py` / `video_parser_dialog.py`) 与 Android 端 (`VideoParser.kt`) 的解析能力优化；扩展 B站 `playurl` 补充 `try_look=1` 及屏蔽 `data.bilibili.com/log` 噪音上报。
+
+---
+
 ## [v3.4.3] - 2026-12-25
 
 **主题：桌面端下载速度稳定性与带宽保护、主界面横向滚动条与列宽/位置记忆、Android 自定义壁纸与主题配色统一、宣传官网手机端深度适配、升级后自动弹出 Star 引导弹窗**

@@ -357,7 +357,7 @@ def parse_video_url(url: str, proxy: str = "", extra_headers: dict = None) -> di
         res = _parse_tiktok(target_url, session)
 
     # 2. 哔哩哔哩 Bilibili 解析 (支持分P / 合集 / 番剧 / 音频歌单)
-    elif "bilibili.com" in domain or "b23.tv" in domain:
+    elif "bilibili.com" in domain or "b23.tv" in domain or "bili2233.cn" in domain:
         res = _parse_bilibili(target_url, session)
 
     # 3. 快手 Kuaishou 解析
@@ -389,7 +389,7 @@ def _extract_json_object(text, marker):
     depth = 0
     in_str = False
     esc = False
-    for i in range(brace, min(len(text), brace + 400000)):
+    for i in range(brace, min(len(text), brace + 2500000)):
         ch = text[i]
         if esc:
             esc = False
@@ -1135,6 +1135,7 @@ def _parse_douyin(url, session):
             or re.search(r'(?:item_ids|modal_id|aweme_id)=(\d+)', final_url)
             or re.search(r'/(?:video|note|slides)/(\d+)', url)
             or re.search(r'(?:item_ids|modal_id|aweme_id)=(\d+)', url)
+            or re.search(r'"aweme_?[iI]d"\s*:\s*"(\d+)"', resp.text or "")
         )
         vid_hint = m_vid.group(1) if m_vid else ""
         html = resp.text
@@ -1273,6 +1274,7 @@ def _parse_douyin(url, session):
         # 引擎 3: 尝试调用本地 yt-dlp 解析引擎
         try:
             import yt_dlp
+            ydl_proxy = session.proxies.get("https") or session.proxies.get("http") or ""
             ydl_opts = {
                 'quiet': True,
                 'no_warnings': True,
@@ -1280,6 +1282,8 @@ def _parse_douyin(url, session):
                 'extract_flat': False,
                 'socket_timeout': 6
             }
+            if ydl_proxy:
+                ydl_opts['proxy'] = ydl_proxy
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(final_url, download=False)
                 picked_u, picked_hdrs, picked_res = _pick_clean_ytdlp_url(info)
@@ -1318,101 +1322,266 @@ def _parse_douyin(url, session):
         }
 
 
-def _fetch_bili_playurl(session, bvid, cid, headers_bili, is_pgc=False, ep_id=0):
-    """获取 B站 指定 bvid+cid (或番剧 ep_id+cid) 的最高画质视频与独立音频流"""
-    # 1. 优先请求 DASH 格式 (fnval=4048，覆盖全编码/高帧率/高码率)，获取最高画质视频流与独立音频流
-    if is_pgc and ep_id:
-        dash_api = f"https://api.bilibili.com/pgc/player/web/playurl?ep_id={ep_id}&cid={cid}&qn=80&fnval=4048&fourk=1"
-    else:
-        dash_api = f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=80&fnval=4048&fnver=0&fourk=1"
+_BILI_DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+_BILI_WBI_MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+    33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+    61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+    36, 20, 34, 44, 52,
+]
+_bili_wbi_cache = {"mixin_key": "", "ts": 0.0}
 
+
+def _merge_cookie_strings(*parts) -> str:
+    jar = {}
+    for raw in parts:
+        if not raw or not isinstance(raw, str):
+            continue
+        for seg in raw.split(";"):
+            if "=" not in seg:
+                continue
+            k, v = seg.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k and v:
+                jar[k] = v
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+
+def _prepare_bili_headers(session, base_headers: dict = None) -> dict:
+    """构建 B站 桌面端请求头：同步浏览器登录 Cookie 并自动通过 SPI 接口种入 buvid3/buvid4 防止 412 / -352"""
+    hdrs = {
+        "Referer": "https://www.bilibili.com/",
+        "User-Agent": _BILI_DESKTOP_UA,
+    }
+    sess_cookie = "; ".join(f"{c.name}={c.value}" for c in getattr(session, "cookies", []) if getattr(c, "name", "") and getattr(c, "value", ""))
+    cred_cookie = ""
     try:
-        dash_resp = session.get(dash_api, headers=headers_bili, timeout=8).json()
-        if dash_resp.get("code") == 0:
-            raw_data = dash_resp.get("result") if is_pgc else dash_resp.get("data")
-            dash_data = (raw_data or {}).get("dash", {})
-            videos = dash_data.get("video", [])
-            audios = dash_data.get("audio", [])
-            if videos:
-                def _rank_bili_urls(item_obj):
-                    cands = []
-                    for k in ("baseUrl", "base_url"):
-                        v = item_obj.get(k)
-                        if isinstance(v, str) and v.strip() and v.strip() not in cands:
-                            cands.append(v.strip())
-                    for k in ("backupUrl", "backup_url"):
-                        arr = item_obj.get(k)
-                        if isinstance(arr, list):
-                            for v in arr:
-                                if isinstance(v, str) and v.strip() and v.strip() not in cands:
-                                    cands.append(v.strip())
-                    def _tier(u_s):
-                        low = u_s.lower()
-                        is_pcdn = ("mcdn" in low or "mountaintoys.cn" in low or "szbdyd.com" in low or re.search(r":\d{4,5}/", low) is not None)
-                        is_upos = ("upos-" in low or "bilivideo.com" in low) and not is_pcdn
-                        return (0 if is_upos else (2 if is_pcdn else 1))
-                    cands.sort(key=_tier)
-                    return cands
-
-                def _bili_v_score(v_obj):
-                    qid = int(v_obj.get("id") or 0)
-                    cid_num = int(v_obj.get("codecid") or 0)
-                    # 同清晰度优先 H.264 (codecid=7) 兼容播放器与硬件解码
-                    c_rank = 2 if cid_num == 7 else (1 if cid_num == 12 else 0)
-                    return (qid, c_rank, int(v_obj.get("bandwidth") or 0))
-
-                best_video = max(videos, key=_bili_v_score)
-                v_cands = _rank_bili_urls(best_video)
-                v_url = v_cands[0] if v_cands else ""
-                a_url = ""
-                a_cands = []
-                if audios:
-                    best_audio = max(audios, key=lambda a: a.get("id", 0))
-                    a_cands = _rank_bili_urls(best_audio)
-                    a_url = a_cands[0] if a_cands else ""
-
-                q_id = best_video.get("id", 80)
-                q_name = "1080P" if q_id >= 80 else ("720P" if q_id >= 64 else "480P")
-                if q_id >= 120:
-                    q_name = "4K"
-                elif q_id == 116:
-                    q_name = "1080P60"
-                elif q_id == 112:
-                    q_name = "1080P+"
-
-                return {
-                    "success": True,
-                    "url": v_url,
-                    "audio_url": a_url,
-                    "video_url_list": v_cands,
-                    "audio_url_list": a_cands,
-                    "media_type": "bili_dash" if a_url else "video",
-                    "resolution": q_name,
-                }
+        from catcatch_app.core.server import get_cached_browser_credentials
+        for _bdom in ("www.bilibili.com", "bilibili.com", "api.bilibili.com"):
+            _bcred = get_cached_browser_credentials(_bdom)
+            if _bcred and _bcred.get("cookie"):
+                cred_cookie = _bcred["cookie"]
+                break
     except Exception:
         pass
+    merged = _merge_cookie_strings(
+        (base_headers or {}).get("Cookie", ""),
+        getattr(session, "headers", {}).get("Cookie", ""),
+        sess_cookie,
+        cred_cookie,
+    )
+    if "buvid3=" not in merged:
+        try:
+            r_spi = session.get("https://api.bilibili.com/x/frontend/finger/spi", headers=hdrs, timeout=6)
+            if r_spi.status_code == 200:
+                spi_data = (r_spi.json() or {}).get("data") or {}
+                b3 = (spi_data.get("b_3") or "").strip()
+                b4 = (spi_data.get("b_4") or "").strip()
+                if b3:
+                    merged = _merge_cookie_strings(merged, f"buvid3={b3}; buvid4={b4}; b_nut={int(time.time())}")
+        except Exception:
+            pass
+    if merged:
+        hdrs["Cookie"] = merged
+    return hdrs
 
-    # 2. 兜底 mp4/flv durl 接口
-    if is_pgc and ep_id:
-        play_api = f"https://api.bilibili.com/pgc/player/web/playurl?ep_id={ep_id}&cid={cid}&qn=80&fnval=0&fourk=1"
-    else:
-        play_api = f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn=80&fnval=0&fnver=0&fourk=1"
 
+def _get_bili_wbi_mixin_key(session, headers_bili: dict) -> str:
+    now = time.time()
+    if _bili_wbi_cache["mixin_key"] and now - _bili_wbi_cache["ts"] < 600:
+        return _bili_wbi_cache["mixin_key"]
     try:
-        play_resp = session.get(play_api, headers=headers_bili, timeout=8).json()
-        if play_resp.get("code") == 0:
-            raw_data = play_resp.get("result") if is_pgc else play_resp.get("data")
-            durl_list = (raw_data or {}).get("durl", [])
-            if durl_list:
+        r = session.get("https://api.bilibili.com/x/web-interface/nav", headers=headers_bili, timeout=6)
+        if r.status_code == 200:
+            wbi_img = ((r.json() or {}).get("data") or {}).get("wbi_img") or {}
+            img_url = wbi_img.get("img_url") or ""
+            sub_url = wbi_img.get("sub_url") or ""
+            if img_url and sub_url:
+                img_key = img_url.rsplit("/", 1)[-1].split(".")[0]
+                sub_key = sub_url.rsplit("/", 1)[-1].split(".")[0]
+                raw = img_key + sub_key
+                if len(raw) >= 64:
+                    mk = "".join(raw[i] for i in _BILI_WBI_MIXIN_TAB)[:32]
+                    _bili_wbi_cache["mixin_key"] = mk
+                    _bili_wbi_cache["ts"] = now
+                    return mk
+    except Exception:
+        pass
+    return _bili_wbi_cache["mixin_key"]
+
+
+def _sign_bili_wbi_query(params: dict, mixin_key: str) -> str:
+    import hashlib
+    signed = dict(params)
+    signed["wts"] = str(int(time.time()))
+    items = sorted((k, re.sub(r"[!'()*]", "", str(v))) for k, v in signed.items())
+    query = urllib.parse.urlencode(items)
+    w_rid = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
+    return f"{query}&w_rid={w_rid}"
+
+
+def _rank_bili_urls(item_obj: dict) -> list:
+    cands = []
+    for k in ("baseUrl", "base_url"):
+        v = item_obj.get(k)
+        if isinstance(v, str) and v.strip() and v.strip() not in cands:
+            cands.append(v.strip())
+    for k in ("backupUrl", "backup_url"):
+        arr = item_obj.get(k)
+        if isinstance(arr, list):
+            for v in arr:
+                if isinstance(v, str) and v.strip() and v.strip() not in cands:
+                    cands.append(v.strip())
+
+    def _tier(u_s):
+        low = u_s.lower()
+        is_pcdn = ("mcdn" in low or "mountaintoys.cn" in low or "szbdyd.com" in low or re.search(r":\d{4,5}/", low) is not None)
+        is_upos = ("upos-" in low or "bilivideo.com" in low) and not is_pcdn
+        return 0 if is_upos else (2 if is_pcdn else 1)
+
+    cands.sort(key=_tier)
+    return cands
+
+
+def _pick_bili_dash_pair(dash_data: dict):
+    if not isinstance(dash_data, dict):
+        return None
+    videos = dash_data.get("video") or []
+    audios = dash_data.get("audio") or []
+    if not videos:
+        return None
+
+    def _bili_v_score(v_obj):
+        qid = int(v_obj.get("id") or 0)
+        cid_num = int(v_obj.get("codecid") or 0)
+        codecs = str(v_obj.get("codecs") or "").lower()
+        # 同清晰度优先 H.264 (codecid=7 / avc1) 兼容播放器与硬件解码
+        c_rank = 2 if (cid_num == 7 or codecs.startswith("avc")) else (1 if (cid_num == 12 or codecs.startswith(("hev", "hvc"))) else 0)
+        return (qid, c_rank, int(v_obj.get("bandwidth") or 0))
+
+    best_video = max(videos, key=_bili_v_score)
+    v_cands = _rank_bili_urls(best_video)
+    v_url = v_cands[0] if v_cands else ""
+    if not v_url:
+        return None
+
+    a_url = ""
+    a_cands = []
+    if audios:
+        aac_pool = [
+            a for a in audios
+            if str(a.get("codecs") or "").lower().startswith("mp4a") or int(a.get("id") or 0) in (30216, 30232, 30280)
+        ]
+        best_audio = max(aac_pool or audios, key=lambda a: int(a.get("id") or 0))
+        a_cands = _rank_bili_urls(best_audio)
+        a_url = a_cands[0] if a_cands else ""
+
+    q_id = int(best_video.get("id") or 80)
+    q_name = "1080P" if q_id >= 80 else ("720P" if q_id >= 64 else ("480P" if q_id >= 32 else "360P"))
+    if q_id >= 127:
+        q_name = "8K"
+    elif q_id >= 120:
+        q_name = "4K"
+    elif q_id == 116:
+        q_name = "1080P60"
+    elif q_id == 112:
+        q_name = "1080P+"
+
+    return {
+        "success": True,
+        "url": v_url,
+        "audio_url": a_url,
+        "video_url_list": v_cands,
+        "audio_url_list": a_cands,
+        "media_type": "bili_dash" if a_url else "video",
+        "resolution": q_name,
+    }
+
+
+def _fetch_bili_playurl(session, bvid, cid, headers_bili, is_pgc=False, ep_id=0, aid=0):
+    """获取 B站 指定 bvid/aid+cid (或番剧 ep_id+cid) 的最高画质视频与独立音频流"""
+    has_sess = "SESSDATA=" in (headers_bili.get("Cookie") or "")
+    id_param = f"bvid={bvid}" if bvid else f"aid={aid}"
+
+    def _try_api(api_url: str):
+        try:
+            r = session.get(api_url, headers=headers_bili, timeout=8)
+            if r.status_code != 200 or not r.text.lstrip().startswith("{"):
+                return None
+            resp_json = r.json()
+            if resp_json.get("code") != 0:
+                return None
+            raw_data = resp_json.get("result") if is_pgc else resp_json.get("data")
+            if not isinstance(raw_data, dict):
+                return None
+            dash_data = raw_data.get("dash")
+            if dash_data:
+                picked = _pick_bili_dash_pair(dash_data)
+                if picked:
+                    return picked
+            durl_list = raw_data.get("durl") or []
+            if durl_list and isinstance(durl_list[0], dict) and durl_list[0].get("url"):
+                u0 = durl_list[0]["url"]
+                q_id = int(raw_data.get("quality") or 80)
+                q_lbl = "1080P" if q_id >= 80 else ("720P" if q_id >= 64 else "480P")
                 return {
                     "success": True,
-                    "url": durl_list[0].get("url"),
+                    "url": u0,
                     "audio_url": "",
+                    "video_url_list": [u0] + list(durl_list[0].get("backup_url") or []),
+                    "audio_url_list": [],
                     "media_type": "video",
-                    "resolution": "1080P",
+                    "resolution": q_lbl,
                 }
-    except Exception:
-        pass
+        except Exception:
+            pass
+        return None
+
+    # 1. 构建 DASH 请求链：已登录优先 WBI (可解锁 4K/1080P60/1080P+)，未登录优先带 try_look=1 解锁 1080P
+    api_candidates = []
+    if is_pgc and ep_id:
+        api_candidates.append(f"https://api.bilibili.com/pgc/player/web/playurl?ep_id={ep_id}&cid={cid}&qn=120&fnval=4048&fourk=1&try_look=1")
+        api_candidates.append(f"https://api.bilibili.com/pgc/player/web/playurl?ep_id={ep_id}&cid={cid}&qn=80&fnval=4048&fourk=1")
+    else:
+        std_url = f"https://api.bilibili.com/x/player/playurl?{id_param}&cid={cid}&qn=80&fnval=4048&fnver=0&fourk=1&try_look=1"
+        mk = _get_bili_wbi_mixin_key(session, headers_bili)
+        wbi_url = ""
+        if mk:
+            wbi_params = {"cid": cid, "qn": 127 if has_sess else 80, "fnval": 4048, "fnver": 0, "fourk": 1, "try_look": 1}
+            if bvid:
+                wbi_params["bvid"] = bvid
+            else:
+                wbi_params["avid"] = aid
+            wbi_url = f"https://api.bilibili.com/x/player/wbi/playurl?{_sign_bili_wbi_query(wbi_params, mk)}"
+        if has_sess and wbi_url:
+            api_candidates.extend([wbi_url, std_url])
+        else:
+            api_candidates.append(std_url)
+            if wbi_url:
+                api_candidates.append(wbi_url)
+
+    for api_u in api_candidates:
+        hit = _try_api(api_u)
+        if hit:
+            return hit
+
+    # 2. 兜底 mp4/flv durl & html5 MP4 单流接口
+    fallback_apis = (
+        [
+            f"https://api.bilibili.com/pgc/player/web/playurl?ep_id={ep_id}&cid={cid}&qn=80&fnval=0&fourk=1&try_look=1",
+            f"https://api.bilibili.com/pgc/player/web/playurl?ep_id={ep_id}&cid={cid}&qn=80&fnval=1&platform=html5&high_quality=1",
+        ]
+        if (is_pgc and ep_id)
+        else [
+            f"https://api.bilibili.com/x/player/playurl?{id_param}&cid={cid}&qn=80&fnval=0&fnver=0&fourk=1&try_look=1",
+            f"https://api.bilibili.com/x/player/playurl?{id_param}&cid={cid}&qn=80&fnval=1&platform=html5&high_quality=1",
+        ]
+    )
+    for api_u in fallback_apis:
+        hit = _try_api(api_u)
+        if hit:
+            return hit
 
     return {"success": False}
 
@@ -1486,17 +1655,14 @@ def _extract_bili_series(v_data, bvid, cur_page_num=1):
     return None
 
 
-def _parse_bili_bangumi(final_url, session):
+def _parse_bili_bangumi(final_url, session, headers_bili=None):
     """解析 B站 番剧 / 纪录片 / 剧集单集与全集列表"""
     m_ep = re.search(r'/ep(\d+)', final_url)
     m_ss = re.search(r'/ss(\d+)', final_url)
     if not m_ep and not m_ss:
         return None
 
-    headers_bili = {
-        "Referer": "https://www.bilibili.com",
-        "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36")
-    }
+    headers_bili = headers_bili or _prepare_bili_headers(session)
     param = f"ep_id={m_ep.group(1)}" if m_ep else f"season_id={m_ss.group(1)}"
     api_url = f"https://api.bilibili.com/pgc/view/web/season?{param}"
     try:
@@ -1507,6 +1673,11 @@ def _parse_bili_bangumi(final_url, session):
         result = res["result"]
         season_title = result.get("season_title") or result.get("title") or "B站番剧合集"
         eps_raw = result.get("episodes") or []
+        if not eps_raw and isinstance(result.get("section"), list):
+            for sec in result["section"]:
+                if isinstance(sec, dict) and sec.get("episodes"):
+                    eps_raw = sec["episodes"]
+                    break
         if not eps_raw:
             return None
 
@@ -1556,11 +1727,14 @@ def _parse_bili_bangumi(final_url, session):
                 "title": cur_ep.get("share_copy") or f"{season_title} - {cur_ep.get('title', '')}".strip(" -"),
                 "url": stream_info["url"],
                 "audio_url": stream_info.get("audio_url", ""),
+                "url_list": stream_info.get("video_url_list", []),
+                "audio_url_list": stream_info.get("audio_url_list", []),
                 "media_type": stream_info.get("media_type", "bili_dash"),
                 "duration": episodes[cur_idx]["duration"],
                 "resolution": stream_info.get("resolution", "1080P"),
                 "cover": cur_ep.get("cover") or result.get("cover", ""),
-                "headers": {"Referer": "https://www.bilibili.com", "User-Agent": headers_bili["User-Agent"]},
+                "headers": {"Referer": "https://www.bilibili.com/", "User-Agent": headers_bili["User-Agent"], **({"Cookie": headers_bili["Cookie"]} if headers_bili.get("Cookie") else {})},
+                "page_url": final_url,
                 "series": series_obj,
                 "error": ""
             }
@@ -1579,12 +1753,9 @@ def _parse_bili_bangumi(final_url, session):
     return None
 
 
-def _parse_bili_audio(final_url, session):
+def _parse_bili_audio(final_url, session, headers_bili=None):
     """解析 B站 音频单曲 (au...) 与音频专辑/歌单 (am...)"""
-    headers_bili = {
-        "Referer": "https://www.bilibili.com",
-        "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0")
-    }
+    headers_bili = headers_bili or _prepare_bili_headers(session)
     m_am = re.search(r'/audio/am(\d+)', final_url)
     m_au = re.search(r'/audio/au(\d+)', final_url)
 
@@ -1800,31 +1971,51 @@ def _extract_bili_opus_or_article(final_url: str, html: str, session):
 
 
 def _parse_bilibili(url, session):
-    """解析 B站 视频/番剧/音频合集 (自动获取 BV 号、分P cid、同系列合集与高质量音视频流)"""
+    """解析 B站 视频/番剧/音频合集 (自动识别 BV/av 号、b23 短链、分P cid、同系列合集、WBI/try_look 高清音视频流与 HTML 内嵌兜底)"""
     try:
-        resp = session.get(url, allow_redirects=True, timeout=8)
-        final_url = resp.url
+        headers_bili = _prepare_bili_headers(session)
+        req_url = re.sub(r'://m\.bilibili\.com/', '://www.bilibili.com/', url, flags=re.I)
+        resp = session.get(req_url, headers=headers_bili, allow_redirects=True, timeout=8)
+        final_url = re.sub(r'://m\.bilibili\.com/', '://www.bilibili.com/', resp.url or req_url, flags=re.I)
+        page_html = resp.text or ""
+        if final_url != (resp.url or ""):
+            try:
+                desk_resp = session.get(final_url, headers=headers_bili, allow_redirects=True, timeout=8)
+                final_url = desk_resp.url or final_url
+                if desk_resp.text:
+                    page_html = desk_resp.text
+            except Exception:
+                pass
 
         # 1. 番剧 / 纪录片
         if "/bangumi/play/" in final_url:
-            pgm_res = _parse_bili_bangumi(final_url, session)
+            pgm_res = _parse_bili_bangumi(final_url, session, headers_bili=headers_bili)
             if pgm_res:
                 return pgm_res
 
         # 2. 音频单曲 / 歌单合集
         if "/audio/" in final_url:
-            au_res = _parse_bili_audio(final_url, session)
+            au_res = _parse_bili_audio(final_url, session, headers_bili=headers_bili)
             if au_res:
                 return au_res
 
-        m_bv = re.search(r'(BV[a-zA-Z0-9]+)', final_url)
-        if not m_bv:
-            opus_res = _extract_bili_opus_or_article(final_url, resp.text, session)
+        # 3. 提取 BV 号或 av 号（兼容 URL 路径、查询参数及 HTML 内嵌 canonical / __INITIAL_STATE__）
+        m_bv = re.search(r'(BV[a-zA-Z0-9]+)', final_url) or re.search(r'[?&]bvid=(BV[a-zA-Z0-9]+)', final_url)
+        m_aid = re.search(r'/video/av(\d+)', final_url, re.I) or re.search(r'[?&]aid=(\d+)', final_url)
+        if not m_bv and not m_aid and page_html:
+            m_bv = re.search(r'https?://www\.bilibili\.com/video/(BV[a-zA-Z0-9]+)', page_html)
+            if not m_bv:
+                m_aid = re.search(r'"aid"\s*:\s*(\d{3,})', page_html)
+
+        if not m_bv and not m_aid:
+            opus_res = _extract_bili_opus_or_article(final_url, page_html, session)
             if opus_res:
                 return opus_res
             return _parse_generic_web(final_url, session)
 
-        bvid = m_bv.group(1)
+        bvid = m_bv.group(1) if m_bv else ""
+        aid = int(m_aid.group(1)) if m_aid else 0
+
         # 提取 ?p=N 分集号
         parsed_q = urllib.parse.parse_qs(urllib.parse.urlparse(final_url).query)
         try:
@@ -1832,64 +2023,113 @@ def _parse_bilibili(url, session):
         except Exception:
             target_p = 1
 
-        # 调用 B站公共 Web 接口获取基本信息、pages 分P 与 ugc_season 合集
-        view_api = f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
-        headers_bili = {
-            "Referer": "https://www.bilibili.com",
-            "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36")
-        }
+        # 调用 B站公共 Web 接口获取基本信息、pages 分P 与 ugc_season 合集（失败时降级到 HTML __INITIAL_STATE__）
+        view_api = (
+            f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
+            if bvid else
+            f"https://api.bilibili.com/x/web-interface/view?aid={aid}"
+        )
+        v_data = None
+        api_err_msg = ""
         try:
-            from catcatch_app.core.server import get_cached_browser_credentials
-            for _bdom in ("www.bilibili.com", "bilibili.com", "api.bilibili.com"):
-                _bcred = get_cached_browser_credentials(_bdom)
-                if _bcred and _bcred.get("cookie"):
-                    headers_bili["Cookie"] = _bcred["cookie"]
-                    break
-        except Exception:
-            pass
-        view_resp = session.get(view_api, headers=headers_bili, timeout=8).json()
-        if view_resp.get("code") != 0:
-            return {"success": False, "title": "", "url": "", "error": f"B站接口错误: {view_resp.get('message')}"}
+            vr = session.get(view_api, headers=headers_bili, timeout=8)
+            if vr.status_code == 200 and vr.text.lstrip().startswith("{"):
+                view_resp = vr.json()
+                if view_resp.get("code") == 0 and isinstance(view_resp.get("data"), dict):
+                    v_data = view_resp["data"]
+                    if not bvid:
+                        bvid = v_data.get("bvid") or ""
+                    if not aid:
+                        aid = int(v_data.get("aid") or 0)
+                else:
+                    api_err_msg = view_resp.get("message") or f"code={view_resp.get('code')}"
+        except Exception as _ve:
+            api_err_msg = str(_ve)
 
-        v_data = view_resp["data"]
-        title = v_data.get("title", f"bilibili_{bvid}")
+        if v_data is None and page_html and "videoData" in page_html:
+            init_obj = _extract_json_object(page_html, "window.__INITIAL_STATE__")
+            if isinstance(init_obj, dict) and isinstance(init_obj.get("videoData"), dict):
+                v_data = init_obj["videoData"]
+                if not bvid:
+                    bvid = v_data.get("bvid") or ""
+                if not aid:
+                    aid = int(v_data.get("aid") or 0)
+
+        if v_data is None:
+            return {"success": False, "title": "", "url": "", "error": f"B站接口错误: {api_err_msg or '未能获取视频信息'}"}
+
+        title = v_data.get("title") or (f"bilibili_{bvid}" if bvid else f"bilibili_av{aid}")
         pages = v_data.get("pages") or []
-        cid = v_data.get("cid", 0)
-        duration = v_data.get("duration", 0)
+        cid = int(v_data.get("cid") or 0)
+        duration = int(v_data.get("duration") or 0)
 
         if pages and 1 <= target_p <= len(pages):
             p_info = pages[target_p - 1]
-            cid = p_info.get("cid") or cid
-            duration = p_info.get("duration") or duration
+            cid = int(p_info.get("cid") or cid)
+            duration = int(p_info.get("duration") or duration)
             if len(pages) > 1 and p_info.get("part"):
                 title = f"{title} - P{target_p} {p_info.get('part')}"
 
         cover = v_data.get("pic", "")
-        series_info = _extract_bili_series(v_data, bvid, cur_page_num=target_p)
+        if cover.startswith("http://"):
+            cover = "https://" + cover[7:]
+        series_info = _extract_bili_series(v_data, bvid, cur_page_num=target_p) if bvid else None
 
-        stream_info = _fetch_bili_playurl(session, bvid, cid, headers_bili)
+        stream_info = _fetch_bili_playurl(session, bvid, cid, headers_bili, aid=aid) if cid else {"success": False}
+        if not stream_info.get("success") and page_html and "__playinfo__" in page_html:
+            pi_obj = _extract_json_object(page_html, "window.__playinfo__")
+            pi_data = (pi_obj or {}).get("data") or (pi_obj or {}).get("result") or {}
+            if isinstance(pi_data, dict):
+                if pi_data.get("dash"):
+                    picked = _pick_bili_dash_pair(pi_data["dash"])
+                    if picked:
+                        stream_info = picked
+                elif pi_data.get("durl"):
+                    d0 = pi_data["durl"][0]
+                    if isinstance(d0, dict) and d0.get("url"):
+                        stream_info = {
+                            "success": True,
+                            "url": d0["url"],
+                            "audio_url": "",
+                            "video_url_list": [d0["url"]] + list(d0.get("backup_url") or []),
+                            "audio_url_list": [],
+                            "media_type": "video",
+                            "resolution": "720P",
+                        }
+
         if stream_info.get("success"):
+            out_hdrs = {
+                "Referer": "https://www.bilibili.com/",
+                "User-Agent": headers_bili["User-Agent"],
+            }
+            if headers_bili.get("Cookie"):
+                out_hdrs["Cookie"] = headers_bili["Cookie"]
             return {
                 "success": True,
                 "title": title,
                 "url": stream_info["url"],
                 "audio_url": stream_info.get("audio_url", ""),
+                "url_list": stream_info.get("video_url_list", []),
+                "audio_url_list": stream_info.get("audio_url_list", []),
                 "media_type": stream_info.get("media_type", "video"),
                 "duration": duration,
                 "resolution": stream_info.get("resolution", "1080P"),
                 "cover": cover,
-                "headers": {
-                    "Referer": "https://www.bilibili.com",
-                    "User-Agent": headers_bili["User-Agent"]
-                },
+                "headers": out_hdrs,
+                "page_url": final_url,
                 "series": series_info,
                 "error": ""
             }
 
-        res_fallback = _parse_generic_web(final_url, session)
-        if series_info and not res_fallback.get("series"):
-            res_fallback["series"] = series_info
-        return res_fallback
+        return {
+            "success": False,
+            "title": title,
+            "url": "",
+            "cover": cover,
+            "series": series_info,
+            "need_browser": True,
+            "error": f"未能提取到 B站视频流({api_err_msg or '可能需登录或大会员'})，请在内置浏览器或扩展中登录后嗅探！"
+        }
 
     except Exception as e:
         return {"success": False, "title": "", "url": "", "error": f"B站解析异常: {e}"}
@@ -1899,6 +2139,7 @@ def _parse_youtube_or_ytdlp(url, session):
     """解析 YouTube 单视频 / 播放列表 (Playlist) 或 yt-dlp 支持的其他站点"""
     try:
         import yt_dlp
+        ydl_proxy = session.proxies.get("https") or session.proxies.get("http") or ""
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
@@ -1906,6 +2147,8 @@ def _parse_youtube_or_ytdlp(url, session):
             "extract_flat": "in_playlist",
             "socket_timeout": 8,
         }
+        if ydl_proxy:
+            ydl_opts["proxy"] = ydl_proxy
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
             if not info:
@@ -1927,11 +2170,12 @@ def _parse_youtube_or_ytdlp(url, session):
                         "cover": e.get("thumbnail") or "",
                         "media_type": "video",
                     })
-                first_res = _parse_youtube_single(episodes[0]["page_url"]) if episodes else {}
+                first_res = _parse_youtube_single(episodes[0]["page_url"], session=session) if episodes else {}
                 return {
                     "success": bool(first_res.get("url")),
                     "title": info.get("title") or (episodes[0]["title"] if episodes else "Playlist"),
                     "url": first_res.get("url") or (episodes[0]["page_url"] if episodes else url),
+                    "audio_url": first_res.get("audio_url", ""),
                     "media_type": first_res.get("media_type", "video"),
                     "duration": first_res.get("duration", 0),
                     "resolution": first_res.get("resolution", "1080P"),
@@ -1948,17 +2192,29 @@ def _parse_youtube_or_ytdlp(url, session):
                     "error": "" if first_res.get("url") else "已读取列表，若单集解析受阻可配合浏览器扩展嗅探",
                 }
             else:
-                return _parse_youtube_single(url, pre_info=info)
+                return _parse_youtube_single(url, pre_info=info, session=session)
     except Exception:
+        vid = _extract_youtube_video_id(url)
+        if vid:
+            it_res = _parse_youtube_innertube(vid, session=session, page_url=url)
+            if it_res:
+                return it_res
         return _parse_generic_web(url, session)
 
 
+def _is_ytdlp_hls_format(f: dict) -> bool:
+    proto = str(f.get("protocol") or "").lower()
+    u = str(f.get("url") or "").lower()
+    return ("m3u8" in proto) or "/hls_playlist/" in u or ".m3u8" in u.split("?")[0]
+
+
 def _pick_clean_ytdlp_url(info: dict):
-    """从 yt-dlp 解析结果中筛选无水印格式（显式避开 watermark / download_addr 标记流）"""
+    """从 yt-dlp 解析结果中筛选无水印格式（显式避开 watermark / download_addr 与 HLS 清单混入直链）"""
     if not isinstance(info, dict):
         return "", {}, ""
     formats = info.get("formats") or []
     clean_cands = []
+    hls_cands = []
     for f in formats:
         if not isinstance(f, dict) or not f.get("url"):
             continue
@@ -1973,10 +2229,15 @@ def _pick_clean_ytdlp_url(info: dict):
         ext_score = 2 if (f.get("ext") or "").lower() == "mp4" else 1
         h = int(f.get("height") or 0)
         tbr = float(f.get("tbr") or 0)
-        clean_cands.append(((has_both, ext_score, h, tbr), f))
-    if clean_cands:
-        clean_cands.sort(key=lambda x: x[0], reverse=True)
-        best = clean_cands[0][1]
+        item = ((has_both, ext_score, h, tbr), f)
+        if _is_ytdlp_hls_format(f):
+            hls_cands.append(item)
+        else:
+            clean_cands.append(item)
+    pool = clean_cands or hls_cands
+    if pool:
+        pool.sort(key=lambda x: x[0], reverse=True)
+        best = pool[0][1]
         bh = int(best.get("height") or 0)
         return best["url"], (best.get("http_headers") or info.get("http_headers") or {}), (f"{bh}P" if bh > 0 else "高清")
     u = info.get("url") or ""
@@ -1988,12 +2249,12 @@ def _extract_youtube_video_id(url: str) -> str:
     s = str(url or "").strip()
     if not s:
         return ""
-    m = re.search(r"(?:youtu\.be/|/shorts/|/embed/|/live/|/v/|[?&]v=)([A-Za-z0-9_-]{11})", s)
+    m = re.search(r"(?:youtu\\.be/|/shorts/|/embed/|/live/|/v/|[?&]v=)([A-Za-z0-9_-]{11})", s)
     return m.group(1) if m else ""
 
 
 def _pick_youtube_ytdlp_streams(info: dict):
-    """从 yt-dlp 解析结果中同时提取最优画质视频轨与音轨，供 DASH 音画合一使用"""
+    """从 yt-dlp 解析结果中同时提取最优画质直链视频轨与音轨（排除 m3u8_native 避免误当作原始 m4s/mp4 混流）"""
     if not isinstance(info, dict):
         return "", "", {}, "", [], []
     formats = info.get("formats") or []
@@ -2001,6 +2262,7 @@ def _pick_youtube_ytdlp_streams(info: dict):
     v_cands = []
     a_cands = []
     prog_cands = []
+    hls_cands = []
     for f in formats:
         if not isinstance(f, dict) or not f.get("url"):
             continue
@@ -2012,6 +2274,10 @@ def _pick_youtube_ytdlp_streams(info: dict):
         ext = (f.get("ext") or "").lower()
         h = int(f.get("height") or 0)
         tbr = float(f.get("tbr") or f.get("vbr") or f.get("abr") or 0)
+        if _is_ytdlp_hls_format(f):
+            if vc and vc != "none":
+                hls_cands.append(((h, tbr), f))
+            continue
         if vc and vc != "none":
             if ac and ac != "none":
                 ext_s = 2 if ext == "mp4" else 1
@@ -2027,6 +2293,7 @@ def _pick_youtube_ytdlp_streams(info: dict):
     v_cands.sort(key=lambda x: x[0], reverse=True)
     a_cands.sort(key=lambda x: x[0], reverse=True)
     prog_cands.sort(key=lambda x: x[0], reverse=True)
+    hls_cands.sort(key=lambda x: x[0], reverse=True)
 
     # 若仅需标清直链或无独立音频，采用 progressive；若有更高画质自适应轨+音轨则返回 dual_dash
     if v_cands and a_cands:
@@ -2042,6 +2309,11 @@ def _pick_youtube_ytdlp_streams(info: dict):
         best = prog_cands[0][1]
         bh = int(best.get("height") or 0)
         return best["url"], "", (best.get("http_headers") or base_hdrs), (f"{bh}P" if bh > 0 else "720P"), [c[1]["url"] for c in prog_cands[:6]], []
+
+    if hls_cands:
+        best = hls_cands[0][1]
+        bh = int(best.get("height") or 0)
+        return best["url"], "", (best.get("http_headers") or base_hdrs), (f"{bh}P" if bh > 0 else "1080P"), [c[1]["url"] for c in hls_cands[:6]], []
 
     u, hdrs, res = _pick_clean_ytdlp_url(info)
     return u, "", hdrs, res, ([u] if u else []), []
@@ -2128,10 +2400,26 @@ def _parse_youtube_streaming_obj(player_obj: dict, page_url: str = ""):
     return None
 
 
+def _get_cached_site_cookie(*domains) -> str:
+    try:
+        from catcatch_app.core.server import get_cached_browser_credentials
+        for dom in domains:
+            cred = get_cached_browser_credentials(dom)
+            if cred and cred.get("cookie"):
+                return cred["cookie"]
+    except Exception:
+        pass
+    return ""
+
+
 def _parse_youtube_innertube(video_id: str, session=None, page_url: str = ""):
     if not video_id:
         return None
     sess = session or _build_session("https://www.youtube.com/")
+    yt_cookie = _merge_cookie_strings(
+        getattr(sess, "headers", {}).get("Cookie", ""),
+        _get_cached_site_cookie("www.youtube.com", "youtube.com", "m.youtube.com"),
+    )
     clients = [
         (
             "ANDROID_VR",
@@ -2146,31 +2434,49 @@ def _parse_youtube_innertube(video_id: str, session=None, page_url: str = ""):
             {"clientName": "IOS", "clientVersion": "19.45.4", "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.1.0.22B83"},
         ),
     ]
-    for _, _, ua, ctx_client in clients:
+    proxy_candidates = [""]
+    if not sess.proxies:
         try:
-            payload = {
-                "videoId": video_id,
-                "context": {"client": {**ctx_client, "hl": "zh-CN", "gl": "US"}},
-                "contentCheckOk": True,
-                "racyCheckOk": True,
-            }
-            resp = sess.post(
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                json=payload,
-                headers={"User-Agent": ua, "Content-Type": "application/json", "Origin": "https://www.youtube.com"},
-                timeout=8,
-            )
-            if resp.status_code == 200:
-                parsed = _parse_youtube_streaming_obj(resp.json(), page_url=page_url)
-                if parsed:
-                    parsed["headers"]["User-Agent"] = ua
-                    return parsed
+            from .config import detect_local_active_proxies
+            for act in detect_local_active_proxies():
+                if act.get("url"):
+                    proxy_candidates.append(act["url"])
         except Exception:
-            continue
+            pass
+
+    for px in proxy_candidates:
+        px_kw = {"proxies": {"http": px, "https": px}} if px else {}
+        for _, _, ua, ctx_client in clients:
+            try:
+                payload = {
+                    "videoId": video_id,
+                    "context": {"client": {**ctx_client, "hl": "zh-CN", "gl": "US"}},
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                }
+                it_hdrs = {"User-Agent": ua, "Content-Type": "application/json", "Origin": "https://www.youtube.com"}
+                if yt_cookie:
+                    it_hdrs["Cookie"] = yt_cookie
+                resp = sess.post(
+                    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                    json=payload,
+                    headers=it_hdrs,
+                    timeout=8,
+                    **px_kw,
+                )
+                if resp.status_code == 200:
+                    parsed = _parse_youtube_streaming_obj(resp.json(), page_url=page_url)
+                    if parsed:
+                        parsed["headers"]["User-Agent"] = ua
+                        if px:
+                            parsed["used_proxy"] = px
+                        return parsed
+            except Exception:
+                continue
 
     # 兜底：抓 watch 页 ytInitialPlayerResponse JSON
     try:
-        r_page, _ = _fetch_with_proxy_fallback(sess, page_url or f"https://www.youtube.com/watch?v={video_id}", timeout=8)
+        r_page, used_p = _fetch_with_proxy_fallback(sess, page_url or f"https://www.youtube.com/watch?v={video_id}", timeout=8)
         if r_page is not None and r_page.status_code == 200:
             idx = r_page.text.find("ytInitialPlayerResponse")
             if idx != -1:
@@ -2179,6 +2485,8 @@ def _parse_youtube_innertube(video_id: str, session=None, page_url: str = ""):
                     player_obj, _ = json.JSONDecoder().raw_decode(r_page.text[brace:])
                     parsed = _parse_youtube_streaming_obj(player_obj, page_url=page_url)
                     if parsed:
+                        if used_p:
+                            parsed["used_proxy"] = used_p
                         return parsed
     except Exception:
         pass
@@ -2188,25 +2496,31 @@ def _parse_youtube_innertube(video_id: str, session=None, page_url: str = ""):
 def _parse_youtube_single(url, pre_info=None, session=None):
     try:
         import yt_dlp
+        ydl_proxy = (session.proxies.get("https") or session.proxies.get("http") or "") if session is not None else ""
         if pre_info and (pre_info.get("url") or pre_info.get("formats")):
             info = pre_info
         else:
-            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 8}) as ydl:
+            ydl_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 8}
+            if ydl_proxy:
+                ydl_opts["proxy"] = ydl_proxy
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         picked_u, picked_au, picked_hdrs, picked_res, v_list, a_list = _pick_youtube_ytdlp_streams(info)
         if picked_u:
+            is_hls = ".m3u8" in picked_u.split("?")[0].lower() or "/hls_playlist/" in picked_u.lower()
+            m_type = "m3u8" if is_hls else ("dual_dash" if picked_au else "video")
             return {
                 "success": True,
                 "title": info.get("title") or "YouTube Video",
                 "url": picked_u,
-                "audio_url": picked_au,
-                "media_type": "dual_dash" if picked_au else "video",
+                "audio_url": "" if is_hls else picked_au,
+                "media_type": m_type,
                 "duration": int(info.get("duration") or 0),
                 "resolution": picked_res or "高清",
                 "cover": info.get("thumbnail") or "",
                 "headers": picked_hdrs,
                 "video_urls": v_list,
-                "audio_urls": a_list,
+                "audio_urls": [] if is_hls else a_list,
                 "error": "",
             }
     except Exception:
@@ -2286,6 +2600,14 @@ def _parse_tiktok(url, session):
                         b_rate = int(br.get("Bitrate") or br.get("bitrate") or 0)
                         v_cands.append(((min(w, h) if (w and h) else max(w, h), b_rate), cu, h))
             pa_direct = video.get("playAddr")
+            if not v_cands and isinstance(pa_direct, dict):
+                for u in (pa_direct.get("UrlList") or pa_direct.get("urlList") or []):
+                    cu = _strip_douyin_watermark_url(str(u))
+                    if cu.startswith("http") and "watermark=1" not in cu.lower():
+                        h = int(pa_direct.get("Height") or pa_direct.get("height") or video.get("height") or 0)
+                        w = int(pa_direct.get("Width") or pa_direct.get("width") or video.get("width") or 0)
+                        ss = min(w, h) if (w and h) else max(w, h)
+                        v_cands.append(((ss, 0), cu, h))
             if not v_cands and isinstance(pa_direct, str) and pa_direct.startswith("http"):
                 cu = _strip_douyin_watermark_url(pa_direct)
                 h = int(video.get("height") or 0)
@@ -2327,7 +2649,10 @@ def _parse_tiktok(url, session):
         # yt-dlp 兜底并剔除带水印格式
         try:
             import yt_dlp
+            ydl_proxy = _used_p or session.proxies.get("https") or session.proxies.get("http") or ""
             ydl_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 8}
+            if ydl_proxy:
+                ydl_opts["proxy"] = ydl_proxy
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(final_url, download=False)
                 picked_u, picked_hdrs, picked_res = _pick_clean_ytdlp_url(info)
@@ -2382,12 +2707,22 @@ def _parse_kuaishou(url, session):
         mob_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
         is_web_detail = any(k in (url or "").lower() for k in ("www.kuaishou.com/short-video", "www.kuaishou.com/f/", "/fw/photo/"))
         primary_ua = desk_ua if is_web_detail else mob_ua
-        resp = session.get(url, headers={"User-Agent": primary_ua, "Referer": "https://www.kuaishou.com/"}, allow_redirects=True, timeout=8)
+        ks_cookie = _merge_cookie_strings(
+            getattr(session, "headers", {}).get("Cookie", ""),
+            _get_cached_site_cookie("www.kuaishou.com", "kuaishou.com"),
+        )
+        req_hdrs = {"User-Agent": primary_ua, "Referer": "https://www.kuaishou.com/"}
+        if ks_cookie:
+            req_hdrs["Cookie"] = ks_cookie
+        resp = session.get(url, headers=req_hdrs, allow_redirects=True, timeout=8)
         html = resp.text or ""
         final_u = resp.url or url
         if "srcNoMark" not in html and "photoUrl" not in html and "mainMvUrls" not in html:
             alt_ua = mob_ua if primary_ua == desk_ua else desk_ua
-            resp_alt = session.get(final_u, headers={"User-Agent": alt_ua, "Referer": "https://www.kuaishou.com/"}, allow_redirects=True, timeout=8)
+            alt_hdrs = {"User-Agent": alt_ua, "Referer": "https://www.kuaishou.com/"}
+            if ks_cookie:
+                alt_hdrs["Cookie"] = ks_cookie
+            resp_alt = session.get(final_u, headers=alt_hdrs, allow_redirects=True, timeout=8)
             if resp_alt.text and len(resp_alt.text) > len(html):
                 html = resp_alt.text
                 resp = resp_alt
@@ -2508,6 +2843,15 @@ def _parse_kuaishou(url, session):
             if ks_res:
                 return ks_res
 
+        if any(k in (html or "").lower() for k in ("h5-share/client/assets/", "open-in-browser-line-up")) and not atlas_obj:
+            return {
+                "success": False,
+                "title": title,
+                "url": final_u,
+                "target_browser_url": final_u,
+                "need_browser": True,
+                "error": "快手当前链接需网页验证或作品已失效，请点击【在浏览器中打开并嗅探】！",
+            }
         return _parse_generic_web(resp.url, session)
     except Exception as e:
         return {"success": False, "title": "", "url": "", "error": f"快手解析失败: {e}"}
@@ -2538,9 +2882,37 @@ def _resolve_xhs_clean_image_url(raw_u: str, session=None, probe_cache: dict = N
 def _parse_xiaohongshu(url, session):
     """小红书无水印视频与原画图集解析"""
     try:
-        resp = session.get(url, allow_redirects=True, timeout=8)
+        xhs_cookie = _merge_cookie_strings(
+            getattr(session, "headers", {}).get("Cookie", ""),
+            _get_cached_site_cookie("www.xiaohongshu.com", "xiaohongshu.com"),
+        )
+        req_hdrs = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": "https://www.xiaohongshu.com/",
+        }
+        if xhs_cookie:
+            req_hdrs["Cookie"] = xhs_cookie
+        resp = session.get(url, headers=req_hdrs, allow_redirects=True, timeout=8)
+        final_u = resp.url or url
         html = resp.text or ""
         unesc = _unescape_web_html(html)
+
+        is_xhs_blocked = (
+            "/404" in final_u
+            or "error_code=300031" in final_u
+            or "你访问的页面不见了" in html
+            or "当前笔记暂时无法浏览" in html
+            or "当前笔记暂时无法浏览" in final_u
+        )
+        if is_xhs_blocked:
+            return {
+                "success": False,
+                "title": "小红书笔记",
+                "url": url,
+                "target_browser_url": url,
+                "need_browser": True,
+                "error": "小红书触发访问校验或缺少有效 xsec_token / 登录凭证，请使用【在浏览器中打开并嗅探】或粘贴带完整 xsec_token 的分享链接",
+            }
 
         m_title = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']', html, re.I)
         title = m_title.group(1)[:60].strip() if m_title else "小红书视频"
@@ -2602,12 +2974,30 @@ def _parse_xiaohongshu(url, session):
                         _walk_xhs_imglist(v)
 
             _walk_xhs_imglist(init_state)
-            if xhs_struct_items and any(x["media_type"] in ("live_photo", "video") for x in xhs_struct_items):
-                s_res = _build_gallery_or_files_result(xhs_struct_items, xhs_title or "小红书图文实况", {"Referer": "https://www.xiaohongshu.com/"}, series_type="gallery")
+            has_xhs_video_in_html = bool(
+                re.search(r'"originVideoKey"\s*:\s*"[^"]+"', unesc)
+                or re.search(r'"masterUrl"\s*:\s*"https?://[^"]+xhscdn\.com/[^"]+\.mp4[^"]*"', unesc, re.I)
+            )
+            if xhs_struct_items and (any(x["media_type"] in ("live_photo", "video") for x in xhs_struct_items) or not has_xhs_video_in_html):
+                s_res = _build_gallery_or_files_result(xhs_struct_items, xhs_title or "小红书图文", {"Referer": "https://www.xiaohongshu.com/"}, series_type="gallery")
                 if s_res:
                     return s_res
 
-        # 1. originVideoKey 原画无水印视频直链（在反转义后文本上匹配，避免 \/ 或 \u002F 截断）
+        # 1. stream.h264 / h265 masterUrl 无水印流或 originVideoKey 原画直链（优先完整签名流）
+        m_master = re.search(r'"masterUrl"\s*:\s*"(https?://[^"]+xhscdn\.com/[^"]+\.mp4[^"]*)"', unesc, re.I)
+        if m_master:
+            v_url = _strip_kuaishou_watermark_url(m_master.group(1))
+            return {
+                "success": True,
+                "title": title,
+                "url": v_url,
+                "media_type": "video",
+                "duration": 0,
+                "resolution": "高清",
+                "headers": {"Referer": "https://www.xiaohongshu.com/"},
+                "error": ""
+            }
+
         m_video = re.search(r'"originVideoKey"\s*:\s*"([^"]+)"', unesc)
         if m_video:
             v_key = m_video.group(1).lstrip("/")
@@ -2616,21 +3006,6 @@ def _parse_xiaohongshu(url, session):
                 "success": True,
                 "title": title,
                 "url": video_url,
-                "media_type": "video",
-                "duration": 0,
-                "resolution": "高清",
-                "headers": {"Referer": "https://www.xiaohongshu.com/"},
-                "error": ""
-            }
-
-        # 1b. stream.h264 / h265 masterUrl 无水印流提取
-        m_master = re.search(r'"masterUrl"\s*:\s*"(https?://[^"]+xhscdn\.com/[^"]+\.mp4[^"]*)"', unesc, re.I)
-        if m_master:
-            v_url = _strip_kuaishou_watermark_url(m_master.group(1))
-            return {
-                "success": True,
-                "title": title,
-                "url": v_url,
                 "media_type": "video",
                 "duration": 0,
                 "resolution": "高清",
@@ -2654,7 +3029,8 @@ def _parse_xiaohongshu(url, session):
         ):
             for m in re.finditer(pat, unesc, re.I):
                 u = m.group(1).strip()
-                if any(bad in u.lower() for bad in ("avatar", "favicon", "logo", "emoji")):
+                low_u = u.lower()
+                if any(bad in low_u for bad in ("avatar", "favicon", "logo", "emoji", "fe-static.xhscdn.com", "/as/v1/", "/as/v2/", "formula-static")):
                     continue
                 stem = u.split("!")[0].split("?")[0].rsplit("/", 1)[-1] or u
                 if stem in seen_stems:
@@ -2666,6 +3042,15 @@ def _parse_xiaohongshu(url, session):
         if xhs_res:
             return xhs_res
 
+        if any(k in (html or "").lower() for k in ("h5-share/client/assets/", "open-in-browser-line-up")) and not atlas_obj:
+            return {
+                "success": False,
+                "title": title,
+                "url": final_u,
+                "target_browser_url": final_u,
+                "need_browser": True,
+                "error": "快手当前链接需网页验证或作品已失效，请点击【在浏览器中打开并嗅探】！",
+            }
         return _parse_generic_web(resp.url, session)
     except Exception as e:
         return {"success": False, "title": "", "url": "", "error": f"小红书解析异常: {e}"}
@@ -2929,14 +3314,15 @@ def _curl_get_text(url: str, headers: dict, proxy: str = "", timeout: int = 12):
     return None
 
 
-def _fetch_with_proxy_fallback(session, url: str, timeout: int = 10):
+def _fetch_with_proxy_fallback(session, url: str, timeout: int = 10, headers: dict = None):
     """优先按当前会话拉取；若直连或某代理失败/被限流，自动切换直连/本机活跃代理/curl TLS 兜底"""
     used_proxy = ""
     if session.proxies:
         used_proxy = session.proxies.get("https") or session.proxies.get("http") or ""
+    req_kw = {"headers": headers} if headers else {}
     first_err = None
     try:
-        resp = session.get(url, timeout=timeout)
+        resp = session.get(url, timeout=timeout, **req_kw)
         if resp.status_code == 200 or should_bypass_proxy(url):
             return resp, used_proxy
         if resp.status_code not in (403, 429, 502, 503):
@@ -2961,21 +3347,24 @@ def _fetch_with_proxy_fallback(session, url: str, timeout: int = 10):
     for p_url in candidates:
         try:
             if p_url:
-                resp = session.get(url, proxies={"http": p_url, "https": p_url}, timeout=timeout)
+                resp = session.get(url, proxies={"http": p_url, "https": p_url}, timeout=timeout, **req_kw)
             else:
-                resp = session.get(url, proxies={"http": None, "https": None}, timeout=timeout)
+                resp = session.get(url, proxies={"http": None, "https": None}, timeout=timeout, **req_kw)
             if resp.status_code == 200:
                 return resp, p_url
         except Exception:
             continue
     # 最终 curl.exe TLS 容灾 (应对 Schannel/OpenSSL 特定站点 TLS 断流)
+    merged_hdrs = dict(session.headers)
+    if headers:
+        merged_hdrs.update(headers)
     for p_try in ([used_proxy] if used_proxy else []) + [c for c in candidates if c != used_proxy] + [""]:
-        c_resp = _curl_get_text(url, dict(session.headers), proxy=p_try, timeout=timeout)
+        c_resp = _curl_get_text(url, merged_hdrs, proxy=p_try, timeout=timeout)
         if c_resp is not None and "_vpass=1" not in (c_resp.text or "")[:300]:
             return c_resp, p_try
     if first_err:
         raise first_err
-    return session.get(url, timeout=timeout), used_proxy
+    return session.get(url, timeout=timeout, **req_kw), used_proxy
 
 
 _GENERIC_TITLE_RE = re.compile(
@@ -3442,6 +3831,10 @@ def _parse_generic_web(url, session):
         ):
             for mv in re.finditer(pat, unescaped_html, re.I):
                 u_cand = mv.group(1)
+                if prio == 3:
+                    cand_path = u_cand.split("?")[0].split("#")[0].lower()
+                    if cand_path.endswith((".html", ".htm", ".php", ".swf")) or any(k in u_cand.lower() for k in ("player.bilibili.com", "/embed/", "player.html")):
+                        continue
                 if not _noise_stream_re.search(u_cand) and not is_excluded_by_site_preferences(final_page_url, u_cand, title):
                     if u_cand not in vid_cands:
                         vid_cands.append(u_cand)
@@ -3677,38 +4070,37 @@ def resolve_episode_media(ep: dict, proxy: str = "", extra_headers: dict = None)
     page_url = (ep.get("page_url") or "").strip()
     session = _build_session(page_url or "https://www.bilibili.com", proxy=proxy, extra_headers=extra_headers)
 
-    # B站精确 bvid + cid 极速直解析（无需重复请求 view 接口）
-    if ep.get("bvid") and ep.get("cid"):
-        headers_bili = {
-            "Referer": "https://www.bilibili.com",
-            "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0")
-        }
+    # B站精确 bvid + cid 或番剧 ep_id + cid 极速直解析（无需重复请求 view 接口）
+    if (ep.get("bvid") or (ep.get("is_pgc") and ep.get("ep_id"))) and ep.get("cid"):
+        headers_bili = _prepare_bili_headers(session)
         stream_info = _fetch_bili_playurl(
             session,
-            ep["bvid"],
+            ep.get("bvid", ""),
             int(ep["cid"]),
             headers_bili,
             is_pgc=bool(ep.get("is_pgc")),
             ep_id=int(ep.get("ep_id") or 0)
         )
         if stream_info.get("success"):
+            out_hdrs = {"Referer": "https://www.bilibili.com/", "User-Agent": headers_bili["User-Agent"]}
+            if headers_bili.get("Cookie"):
+                out_hdrs["Cookie"] = headers_bili["Cookie"]
             return {
                 "success": True,
-                "title": ep.get("title") or ep["bvid"],
+                "title": ep.get("title") or ep.get("bvid") or f"ep{ep.get('ep_id')}",
                 "url": stream_info["url"],
                 "audio_url": stream_info.get("audio_url", ""),
+                "url_list": stream_info.get("video_url_list", []),
+                "audio_url_list": stream_info.get("audio_url_list", []),
                 "media_type": stream_info.get("media_type", "bili_dash"),
                 "duration": ep.get("duration") or 0,
                 "resolution": stream_info.get("resolution", "1080P"),
-                "headers": headers_bili,
+                "headers": out_hdrs,
             }
 
     # B站音频专辑单曲 sid 精确提取
     if ep.get("audio_sid"):
-        headers_bili = {
-            "Referer": "https://www.bilibili.com",
-            "User-Agent": session.headers.get("User-Agent", "Mozilla/5.0")
-        }
+        headers_bili = _prepare_bili_headers(session)
         a_url = _fetch_bili_audio_stream(session, ep["audio_sid"], headers_bili)
         if a_url:
             return {

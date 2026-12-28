@@ -244,6 +244,8 @@ class FileDownloadTask:
         self.session = None
         self._active_proc = None
         self._throttle_break_requested = False
+        self._refresh_lock = threading.Lock()
+        self._last_refresh_ts = 0.0
 
     def trigger_throttle_break(self):
         """外部主动触发打破限速与刷新凭证"""
@@ -326,6 +328,7 @@ class FileDownloadTask:
         统一处理 401/403/412 响应：
         - 响应是验证码/风控页面：刷新凭证，并按需提示到浏览器完成人机验证；
         - 响应体为空（CDN 直接拒绝该链接，如抖音会话签名链）：如实记录状态码，不再误报人机验证。
+        - 多线程并发触发时串行化并节流（5s 内仅刷新一次），防止并发踩踏 headers。
         """
         status = int(r.status_code)
         self._last_reject_status = status
@@ -335,11 +338,15 @@ class FileDownloadTask:
                 self.on_log(f"{label}遇到 HTTP {status} 访问被拦截，正在跟随浏览器自动刷新 Token/Cookie...")
             else:
                 self.on_log(f"{label}遇到 HTTP {status}：目标 CDN 拒绝了该链接（链接鉴权失效或已过期），正在刷新凭证重试...")
-        try:
-            from .download_stream import refresh_task_credentials
-            refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
-        except Exception:
-            pass
+        with self._refresh_lock:
+            now_r = time.time()
+            if now_r - self._last_refresh_ts >= 5.0:
+                self._last_refresh_ts = now_r
+                try:
+                    from .download_stream import refresh_task_credentials
+                    refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
+                except Exception:
+                    pass
         if challenge and mark_abnormal:
             try:
                 from .server import record_access_abnormality
@@ -757,7 +764,7 @@ class FileDownloadTask:
             if cur_start > end_byte:
                 return
 
-            max_retries = 3
+            max_retries = 5
             mode = "ab" if cur_start > start_byte else "wb"
 
             for attempt in range(max_retries):
@@ -766,13 +773,24 @@ class FileDownloadTask:
                 try:
                     chunk_headers = dict(headers)
                     chunk_headers["Range"] = f"bytes={cur_start}-{end_byte}"
-                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=(8, 18)) as r:
+                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=(10, 25)) as r:
+                        if r.status_code == 429:
+                            ra = 0.0
+                            try:
+                                ra = float(r.headers.get("Retry-After", 0) or 0)
+                            except Exception:
+                                ra = 0.0
+                            time.sleep(min(max(ra, 1.5 + attempt * 1.2), 10.0))
+                            continue
                         if r.status_code in (401, 403, 412):
                             self._handle_rejected_response(r, label=f"[分块 {idx}] ", mark_abnormal=attempt >= max_retries - 2)
                             headers.update(self.task_data.get("headers", {}))
                             chunk_headers.update(headers)
                             time.sleep(1.0)
                             continue
+                        if r.status_code == 200 and cur_start > start_byte:
+                            # 服务器忽略 Range 返回了完整 200 响应：绝不能以 ab 追加，避免分块数据错位损坏
+                            raise IOError("服务器不支持断点 Range 续传 (返回 HTTP 200)")
                         if r.status_code not in (200, 206):
                             r.raise_for_status()
                         with open(part_path, mode) as f:
@@ -891,14 +909,27 @@ class FileDownloadTask:
                     cur_headers["Range"] = f"bytes={cur_dl}-"
                     mode = "ab"
 
-                with self.session.get(url, headers=cur_headers, stream=True, timeout=(8, 20)) as r:
+                with self.session.get(url, headers=cur_headers, stream=True, timeout=(10, 25)) as r:
+                    if r.status_code == 429:
+                        ra = 0.0
+                        try:
+                            ra = float(r.headers.get("Retry-After", 0) or 0)
+                        except Exception:
+                            ra = 0.0
+                        time.sleep(min(max(ra, 1.5 + attempt * 1.2), 10.0))
+                        continue
                     if r.status_code in (401, 403, 412):
                         self._handle_rejected_response(r, mark_abnormal=attempt >= max_retries - 2)
                         headers.update(self.task_data.get("headers", {}))
                         cur_headers.update(headers)
                         time.sleep(1.0)
                         continue
-                    if r.status_code not in (200, 206):
+                    if r.status_code == 200 and mode == "ab":
+                        # 服务器忽略 Range 返回完整文件，重新覆写避免内容翻倍损坏
+                        mode = "wb"
+                        cur_dl = 0
+                        last_dl = 0
+                    elif r.status_code not in (200, 206):
                         r.raise_for_status()
                     if total_size <= 0:
                         cl = r.headers.get("Content-Length")
@@ -1514,14 +1545,27 @@ class FileDownloadTask:
                     cur_headers["Range"] = f"bytes={cur_dl}-"
                     mode = "ab"
 
-                with self.session.get(url, headers=cur_headers, stream=True, timeout=(8, 20)) as r:
+                with self.session.get(url, headers=cur_headers, stream=True, timeout=(10, 25)) as r:
+                    if r.status_code == 429:
+                        ra = 0.0
+                        try:
+                            ra = float(r.headers.get("Retry-After", 0) or 0)
+                        except Exception:
+                            ra = 0.0
+                        time.sleep(min(max(ra, 1.5 + attempt * 1.2), 10.0))
+                        continue
                     if r.status_code in (401, 403, 412):
                         self._handle_rejected_response(r, mark_abnormal=attempt >= max_retries - 2)
                         headers.update(self.task_data.get("headers", {}))
                         cur_headers.update(headers)
                         time.sleep(1.0)
                         continue
-                    if r.status_code not in (200, 206):
+                    if r.status_code == 200 and mode == "ab":
+                        # 服务器忽略 Range 返回完整文件，重新覆写避免内容翻倍损坏
+                        mode = "wb"
+                        cur_dl = 0
+                        last_dl = 0
+                    elif r.status_code not in (200, 206):
                         r.raise_for_status()
                     if total_size <= 0:
                         cl = r.headers.get("Content-Length")

@@ -1256,6 +1256,14 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 prev_meta["indexing"] = "0based" if use_0based else "1based"
             else:
                 use_0based = (prev_meta["indexing"] == "0based")
+            if isinstance(disc_map, dict) and disc_map:
+                merged_disc = dict(prev_meta.get("disc_groups") or {})
+                for dk, dv in disc_map.items():
+                    merged_disc[str(dk)] = dv
+                prev_meta["disc_groups"] = merged_disc
+                disc_map = merged_disc
+            elif isinstance(prev_meta.get("disc_groups"), dict):
+                disc_map = prev_meta["disc_groups"]
             with open(meta_p, "w", encoding="utf-8") as wmf:
                 json.dump(prev_meta, wmf, ensure_ascii=False, indent=2)
         except Exception:
@@ -1289,7 +1297,11 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         all_seg_files = []
         for r_dir, _, files in os.walk(sess_dir):
             for fn in files:
-                if fn.lower().endswith((".ts", ".m4s", ".mp4")) and not fn.startswith(("_", "combined")):
+                low_fn = fn.lower()
+                if (
+                    low_fn.endswith((".ts", ".m4s", ".mp4"))
+                    and not low_fn.startswith(("_", "combined", "init"))
+                ):
                     all_seg_files.append(os.path.join(r_dir, fn))
 
         def _seg_sort_key(p):
@@ -1314,14 +1326,15 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
 
         has_other_history = (len(seg_files) < len(all_seg_files))
 
+        # 无论 current_only 还是 with_existing，只要存在 discontinuity 分组信息均按真实分片序号分组，保证 1-500 + 501-1000 时长准确
         groups = []
-        if isinstance(disc_map, dict) and disc_map and merge_scope == "current_only":
+        if isinstance(disc_map, dict) and disc_map:
             cur_g = None
             for sp in seg_files:
                 nums = re.findall(r"\d+", os.path.basename(sp))
                 idx_num = int(nums[-1]) if nums else -1
                 idx_key = str((idx_num + 1) if use_0based else idx_num)
-                grp_val = disc_map.get(idx_key, 0)
+                grp_val = disc_map.get(idx_key, cur_g if cur_g is not None else 0)
                 if cur_g is None or grp_val != cur_g:
                     groups.append([sp])
                     cur_g = grp_val
@@ -1529,22 +1542,22 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 # 直连极速优先：跟随系统/自动模式下先 1.2s 快测目标直连是否通畅，通畅直接走直连拉满宽带（避免慢速代理把 64 线程锁死在 2-3MB/s），仅直连受阻才走系统/本地代理
                 direct_ok = False
                 _req_h = {k: v for k, v in headers.items() if v}
-                try:
-                    import requests as _rq
-                    _ds = _rq.Session()
+                import requests as _rq
+                with _rq.Session() as _ds:
                     _ds.trust_env = False
-                    _pr = _ds.head(url, headers=_req_h, allow_redirects=True, timeout=1.5)
-                    if _pr.status_code < 500:
-                        direct_ok = True
-                except Exception:
                     try:
-                        _gh = dict(_req_h)
-                        _gh["Range"] = "bytes=0-0"
-                        with _ds.get(url, headers=_gh, stream=True, timeout=1.5) as _gr:
-                            if _gr.status_code < 500:
-                                direct_ok = True
+                        _pr = _ds.head(url, headers=_req_h, allow_redirects=True, timeout=1.5)
+                        if _pr.status_code < 500:
+                            direct_ok = True
                     except Exception:
-                        pass
+                        try:
+                            _gh = dict(_req_h)
+                            _gh["Range"] = "bytes=0-0"
+                            with _ds.get(url, headers=_gh, stream=True, timeout=1.5) as _gr:
+                                if _gr.status_code < 500:
+                                    direct_ok = True
+                        except Exception:
+                            pass
                 if direct_ok:
                     final_proxy = "direct"
                 else:

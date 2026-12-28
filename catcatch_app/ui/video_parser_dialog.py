@@ -708,6 +708,10 @@ class VideoParserDialog(QDialog):
             or _infer_url_extension(url, default_ext=(".jpg" if media_type == "image" else (".m4a" if media_type == "audio" else ".mp4"))).lstrip(".")
         )
 
+        raw_input_txt = self.input_edit.toPlainText().strip()
+        m_page_u = re.search(r'https?://[^\s<>"]+', raw_input_txt)
+        clean_page_url = self._current_result.get("page_url") or (m_page_u.group(0) if m_page_u else raw_input_txt)
+
         task_info = {
             "url": url,
             "audio_url": audio_url,
@@ -722,7 +726,7 @@ class VideoParserDialog(QDialog):
             "format": fmt,
             "target_format": self._current_result.get("target_format", ""),
             "headers": headers,
-            "pageUrl": self.input_edit.toPlainText().strip(),
+            "pageUrl": clean_page_url,
             "danmaku_merge_mode": self.dm_mode_combo.currentData() or "",
             "danmaku_source": self.input_edit.toPlainText().strip() or url,
             "excluded_segments": getattr(self, "_excluded_segments", []),

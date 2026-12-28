@@ -72,32 +72,60 @@ def _inspect_tmp_m3u8_and_segments(tmp_dir):
         if raw_m3u8:
             break
 
-    disc_indices = set()
+    meta_path = os.path.join(tmp_dir, "seg_meta.json")
+    indexing = "1based"
+    meta_disc_groups = {}
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                meta = json.load(mf)
+            expected_dur = float(meta.get("expected_duration") or 0.0)
+            indexing = meta.get("indexing") or "1based"
+            if isinstance(meta.get("disc_groups"), dict):
+                meta_disc_groups = meta["disc_groups"]
+        except Exception:
+            pass
+
+    raw_seg_durs = {}
+    raw_seg_groups = {}
     if raw_m3u8 and os.path.isfile(raw_m3u8):
         try:
+            m3u8_dur_sum = 0.0
             with open(raw_m3u8, "r", encoding="utf-8", errors="ignore") as f:
                 seg_idx = 0
+                cur_grp = 0
+                cur_dur = 0.0
                 for line in f:
                     ls = line.strip()
                     if ls.startswith("#EXTINF:"):
                         try:
-                            expected_dur += float(ls.split(":", 1)[1].split(",", 1)[0].strip())
+                            cur_dur = float(ls.split(":", 1)[1].split(",", 1)[0].strip())
+                            m3u8_dur_sum += cur_dur
                         except Exception:
-                            pass
+                            cur_dur = 0.0
                     elif ls.startswith("#EXT-X-DISCONTINUITY"):
                         has_disc = True
-                        disc_indices.add(seg_idx)
+                        if seg_idx > 0:
+                            cur_grp += 1
                     elif ls and not ls.startswith("#"):
+                        raw_seg_durs[seg_idx] = cur_dur
+                        raw_seg_groups[seg_idx] = cur_grp
                         seg_idx += 1
+                        cur_dur = 0.0
+            if m3u8_dur_sum > 0:
+                expected_dur = m3u8_dur_sum
         except Exception:
             pass
 
-    # 收集临时目录中的媒体分片文件（按数字顺序排序）
+    # 收集临时目录中的媒体分片文件（排除初始化头 init.mp4/init.m4s，按数字顺序排序）
     media_files = []
     for root, _, files in os.walk(tmp_dir):
         for fn in files:
             low = fn.lower()
-            if low.endswith((".ts", ".m4s")) and not low.startswith(("combined", "_")):
+            if (
+                low.endswith((".ts", ".m4s"))
+                and not low.startswith(("combined", "_", "init"))
+            ):
                 media_files.append(os.path.join(root, fn))
 
     def _nat_key(p):
@@ -106,25 +134,47 @@ def _inspect_tmp_m3u8_and_segments(tmp_dir):
         return (int(nums[-1]) if nums else 0, bn)
 
     media_files.sort(key=_nat_key)
-    meta_path = os.path.join(tmp_dir, "seg_meta.json")
-    if expected_dur <= 0 and os.path.isfile(meta_path):
-        try:
-            with open(meta_path, "r", encoding="utf-8") as mf:
-                meta = json.load(mf)
-            expected_dur = float(meta.get("expected_duration") or 0.0)
-        except Exception:
-            pass
 
     if media_files:
-        if disc_indices:
+        raw_nums = []
+        for fp in media_files:
+            nums = re.findall(r"\d+", os.path.basename(fp))
+            if nums:
+                raw_nums.append(int(nums[-1]))
+        if indexing != "0based" and (os.path.exists(os.path.join(tmp_dir, "segment_00000.ts")) or (0 in raw_nums)):
+            indexing = "0based"
+
+        # 按每个分片的真实编号映射其 #EXT-X-DISCONTINUITY 分组，避免区间/删片下载时分组边界错位
+        if raw_seg_groups or meta_disc_groups:
             cur_g = []
-            for idx, fp in enumerate(media_files):
-                if idx in disc_indices and cur_g:
+            prev_gid = None
+            matched_dur_sum = 0.0
+            matched_dur_cnt = 0
+            for fp in media_files:
+                nums = re.findall(r"\d+", os.path.basename(fp))
+                raw_n = int(nums[-1]) if nums else 0
+                idx0 = raw_n if indexing == "0based" else max(0, raw_n - 1)
+                idx1 = idx0 + 1
+                if idx0 in raw_seg_groups:
+                    gid = raw_seg_groups[idx0]
+                elif str(idx1) in meta_disc_groups:
+                    gid = meta_disc_groups[str(idx1)]
+                else:
+                    gid = prev_gid if prev_gid is not None else 0
+                if idx0 in raw_seg_durs:
+                    matched_dur_sum += raw_seg_durs[idx0]
+                    matched_dur_cnt += 1
+                if prev_gid is not None and gid != prev_gid and cur_g:
                     seg_groups.append(cur_g)
                     cur_g = []
                 cur_g.append(fp)
+                prev_gid = gid
             if cur_g:
                 seg_groups.append(cur_g)
+            if matched_dur_cnt > 0 and matched_dur_sum > 0:
+                expected_dur = matched_dur_sum
+            if len(seg_groups) > 1:
+                has_disc = True
         else:
             seg_groups = [media_files]
 
@@ -524,6 +574,9 @@ def analyze_m3u8_segments(m3u8_url: str, headers: dict = None, proxy: str = "", 
         cur_disc = 0
         media_seq = 0
         map_url = ""
+        map_byterange = ""
+        has_byterange = False
+        cur_byterange = ""
         seg_entries = []
         for raw_l in lines:
             l = raw_l.strip()
@@ -542,10 +595,14 @@ def analyze_m3u8_segments(m3u8_url: str, headers: dict = None, proxy: str = "", 
                     cur_dur = float(l.split(":", 1)[1].split(",", 1)[0].strip())
                 except Exception:
                     cur_dur = 0.0
+            elif l.startswith("#EXT-X-BYTERANGE:"):
+                has_byterange = True
+                cur_byterange = l.split(":", 1)[1].strip()
             elif l.startswith("#EXT-X-MAP:"):
                 mu = _parse_attr(l, "URI")
                 if mu:
                     map_url = urljoin(base_url, mu)
+                map_byterange = _parse_attr(l, "BYTERANGE")
             elif l.startswith("#EXT-X-KEY:"):
                 method = _parse_attr(l, "METHOD").upper()
                 if method == "NONE" or not method:
@@ -556,8 +613,9 @@ def analyze_m3u8_segments(m3u8_url: str, headers: dict = None, proxy: str = "", 
             elif not l.startswith("#"):
                 full_u = urljoin(base_url, l)
                 idx0 = len(seg_entries)
-                seg_entries.append((idx0, full_u, cur_key, media_seq + idx0, cur_disc, cur_dur, None))
+                seg_entries.append((idx0, full_u, cur_key, media_seq + idx0, cur_disc, cur_dur, cur_byterange))
                 cur_dur = 0.0
+                cur_byterange = ""
 
         ad_set, reasons = detect_m3u8_ad_indices(seg_entries)
         segs_out = []
@@ -587,6 +645,7 @@ def analyze_m3u8_segments(m3u8_url: str, headers: dict = None, proxy: str = "", 
                 "key_url": k_info[1] or "",
                 "key_iv": k_info[2] or "",
                 "map_url": map_url,
+                "byterange": e[6] or "",
             })
             g = groups_map.setdefault(d_grp, {
                 "group": d_grp, "count": 0, "duration": 0.0, "prefix": prefix,
@@ -604,6 +663,8 @@ def analyze_m3u8_segments(m3u8_url: str, headers: dict = None, proxy: str = "", 
             "success": True,
             "playlist_url": base_url,
             "map_url": map_url,
+            "map_byterange": map_byterange,
+            "has_byterange": has_byterange,
             "total_segments": len(segs_out),
             "total_duration": round(sum(s["duration"] for s in segs_out), 2),
             "ad_count": len(ad_set),
@@ -620,6 +681,7 @@ def write_filtered_m3u8(ana: dict, excluded_indices: set, out_path: str) -> tupl
     """
     将 analyze_m3u8_segments 解析结果剔除广告/指定分片后，写出带完整绝对地址与精确加密 IV 的本地 VOD m3u8，
     使 N_m3u8DL-RE.exe 可以全速原生并发下载去广告后的播放列表（避免退回低速纯 Python 引擎）。
+    同时保留 #EXT-X-BYTERANGE、#EXT-X-MAP BYTERANGE 以及原播放列表查询鉴权参数。
     返回: (ok: bool, kept_count: int, skipped_count: int)
     """
     import math
@@ -631,21 +693,32 @@ def write_filtered_m3u8(ana: dict, excluded_indices: set, out_path: str) -> tupl
     if not kept:
         return False, 0, len(segs)
 
+    playlist_url = (ana.get("playlist_url") or "").strip()
+    pl_query = playlist_url.split("?", 1)[1] if "?" in playlist_url else ""
+
+    def _with_pl_params(u: str) -> str:
+        u = str(u or "").strip()
+        if u and pl_query and "?" not in u and u.startswith(("http://", "https://")):
+            return f"{u}?{pl_query}"
+        return u
+
+    has_br = bool(ana.get("has_byterange")) or any(bool(s.get("byterange")) for s in kept)
     max_dur = max([float(s.get("duration") or 0.0) for s in kept] + [1.0])
     target_dur = max(1, int(math.ceil(max_dur)))
     lines = [
         "#EXTM3U",
-        "#EXT-X-VERSION:3",
+        f"#EXT-X-VERSION:{4 if has_br else 3}",
         f"#EXT-X-TARGETDURATION:{target_dur}",
         "#EXT-X-MEDIA-SEQUENCE:0",
         "#EXT-X-PLAYLIST-TYPE:VOD",
     ]
-    map_url = (ana.get("map_url") or "").strip()
+    map_url = _with_pl_params(ana.get("map_url") or "")
+    map_br = (ana.get("map_byterange") or "").strip()
     if map_url:
-        lines.append(f'#EXT-X-MAP:URI="{map_url}"')
+        br_attr = f',BYTERANGE="{map_br}"' if map_br else ""
+        lines.append(f'#EXT-X-MAP:URI="{map_url}"{br_attr}')
 
     prev_grp = None
-    prev_seq = None
     prev_key_tag = None
     for s in kept:
         cur_grp = s.get("group")
@@ -653,7 +726,7 @@ def write_filtered_m3u8(ana: dict, excluded_indices: set, out_path: str) -> tupl
             lines.append("#EXT-X-DISCONTINUITY")
         cur_seq = int(s.get("seq") or 0)
         k_method = (s.get("key_method") or "").strip().upper()
-        k_url = (s.get("key_url") or "").strip()
+        k_url = _with_pl_params(s.get("key_url") or "")
         k_iv = (s.get("key_iv") or "").strip()
         if not k_method or k_method == "NONE" or not k_url:
             key_tag = "#EXT-X-KEY:METHOD=NONE"
@@ -669,9 +742,11 @@ def write_filtered_m3u8(ana: dict, excluded_indices: set, out_path: str) -> tupl
                 prev_key_tag = key_tag
         dur = float(s.get("duration") or 0.0)
         lines.append(f"#EXTINF:{dur:.3f},")
-        lines.append(str(s.get("url") or "").strip())
+        seg_br = (s.get("byterange") or "").strip()
+        if seg_br:
+            lines.append(f"#EXT-X-BYTERANGE:{seg_br}")
+        lines.append(_with_pl_params(s.get("url") or ""))
         prev_grp = cur_grp
-        prev_seq = cur_seq
 
     lines.append("#EXT-X-ENDLIST")
     try:
@@ -1041,6 +1116,8 @@ class StreamDownloadTask:
         self.on_finished = on_finished  # cb(success, message, output_file)
         
         self.process = None
+        self._proc_lock = threading.Lock()
+        self._active_curl_procs = set()
         self._is_cancelled = False
         self._thread = None
         self.output_file = ""
@@ -1050,23 +1127,35 @@ class StreamDownloadTask:
         self._skip_append_params = False
         self._rate_limit_retried = False
         self._duration_repair_attempted = False
+        self._last_had_429 = False
+        self._proxy_fallback_tried = False
+        self._cli_retry_depth = 0
+
+    def _kill_proc(self, proc):
+        if not proc:
+            return
+        try:
+            if os.name == 'nt':
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW
+                )
+            else:
+                proc.terminate()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def trigger_throttle_break(self):
         """外部主动触发打破限速与刷新凭证"""
         self._manual_throttle_break_requested = True
-        if self.process:
-            try:
-                if os.name == 'nt':
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(self.process.pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW
-                    )
-                else:
-                    self.process.kill()
-            except Exception:
-                pass
+        with self._proc_lock:
+            proc = self.process
+        self._kill_proc(proc)
 
     def start(self):
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -1074,23 +1163,14 @@ class StreamDownloadTask:
 
     def cancel(self):
         self._is_cancelled = True
-        proc = self.process
+        with self._proc_lock:
+            proc = self.process
+            curls = list(self._active_curl_procs)
+            self._active_curl_procs.clear()
+        self._kill_proc(proc)
+        for cp in curls:
+            self._kill_proc(cp)
         if proc:
-            try:
-                if os.name == 'nt':
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW
-                    )
-                else:
-                    proc.terminate()
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
             try:
                 if proc.stdout:
                     proc.stdout.close()
@@ -1244,22 +1324,22 @@ class StreamDownloadTask:
         elif proxy and config.get("proxy_mode", "none") != "manual" and task_p.upper() in ("SYSTEM", "__SYSTEM__", "AUTO", "DEFAULT", "GLOBAL", ""):
             _req_h = {k: v for k, v in (self.task_data.get("headers") or {}).items() if v}
             _direct_ok = False
-            try:
-                _ds = requests.Session()
+            with requests.Session() as _ds:
                 _ds.trust_env = False
-                _pr = _ds.head(url, headers=_req_h, allow_redirects=True, timeout=1.5)
-                if _pr.status_code < 500:
-                    _direct_ok = True
-            except Exception:
-                # 部分国内 CDN 会丢弃 HEAD 请求，补充 1 字节 Range GET 快速探测，避免误走慢速代理
                 try:
-                    _gh = dict(_req_h)
-                    _gh["Range"] = "bytes=0-0"
-                    with _ds.get(url, headers=_gh, stream=True, timeout=1.5) as _gr:
-                        if _gr.status_code < 500:
-                            _direct_ok = True
+                    _pr = _ds.head(url, headers=_req_h, allow_redirects=True, timeout=1.5)
+                    if _pr.status_code < 500:
+                        _direct_ok = True
                 except Exception:
-                    pass
+                    # 部分国内 CDN 会丢弃 HEAD 请求，补充 1 字节 Range GET 快速探测，避免误走慢速代理
+                    try:
+                        _gh = dict(_req_h)
+                        _gh["Range"] = "bytes=0-0"
+                        with _ds.get(url, headers=_gh, stream=True, timeout=1.5) as _gr:
+                            if _gr.status_code < 500:
+                                _direct_ok = True
+                    except Exception:
+                        pass
             if _direct_ok:
                 if self.on_log:
                     self.on_log("[极速直连] 探测到当前视频直连畅通，跳过本地代理限速节点并启用全速下载")
@@ -1322,8 +1402,8 @@ class StreamDownloadTask:
             # 关键：仅当直接拉取远程 M3U8 时附加 --append-url-params；本地 filtered.m3u8 内已是完整分片地址，不再重复附加
             if not self._skip_append_params and cli_input == url:
                 cmd.append("--append-url-params")
-            retry_cnt = "10" if self._rate_limit_retried else "3"
-            req_timeout = "15" if self._rate_limit_retried else "10"
+            retry_cnt = "12" if self._rate_limit_retried else "8"
+            req_timeout = "25" if self._rate_limit_retried else "15"
             cmd.extend(["--download-retry-count", retry_cnt])
             cmd.extend(["--http-request-timeout", req_timeout])
 
@@ -1443,7 +1523,11 @@ class StreamDownloadTask:
         try:
             # 注意: 工作目录 cwd 必须设为 save_dir，绝对不能设为 task_tmp_dir 或 temp_segments_dir！
             # 否则 Windows 会锁定当前工作目录句柄，导致下载完成时下载器 SafeDeleteDir 抛出 IOException (being used by another process)
-            self.process = subprocess.Popen(
+            if self._is_cancelled:
+                if self.on_finished:
+                    self.on_finished(False, "任务已手动取消", "")
+                return
+            proc_tmp = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -1455,6 +1539,13 @@ class StreamDownloadTask:
                 bufsize=1,
                 creationflags=creationflags
             )
+            with self._proc_lock:
+                if self._is_cancelled:
+                    self._kill_proc(proc_tmp)
+                    if self.on_finished:
+                        self.on_finished(False, "任务已手动取消", "")
+                    return
+                self.process = proc_tmp
 
             ansi_pattern = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
             
@@ -1611,9 +1702,9 @@ class StreamDownloadTask:
                     if not line:
                         continue
 
-                        if "429" in line and ("Too Many Requests" in line or "Response status code" in line or "HTTP" in line):
-                            rate_limit_hits += 1
-                            self._last_had_429 = True
+                    if "429" in line and ("Too Many Requests" in line or "Response status code" in line or "HTTP" in line):
+                        rate_limit_hits += 1
+                        self._last_had_429 = True
                     if "ERROR: Failed" in line or "分片数量校验不通过" in line or "TaskFailed" in line:
                         cli_explicit_fail = True
                     if any(k in line for k in ("Muxing", "Cleaning files", "二进制合并", "Done")):
@@ -1700,22 +1791,23 @@ class StreamDownloadTask:
                             peak_bps = smooth_bps
 
                         # --- 核心机制：智能打破限速 (Active Throttle Breaking) ---
-                        # 识别 CDN 针对长连接 Token 桶耗尽、单片鉴权失效所施加的 300~500 KB/s 恶性限速
-                        # 当检测到限速持续达标时，主动重置连接并刷新凭证，促使 CDN 重置带宽突发桶
+                        # 仅在确实持续跌入 CDN 极低限速区间 (30~300 KB/s) 且非 HTTP 429 频控时才重建链路，
+                        # 避免因正常网速波动 (如 10MB/s -> 2MB/s) 误杀 N_m3u8DL-RE 导致分片重试与任务失败
                         if (not self._is_cancelled and
-                            self._throttle_break_count < 3 and
-                            now - cli_start_time >= 14.0 and
+                            rate_limit_hits == 0 and
+                            self._throttle_break_count < 2 and
+                            now - cli_start_time >= 20.0 and
                             percent < 97.0 and
                             (tot_parts <= 0 or tot_parts - cur_parts > 6) and
-                            (now - self._last_throttle_break_time >= 45.0)):
+                            (now - self._last_throttle_break_time >= 60.0)):
                             
-                            is_in_throttle_zone = (40 * 1024 <= smooth_bps <= 350 * 1024)
-                            is_speed_suppressed = (peak_bps > 1.8 * 1024 * 1024 and smooth_bps < peak_bps * 0.2) or (now - cli_start_time >= 20.0 and is_in_throttle_zone)
+                            is_in_throttle_zone = (30 * 1024 <= smooth_bps <= 300 * 1024)
+                            is_speed_suppressed = (peak_bps > 2.0 * 1024 * 1024 and smooth_bps < peak_bps * 0.15) or (now - cli_start_time >= 30.0 and is_in_throttle_zone)
                             
                             if is_in_throttle_zone and is_speed_suppressed:
                                 if low_speed_start_time <= 0:
                                     low_speed_start_time = now
-                                elif now - low_speed_start_time >= 12.0:
+                                elif now - low_speed_start_time >= 15.0:
                                     throttle_break_triggered = True
                                     self._throttle_break_count += 1
                                     self._last_throttle_break_time = now
@@ -1723,13 +1815,7 @@ class StreamDownloadTask:
                                         self.on_log(
                                             f"[智能打破限速 #{self._throttle_break_count}] 检测到传输速率持续受限于 {format_size(smooth_bps)}/s (CDN限流区间)！正在自动刷新会话 Token 并重建极速传输链路..."
                                         )
-                                    try:
-                                        if os.name == 'nt':
-                                            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.process.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-                                        else:
-                                            self.process.kill()
-                                    except Exception:
-                                        pass
+                                    self._kill_proc(self.process)
                                     break
                             else:
                                 low_speed_start_time = 0.0
@@ -1817,7 +1903,8 @@ class StreamDownloadTask:
                     self.on_finished(False, "任务已手动取消", "")
                 return
 
-            if dead_proxy_detected and not self._is_cancelled:
+            if dead_proxy_detected and not self._is_cancelled and self._cli_retry_depth < 5:
+                self._cli_retry_depth += 1
                 actives = detect_local_active_proxies(force_refresh=True)
                 new_p = ""
                 for act in actives:
@@ -1831,7 +1918,8 @@ class StreamDownloadTask:
                 self.task_data["proxy"] = new_p
                 return self._run_cli(cli_path)
 
-            if throttle_break_triggered and not self._is_cancelled:
+            if throttle_break_triggered and not self._is_cancelled and self._cli_retry_depth < 5:
+                self._cli_retry_depth += 1
                 # 刷新凭证、源站 Cookie 与 Token（清理旧 filtered.m3u8 避免沿用过期签名）
                 self._filtered_m3u8_path = ""
                 refresh_task_credentials(self.task_data, proxy=proxy, on_log=self.on_log)
@@ -2173,6 +2261,7 @@ class StreamDownloadTask:
 
         req_threads = int(self.task_data.get("thread_count") or config.get("max_threads_per_task", 16) or 16)
         session = get_requests_session(proxy, pool_size=max(64, req_threads * 2))
+        curl_sem = threading.BoundedSemaphore(4)
         rate_limit_lock = threading.Lock()
         cooldown_until = 0.0
         rate_limit_strikes = 0
@@ -2221,6 +2310,7 @@ class StreamDownloadTask:
                 return data
 
             # 1. 优先采用 requests 连接池 (原生支持 socks5h/http/直连，避免 SOCKS5 下 urllib 崩溃与 TLS 重复握手)
+            need_curl_fb = True
             try:
                 r = session.get(target_url, headers=req_hdrs, timeout=timeout)
                 if r.status_code == 429:
@@ -2233,12 +2323,17 @@ class StreamDownloadTask:
                     return None
                 if r.status_code in (200, 206):
                     return _maybe_slice(r.content, r.status_code)
+                if r.status_code in (404, 410):
+                    need_curl_fb = False
+                elif r.status_code == 403 and len(r.content or b"") == 0:
+                    need_curl_fb = False
             except Exception:
                 pass
 
-            # 2. 回退采用系统内置 curl.exe (直连时显式传入 --noproxy "*" 避免被环境变量劫持)
+            # 2. 回退采用系统内置 curl.exe (受信号量限制最多 4 并发，杜绝瞬间拉起几十个 curl.exe 进程)
             curl_bin = shutil.which("curl") or "C:\\Windows\\System32\\curl.exe"
-            if os.path.exists(curl_bin):
+            if need_curl_fb and os.path.exists(curl_bin) and curl_sem.acquire(timeout=2.0):
+                proc_c = None
                 try:
                     cmd_c = [curl_bin, "-s", "-L", "-w", "\n%{http_code}", "--connect-timeout", str(int(timeout)), "-m", str(int(timeout * 2))]
                     c_proxy = _curl_proxy_arg(proxy)
@@ -2251,10 +2346,17 @@ class StreamDownloadTask:
                             cmd_c.extend(["-H", f"{k}: {v}"])
                     cmd_c.append(target_url)
                     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                    res = subprocess.run(cmd_c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags, timeout=timeout + 5)
-                    if res.returncode == 0 and res.stdout:
-                        parts = res.stdout.rsplit(b"\n", 1)
-                        body_bytes = parts[0] if len(parts) == 2 else res.stdout
+                    proc_c = subprocess.Popen(cmd_c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+                    with self._proc_lock:
+                        self._active_curl_procs.add(proc_c)
+                    try:
+                        out_c, _err_c = proc_c.communicate(timeout=timeout + 5)
+                    except subprocess.TimeoutExpired:
+                        self._kill_proc(proc_c)
+                        out_c = b""
+                    if proc_c.returncode == 0 and out_c:
+                        parts = out_c.rsplit(b"\n", 1)
+                        body_bytes = parts[0] if len(parts) == 2 else out_c
                         code_str = parts[1].strip().decode("ascii", errors="ignore") if len(parts) == 2 else ""
                         if code_str == "429":
                             note_rate_limit()
@@ -2263,6 +2365,11 @@ class StreamDownloadTask:
                             return _maybe_slice(body_bytes, int(code_str))
                 except Exception:
                     pass
+                finally:
+                    if proc_c is not None:
+                        with self._proc_lock:
+                            self._active_curl_procs.discard(proc_c)
+                    curl_sem.release()
 
             # 3. 兜底采用 urllib.request (仅直连或 HTTP/HTTPS 代理，绝不传 socks5 以防 unknown url type)
             if not proxy or proxy.lower().startswith(("http://", "https://")):
@@ -2527,14 +2634,46 @@ class StreamDownloadTask:
                 raise Exception("未从 M3U8 中解析到任何分片 TS 地址")
 
             raw_total_count = len(ts_entries)
-            # 智能去广告 & 用户自定义剔除分片（支持用户选择保留全部不操作）
+            full_ts_entries = list(ts_entries)
+            # 保存完整原始子清单供任务详情查看缺失分片与后续补齐
+            try:
+                raw_save_path = os.path.join(tmp_dir, "raw.m3u8")
+                with open(raw_save_path, "w", encoding="utf-8") as rf:
+                    rf.write("\n".join(lines))
+            except Exception:
+                pass
+
+            # 关键修复：先按原始 1-based 分片号截取用户指定区间 (如 1-500, 501-1000)，再执行排除/去广告过滤，
+            # 彻底避免先删广告导致编号整体偏移、分片重复/漏下与总时长不一致！
+            s_idx = 1
+            e_idx = raw_total_count
+            raw_seg_start = self.task_data.get("segment_start")
+            raw_seg_end = self.task_data.get("segment_end")
+            is_manual_range = bool(raw_seg_start or raw_seg_end)
+            if is_manual_range:
+                s_idx = max(1, int(raw_seg_start or 1))
+                e_idx = min(raw_total_count, int(raw_seg_end or raw_total_count))
+                if s_idx > e_idx:
+                    s_idx, e_idx = e_idx, s_idx
+                ts_entries = [e for e in full_ts_entries if s_idx <= (e[0] + 1) <= e_idx]
+                if self.on_log:
+                    self.on_log(f"[区间分片] 已按原始编号截取分片范围 #{s_idx} ~ #{e_idx} (共 {len(ts_entries)}/{raw_total_count} 片)")
+
+            # 智能去广告 & 用户自定义剔除分片（手动区间下载仅在任务显式开启 auto_filter_ads=True 时才自动去广告）
             manual_excl = {int(x) for x in (self.task_data.get("excluded_segments") or []) if int(x) > 0}
             auto_ads = set()
-            if is_ad_filter_enabled(self.task_data):
-                auto_ads, ad_reasons = detect_m3u8_ad_indices(ts_entries)
-                if auto_ads and self.on_log:
-                    _, ad_rng = format_index_ranges(sorted(auto_ads))
-                    self.on_log(f"[智能去广告] 已识别并跳过 {len(auto_ads)} 个疑似广告片段 ({ad_rng})")
+            run_auto_ad_filter = (
+                self.task_data.get("auto_filter_ads") is True
+                if is_manual_range
+                else is_ad_filter_enabled(self.task_data)
+            )
+            if run_auto_ad_filter:
+                # 基于完整清单计算广告索引，避免仅看区间局部误判
+                auto_ads, ad_reasons = detect_m3u8_ad_indices(full_ts_entries)
+                in_range_ads = sorted(auto_ads & {(e[0] + 1) for e in ts_entries})
+                if in_range_ads and self.on_log:
+                    _, ad_rng = format_index_ranges(in_range_ads)
+                    self.on_log(f"[智能去广告] 已识别并跳过 {len(in_range_ads)} 个疑似广告片段 ({ad_rng})")
             all_excl = manual_excl | auto_ads
             if all_excl:
                 filtered_entries = [e for e in ts_entries if (e[0] + 1) not in all_excl]
@@ -2544,29 +2683,7 @@ class StreamDownloadTask:
                         _, m_rng = format_index_ranges(sorted(manual_excl))
                         self.on_log(f"[手动删片] 已按用户选择排除 {len(manual_excl)} 个片段 ({m_rng})")
 
-            # 保存完整原始子清单供任务详情查看缺失分片与后续补齐
-            try:
-                raw_save_path = os.path.join(tmp_dir, "raw.m3u8")
-                with open(raw_save_path, "w", encoding="utf-8") as rf:
-                    rf.write("\n".join(lines))
-            except Exception:
-                pass
-
-            total_all = len(ts_entries)
-            s_idx = 1
-            e_idx = total_all
-            # 支持指定下载分片区间 (1-based inclusive)
-            raw_seg_start = self.task_data.get("segment_start")
-            raw_seg_end = self.task_data.get("segment_end")
-            if raw_seg_start or raw_seg_end:
-                s_idx = max(1, int(raw_seg_start or 1))
-                e_idx = min(total_all, int(raw_seg_end or total_all))
-                if s_idx > e_idx:
-                    s_idx, e_idx = e_idx, s_idx
-                ts_entries = ts_entries[s_idx - 1:e_idx]
-                if self.on_log:
-                    self.on_log(f"[区间分片] 已截取分片范围 #{s_idx} ~ #{e_idx} (共 {len(ts_entries)}/{total_all} 片)")
-
+            total_all = raw_total_count
             expected_dur = sum(e[5] for e in ts_entries)
             total_segments = len(ts_entries)
 
@@ -2716,13 +2833,16 @@ class StreamDownloadTask:
                 return
 
             merge_scope = (self.task_data.get("merge_scope") or "with_existing").strip()
+            merge_expected_dur = expected_dur
             if merge_scope == "with_existing":
-                # 与同一视频此前已下载的历史分片合并（扫盘全部分片并按数字序号排序）
-                _, _, existing_groups = _inspect_tmp_m3u8_and_segments(tmp_dir)
+                # 与同一视频此前已下载的历史分片合并（扫盘全部分片并按真实编号对齐 discontinuity 分组与期望总时长）
+                merged_expected_dur, _, existing_groups = _inspect_tmp_m3u8_and_segments(tmp_dir)
                 grouped_paths = existing_groups if existing_groups else []
+                if merged_expected_dur > 0:
+                    merge_expected_dur = merged_expected_dur
                 if self.on_log and grouped_paths:
                     tot_merged_cnt = sum(len(g) for g in grouped_paths)
-                    self.on_log(f"[合流模式] 已汇总同视频目录全部 {tot_merged_cnt} 个分片（含历史已有分片 + 本次下载分片）准备合并...")
+                    self.on_log(f"[合流模式] 已汇总同视频目录全部 {tot_merged_cnt} 个分片（含历史已有分片 + 本次下载分片，预计时长 {merge_expected_dur:.1f}s）准备合并...")
             else:
                 # 仅合并本次下载的分片（同时保留目录内其它历史分片不被误删）
                 ts_files.sort(key=lambda x: x[0])
@@ -2758,7 +2878,7 @@ class StreamDownloadTask:
                 out_mp4,
                 init_map_bytes=init_map_bytes,
                 transcode=transcode_req,
-                expected_duration=expected_dur,
+                expected_duration=merge_expected_dur,
                 work_dir=tmp_dir,
                 on_log=self.on_log
             )

@@ -330,12 +330,12 @@ object VideoParser {
 
         val host = try { URL(targetUrl).host.lowercase() } catch (_: Exception) { "" }
         val rawRes = when {
-            host.contains("bilibili.com") || host.contains("b23.tv") -> parseBilibili(targetUrl, extraHeaders)
+            host.contains("bilibili.com") || host.contains("b23.tv") || host.contains("bili2233.cn") -> parseBilibili(targetUrl, extraHeaders)
             host.contains("douyin.com") || host.contains("iesdouyin.com") -> parseDouyin(targetUrl)
-            host.contains("youtube.com") || host.contains("youtu.be") || host.contains("youtube-nocookie.com") -> parseYouTube(targetUrl)
+            host.contains("youtube.com") || host.contains("youtu.be") || host.contains("youtube-nocookie.com") -> parseYouTube(targetUrl, extraHeaders)
             host.contains("tiktok.com") || host.contains("tiktokv.com") || host.contains("musical.ly") -> parseTikTok(targetUrl)
-            host.contains("kuaishou.com") || host.contains("chenzhongtech.com") -> parseKuaishou(targetUrl)
-            host.contains("xiaohongshu.com") || host.contains("xhslink.com") -> parseXiaohongshu(targetUrl)
+            host.contains("kuaishou.com") || host.contains("chenzhongtech.com") -> parseKuaishou(targetUrl, extraHeaders)
+            host.contains("xiaohongshu.com") || host.contains("xhslink.com") -> parseXiaohongshu(targetUrl, extraHeaders)
             else -> parseGenericWeb(targetUrl, extraHeaders)
         }
         return applySitePreferencesToResult(targetUrl, rawRes)
@@ -376,25 +376,81 @@ object VideoParser {
         return out
     }
 
+    private val biliWbiMixinTab = intArrayOf(
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+        33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+        61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+        36, 20, 34, 44, 52
+    )
+
+    @Volatile
+    private var cachedBiliMixinKey: String = ""
+    @Volatile
+    private var cachedBiliMixinTs: Long = 0L
+
+    private fun getBiliWbiMixinKey(headers: MutableMap<String, String>): String {
+        val now = System.currentTimeMillis()
+        if (cachedBiliMixinKey.isNotEmpty() && now - cachedBiliMixinTs < 600_000L) {
+            return cachedBiliMixinKey
+        }
+        try {
+            val res = httpGetWithCookies("https://api.bilibili.com/x/web-interface/nav", headers)
+            if (res.code == 200 && res.body.trimStart().startsWith("{")) {
+                val wbiImg = JSONObject(res.body).optJSONObject("data")?.optJSONObject("wbi_img")
+                val imgUrl = wbiImg?.optString("img_url", "").orEmpty()
+                val subUrl = wbiImg?.optString("sub_url", "").orEmpty()
+                if (imgUrl.isNotEmpty() && subUrl.isNotEmpty()) {
+                    val imgKey = imgUrl.substringAfterLast("/").substringBefore(".")
+                    val subKey = subUrl.substringAfterLast("/").substringBefore(".")
+                    val raw = imgKey + subKey
+                    if (raw.length >= 64) {
+                        val sb = StringBuilder(32)
+                        for (i in 0 until 32) sb.append(raw[biliWbiMixinTab[i]])
+                        cachedBiliMixinKey = sb.toString()
+                        cachedBiliMixinTs = now
+                        return cachedBiliMixinKey
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return cachedBiliMixinKey
+    }
+
+    private fun signBiliWbiQuery(params: Map<String, String>, mixinKey: String): String {
+        val signed = java.util.TreeMap<String, String>()
+        for ((k, v) in params) {
+            signed[k] = v.replace(Regex("[!'()*]"), "")
+        }
+        signed["wts"] = (System.currentTimeMillis() / 1000L).toString()
+        val query = signed.entries.joinToString("&") { (k, v) ->
+            "${java.net.URLEncoder.encode(k, "UTF-8").replace("+", "%20")}=${java.net.URLEncoder.encode(v, "UTF-8").replace("+", "%20")}"
+        }
+        val md5 = java.security.MessageDigest.getInstance("MD5")
+            .digest((query + mixinKey).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return "$query&w_rid=$md5"
+    }
+
     private fun parseBilibili(url: String, extraHeaders: Map<String, String>): ParseResult {
         return try {
+            // B站解析统一使用桌面端 UA（保留 WebView/传入 Cookie），防止 www.bilibili.com 被跳回无 __playinfo__ 的 m.bilibili.com
             val biliHeaders = mutableMapOf(
-                "User-Agent" to (extraHeaders["User-Agent"] ?: UA),
-                "Referer" to "https://www.bilibili.com/",
-                "Origin" to "https://www.bilibili.com"
+                "User-Agent" to UA,
+                "Referer" to "https://www.bilibili.com/"
             )
             val initCookie = mergeCookieStrings(
                 extraHeaders["Cookie"],
                 readWebViewCookie("https://www.bilibili.com"),
+                readWebViewCookie("https://m.bilibili.com"),
                 readWebViewCookie(url)
             )
             if (initCookie.isNotBlank()) biliHeaders["Cookie"] = initCookie
             ensureBiliSessionCookies(biliHeaders)
 
-            // 将移动端 m.bilibili.com 规范化为桌面域名，同时跟进 b23.tv 短链并保留 Cookie
-            var reqUrl = url.replace("://m.bilibili.com/", "://www.bilibili.com/")
+            // 将移动端 m.bilibili.com 规范化为桌面域名，同时跟进 b23.tv / bili2233.cn 短链并保留 Cookie
+            val reqUrl = url.replace(Regex("://m\\.bilibili\\.com/", RegexOption.IGNORE_CASE), "://www.bilibili.com/")
             val pageRes = httpGetWithCookies(reqUrl, biliHeaders)
-            var finalUrl = pageRes.finalUrl.replace("://m.bilibili.com/", "://www.bilibili.com/")
+            var finalUrl = pageRes.finalUrl.replace(Regex("://m\\.bilibili\\.com/", RegexOption.IGNORE_CASE), "://www.bilibili.com/")
             var pageHtml = pageRes.body
             if (finalUrl != pageRes.finalUrl) {
                 val desktopRes = httpGetWithCookies(finalUrl, biliHeaders)
@@ -409,10 +465,14 @@ object VideoParser {
                 parseBiliAudio(finalUrl, biliHeaders)?.let { return it }
             }
 
-            // 支持 BV 号或 av 号
-            var bvid = Regex("(BV[a-zA-Z0-9]+)").find(finalUrl)?.groupValues?.get(1) ?: ""
-            val aidMatch = Regex("/video/av(\\d+)").find(finalUrl)
-            if (bvid.isBlank() && aidMatch == null) {
+            // 支持 BV 号或 av 号（含 URL 路径、查询参数与 HTML canonical 兜底）
+            var bvid = Regex("(BV[a-zA-Z0-9]+)").find(finalUrl)?.groupValues?.get(1)
+                ?: Regex("[?&]bvid=(BV[a-zA-Z0-9]+)").find(finalUrl)?.groupValues?.get(1)
+                ?: if (pageHtml.isNotBlank()) Regex("https?://www\\.bilibili\\.com/video/(BV[a-zA-Z0-9]+)").find(pageHtml)?.groupValues?.get(1) ?: "" else ""
+            val aidVal = Regex("/video/av(\\d+)", RegexOption.IGNORE_CASE).find(finalUrl)?.groupValues?.get(1)?.toLongOrNull()
+                ?: Regex("[?&]aid=(\\d+)").find(finalUrl)?.groupValues?.get(1)?.toLongOrNull()
+                ?: if (bvid.isBlank() && pageHtml.isNotBlank()) Regex("\"aid\"\\s*:\\s*(\\d{3,})").find(pageHtml)?.groupValues?.get(1)?.toLongOrNull() else null
+            if (bvid.isBlank() && aidVal == null) {
                 extractBiliOpusOrArticle(finalUrl, pageHtml, biliHeaders)?.let { return it }
                 return parseGenericWeb(finalUrl, biliHeaders)
             }
@@ -426,7 +486,7 @@ object VideoParser {
             val viewApi = if (bvid.isNotBlank()) {
                 "https://api.bilibili.com/x/web-interface/view?bvid=$bvid"
             } else {
-                "https://api.bilibili.com/x/web-interface/view?aid=${aidMatch!!.groupValues[1]}"
+                "https://api.bilibili.com/x/web-interface/view?aid=$aidVal"
             }
             try {
                 val viewRes = httpGetWithCookies(viewApi, biliHeaders)
@@ -451,10 +511,11 @@ object VideoParser {
 
             var title = vData?.optString("title", "")?.ifBlank { "bilibili_$bvid" }
                 ?: Regex("<title>([^<]+)</title>").find(pageHtml)?.groupValues?.get(1)?.replace("_哔哩哔哩_bilibili", "")?.trim()
-                ?: "bilibili_$bvid"
+                ?: if (bvid.isNotBlank()) "bilibili_$bvid" else "bilibili_av$aidVal"
             var cid = vData?.optLong("cid", 0L) ?: 0L
             var duration = vData?.optInt("duration", 0) ?: 0
-            val cover = vData?.optString("pic", "") ?: ""
+            var cover = vData?.optString("pic", "") ?: ""
+            if (cover.startsWith("http://")) cover = "https://${cover.substring(7)}"
 
             val pages = vData?.optJSONArray("pages")
             if (pages != null && targetP <= pages.length()) {
@@ -467,21 +528,21 @@ object VideoParser {
                 }
             }
 
-            val seriesInfo = vData?.let { extractBiliSeries(it, bvid, targetP) }
+            val seriesInfo = vData?.let { if (bvid.isNotBlank()) extractBiliSeries(it, bvid, targetP) else null }
 
-            // 3. 获取音视频流：优先 playurl API，其次 HTML window.__playinfo__ 内嵌直提
-            var stream: Triple<String, String, String>? = if (bvid.isNotBlank() && cid > 0L) {
-                fetchBiliPlayUrl(bvid, cid, biliHeaders)
+            // 3. 获取音视频流：优先 playurl/wbi API (含 try_look=1 解锁 1080P)，其次 HTML window.__playinfo__ 内嵌直提
+            var stream: Triple<String, String, String>? = if (cid > 0L && (bvid.isNotBlank() || aidVal != null)) {
+                fetchBiliPlayUrl(bvid, cid, biliHeaders, aid = aidVal ?: 0L)
             } else null
 
             if (stream == null && pageHtml.contains("__playinfo__")) {
                 val playInfo = extractJsonVar(pageHtml, "window.__playinfo__")
-                val dashObj = playInfo?.optJSONObject("data")?.optJSONObject("dash")
-                    ?: playInfo?.optJSONObject("result")?.optJSONObject("dash")
+                val piData = playInfo?.optJSONObject("data") ?: playInfo?.optJSONObject("result")
+                val dashObj = piData?.optJSONObject("dash")
                 if (dashObj != null) {
                     stream = pickBestDashPair(dashObj)
                 } else {
-                    val durlArr = playInfo?.optJSONObject("data")?.optJSONArray("durl")
+                    val durlArr = piData?.optJSONArray("durl")
                     if (durlArr != null && durlArr.length() > 0) {
                         val u0 = durlArr.getJSONObject(0).optString("url")
                         if (u0.startsWith("http")) stream = Triple(u0, "", "720P")
@@ -518,7 +579,7 @@ object VideoParser {
         var depth = 0
         var inStr = false
         var esc = false
-        val limit = minOf(html.length, start + 350_000)
+        val limit = minOf(html.length, start + 2_500_000)
         for (i in start until limit) {
             val ch = html[i]
             if (esc) { esc = false; continue }
@@ -548,18 +609,47 @@ object VideoParser {
         return null
     }
 
+    private fun rankBiliUrls(item: JSONObject): List<String> {
+        val cands = mutableListOf<String>()
+        for (k in listOf("baseUrl", "base_url")) {
+            val v = item.optString(k, "").trim()
+            if (v.startsWith("http") && v !in cands) cands.add(v)
+        }
+        for (k in listOf("backupUrl", "backup_url")) {
+            val arr = item.optJSONArray(k) ?: continue
+            for (i in 0 until arr.length()) {
+                val v = arr.optString(i, "").trim()
+                if (v.startsWith("http") && v !in cands) cands.add(v)
+            }
+        }
+        fun tier(u: String): Int {
+            val low = u.lowercase()
+            val isPcdn = low.contains("mcdn") || low.contains("mountaintoys.cn") || low.contains("szbdyd.com") || Regex(":\\d{4,5}/").containsMatchIn(low)
+            val isUpos = (low.contains("upos-") || low.contains("bilivideo.com")) && !isPcdn
+            return if (isUpos) 0 else if (isPcdn) 2 else 1
+        }
+        return cands.sortedBy { tier(it) }
+    }
+
     private fun pickBestDashPair(dash: JSONObject): Triple<String, String, String>? {
         val videos = dash.optJSONArray("video") ?: return null
         if (videos.length() == 0) return null
         val vList = (0 until videos.length()).map { videos.getJSONObject(it) }
-        // 优先挑选 H.264(avc1) 或 HEVC(hev1) 兼容度最高的最高清晰度轨，避免部分设备硬解异常无画面
-        val avcOrHevc = vList.filter {
-            val c = it.optString("codecs").lowercase()
-            c.startsWith("avc") || c.startsWith("hev") || c.startsWith("hvc")
-        }
-        val poolV = if (avcOrHevc.isNotEmpty()) avcOrHevc else vList
-        val bestV = poolV.maxByOrNull { it.optInt("id") } ?: vList[0]
-        val vUrl = bestV.optString("baseUrl").ifBlank { bestV.optString("base_url") }
+        // 同清晰度优先 H.264(avc1 / codecid=7) > HEVC(hev1 / codecid=12)，避免部分设备硬解异常无画面
+        val bestV = vList.maxWithOrNull(compareBy<JSONObject>(
+            { it.optInt("id") },
+            {
+                val c = it.optString("codecs").lowercase()
+                val cidNum = it.optInt("codecid")
+                when {
+                    cidNum == 7 || c.startsWith("avc") -> 2
+                    cidNum == 12 || c.startsWith("hev") || c.startsWith("hvc") -> 1
+                    else -> 0
+                }
+            },
+            { it.optLong("bandwidth") }
+        )) ?: vList[0]
+        val vUrl = rankBiliUrls(bestV).firstOrNull().orEmpty()
         if (vUrl.isBlank()) return null
 
         var aUrl = ""
@@ -573,66 +663,103 @@ object VideoParser {
             }
             val bestA = (if (aacOnly.isNotEmpty()) aacOnly else candidates).maxByOrNull { it.optInt("id") }
             if (bestA != null) {
-                aUrl = bestA.optString("baseUrl").ifBlank { bestA.optString("base_url") }
+                aUrl = rankBiliUrls(bestA).firstOrNull().orEmpty()
             }
         }
         val qId = bestV.optInt("id", 80)
         val qName = when {
+            qId >= 127 -> "8K"
             qId >= 120 -> "4K"
             qId == 116 -> "1080P60"
             qId == 112 -> "1080P+"
             qId >= 80 -> "1080P"
             qId >= 64 -> "720P"
-            else -> "480P"
+            qId >= 32 -> "480P"
+            else -> "360P"
         }
         return Triple(vUrl, aUrl, qName)
     }
 
-    private fun fetchBiliPlayUrl(bvid: String, cid: Long, headers: MutableMap<String, String>, isPgc: Boolean = false, epId: Long = 0L): Triple<String, String, String>? {
-        val dashApi = if (isPgc && epId > 0) {
-            "https://api.bilibili.com/pgc/player/web/playurl?ep_id=$epId&cid=$cid&qn=80&fnval=16&fourk=1"
-        } else {
-            "https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=80&fnval=16&fnver=0&fourk=1"
-        }
-        try {
-            val res = httpGetWithCookies(dashApi, headers)
-            if (res.body.trimStart().startsWith("{")) {
-                val json = JSONObject(res.body)
-                if (json.optInt("code") == 0) {
-                    val dataObj = if (isPgc) json.optJSONObject("result") else json.optJSONObject("data")
-                    val dash = dataObj?.optJSONObject("dash")
-                    if (dash != null) {
-                        pickBestDashPair(dash)?.let { return it }
-                    }
-                    val durl = dataObj?.optJSONArray("durl")
-                    if (durl != null && durl.length() > 0) {
-                        val u0 = durl.getJSONObject(0).optString("url")
-                        if (u0.startsWith("http")) return Triple(u0, "", "720P")
-                    }
-                }
-            }
-        } catch (_: Exception) {}
+    private fun fetchBiliPlayUrl(bvid: String, cid: Long, headers: MutableMap<String, String>, isPgc: Boolean = false, epId: Long = 0L, aid: Long = 0L): Triple<String, String, String>? {
+        val hasSess = (headers["Cookie"] ?: "").contains("SESSDATA=")
+        val idParam = if (bvid.isNotBlank()) "bvid=$bvid" else "aid=$aid"
 
-        // 兜底 HTML5 MP4 单流接口 (high_quality=1&platform=html5)
-        val h5Api = if (isPgc && epId > 0) {
-            "https://api.bilibili.com/pgc/player/web/playurl?ep_id=$epId&cid=$cid&qn=80&fnval=1&platform=html5&high_quality=1"
-        } else {
-            "https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=80&fnval=1&platform=html5&high_quality=1"
-        }
-        try {
-            val res = httpGetWithCookies(h5Api, headers)
-            if (res.body.trimStart().startsWith("{")) {
-                val json = JSONObject(res.body)
-                if (json.optInt("code") == 0) {
-                    val dataObj = if (isPgc) json.optJSONObject("result") else json.optJSONObject("data")
-                    val durl = dataObj?.optJSONArray("durl")
-                    if (durl != null && durl.length() > 0) {
-                        val u0 = durl.getJSONObject(0).optString("url")
-                        if (u0.startsWith("http")) return Triple(u0, "", "720P+")
+        fun tryApi(apiUrl: String): Triple<String, String, String>? {
+            try {
+                val res = httpGetWithCookies(apiUrl, headers)
+                if (res.code == 200 && res.body.trimStart().startsWith("{")) {
+                    val json = JSONObject(res.body)
+                    if (json.optInt("code") == 0) {
+                        val dataObj = if (isPgc) json.optJSONObject("result") else json.optJSONObject("data")
+                        val dash = dataObj?.optJSONObject("dash")
+                        if (dash != null) {
+                            pickBestDashPair(dash)?.let { return it }
+                        }
+                        val durl = dataObj?.optJSONArray("durl")
+                        if (durl != null && durl.length() > 0) {
+                            val u0 = durl.getJSONObject(0).optString("url")
+                            if (u0.startsWith("http")) {
+                                val qId = dataObj.optInt("quality", 80)
+                                val qLbl = when {
+                                    qId >= 80 -> "1080P"
+                                    qId >= 64 -> "720P"
+                                    else -> "480P"
+                                }
+                                return Triple(u0, "", qLbl)
+                            }
+                        }
                     }
                 }
+            } catch (_: Exception) {}
+            return null
+        }
+
+        val apiCandidates = mutableListOf<String>()
+        if (isPgc && epId > 0) {
+            apiCandidates.add("https://api.bilibili.com/pgc/player/web/playurl?ep_id=$epId&cid=$cid&qn=120&fnval=4048&fourk=1&try_look=1")
+            apiCandidates.add("https://api.bilibili.com/pgc/player/web/playurl?ep_id=$epId&cid=$cid&qn=80&fnval=4048&fourk=1")
+        } else {
+            val stdUrl = "https://api.bilibili.com/x/player/playurl?$idParam&cid=$cid&qn=80&fnval=4048&fnver=0&fourk=1&try_look=1"
+            val mk = getBiliWbiMixinKey(headers)
+            val wbiUrl = if (mk.isNotEmpty()) {
+                val wp = mutableMapOf(
+                    "cid" to cid.toString(),
+                    "qn" to (if (hasSess) "127" else "80"),
+                    "fnval" to "4048",
+                    "fnver" to "0",
+                    "fourk" to "1",
+                    "try_look" to "1"
+                )
+                if (bvid.isNotBlank()) wp["bvid"] = bvid else wp["avid"] = aid.toString()
+                "https://api.bilibili.com/x/player/wbi/playurl?${signBiliWbiQuery(wp, mk)}"
+            } else ""
+            if (hasSess && wbiUrl.isNotEmpty()) {
+                apiCandidates.add(wbiUrl)
+                apiCandidates.add(stdUrl)
+            } else {
+                apiCandidates.add(stdUrl)
+                if (wbiUrl.isNotEmpty()) apiCandidates.add(wbiUrl)
             }
-        } catch (_: Exception) {}
+        }
+        for (u in apiCandidates) {
+            tryApi(u)?.let { return it }
+        }
+
+        // 兜底 durl / HTML5 MP4 单流接口 (high_quality=1&platform=html5)
+        val fallbackApis = if (isPgc && epId > 0) {
+            listOf(
+                "https://api.bilibili.com/pgc/player/web/playurl?ep_id=$epId&cid=$cid&qn=80&fnval=0&fourk=1&try_look=1",
+                "https://api.bilibili.com/pgc/player/web/playurl?ep_id=$epId&cid=$cid&qn=80&fnval=1&platform=html5&high_quality=1"
+            )
+        } else {
+            listOf(
+                "https://api.bilibili.com/x/player/playurl?$idParam&cid=$cid&qn=80&fnval=0&fnver=0&fourk=1&try_look=1",
+                "https://api.bilibili.com/x/player/playurl?$idParam&cid=$cid&qn=80&fnval=1&platform=html5&high_quality=1"
+            )
+        }
+        for (u in fallbackApis) {
+            tryApi(u)?.let { return it }
+        }
 
         return null
     }
@@ -705,8 +832,20 @@ object VideoParser {
             if (json.optInt("code") != 0) return null
             val res = json.getJSONObject("result")
             val seasonTitle = res.optString("season_title").ifBlank { res.optString("title", "B站番剧") }
-            val epsRaw = res.optJSONArray("episodes") ?: return null
-            if (epsRaw.length() == 0) return null
+            var epsRaw = res.optJSONArray("episodes")
+            if (epsRaw == null || epsRaw.length() == 0) {
+                val secs = res.optJSONArray("section")
+                if (secs != null) {
+                    for (s in 0 until secs.length()) {
+                        val secEps = secs.optJSONObject(s)?.optJSONArray("episodes")
+                        if (secEps != null && secEps.length() > 0) {
+                            epsRaw = secEps
+                            break
+                        }
+                    }
+                }
+            }
+            if (epsRaw == null || epsRaw.length() == 0) return null
 
             val targetEpId = mEp?.groupValues?.get(1)?.toLongOrNull() ?: 0L
             var curIdx = 0
@@ -1193,16 +1332,51 @@ object VideoParser {
         }
     }
 
+    private fun douyinUrlTier(url: String): Int {
+        if (url.isBlank()) return 9
+        val low = url.lowercase()
+        if (low.contains("-prime.") || low.contains("signature=") || low.contains("is_ssr=") || low.contains("tk=")) return 2
+        if (Regex("/aweme/v\\d+/play/?", RegexOption.IGNORE_CASE).containsMatchIn(low.substringBefore("?"))) return 1
+        return 0
+    }
+
+    private fun probeDouyinMediaUrl(url: String, headers: Map<String, String>): String? {
+        if (!url.startsWith("http")) return null
+        return try {
+            val reqB = Request.Builder().url(url).get().header("Range", "bytes=0-0")
+            headers.forEach { (k, v) -> if (v.isNotBlank() && !k.equals("Range", true)) reqB.header(k, v) }
+            HttpClientProvider.getClient().newCall(reqB.build()).execute().use { resp ->
+                val ct = (resp.header("Content-Type") ?: "").lowercase()
+                if (resp.code in listOf(200, 206) && !ct.contains("text/html")) {
+                    val cr = resp.header("Content-Range") ?: ""
+                    val cl = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    val hasSize = cr.contains("/") || (resp.code == 200 && cl != 0L) || resp.code == 206
+                    if (hasSize) resp.request.url.toString() else null
+                } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun extractDouyinStreams(item: JSONObject): Array<Any> {
-        val video = item.optJSONObject("video") ?: return arrayOf("", "", "1080P", 0)
+        val video = item.optJSONObject("video") ?: return arrayOf("", "", "1080P", 0, emptyList<String>(), emptyList<String>())
         val rawDur = item.optLong("duration", 0L).takeIf { it > 0L } ?: video.optLong("duration", 0L)
         val durSec = (if (rawDur > 1000L) rawDur / 1000L else rawDur).toInt()
 
-        var bestVUrl = ""
-        var bestVScore = -1L
-        var bestHeight = video.optInt("height", 0)
-        var bestAUrl = ""
-        var bestABr = -1L
+        data class DyCand(val url: String, val score: Long, val height: Int, val tier: Int)
+        val vCands = mutableListOf<DyCand>()
+        val aCands = mutableListOf<DyCand>()
+
+        fun addVideoUrls(urls: JSONArray?, w: Int, h: Int, br: Long, codec: String = "", bonus: Long = 0L) {
+            if (urls == null) return
+            val minSide = if (w > 0 && h > 0) minOf(w, h) else maxOf(w, h)
+            val baseScore = minSide * 10_000_000L + br + (if (codec.contains("h264")) 5000L else 0L) + bonus
+            for (i in 0 until urls.length()) {
+                val cand = decodeDouyinUrl(urls.optString(i, ""))
+                if (cand.startsWith("http")) vCands.add(DyCand(cand, baseScore, minSide, douyinUrlTier(cand)))
+            }
+        }
 
         val vmRaw = video.opt("video_model")
         val vmObj: JSONObject? = when (vmRaw) {
@@ -1216,18 +1390,15 @@ object VideoParser {
             if (vList != null) {
                 for (i in 0 until vList.length()) {
                     val vn = vList.optJSONObject(i) ?: continue
-                    val cand = decodeDouyinUrl(vn.optString("main_url").ifBlank { vn.optString("backup_url") })
-                    if (cand.isBlank()) continue
                     val vw = vn.optInt("vwidth", vn.optInt("width", 0))
                     val vh = vn.optInt("vheight", vn.optInt("height", 0))
                     val br = vn.optLong("bitrate", 0L)
                     val codec = vn.optString("codec_type", "")
                     val minSide = if (vw > 0 && vh > 0) minOf(vw, vh) else maxOf(vw, vh)
                     val score = minSide * 10_000_000L + br + (if (codec.contains("h264")) 5000L else 0L)
-                    if (score > bestVScore) {
-                        bestVScore = score
-                        bestVUrl = cand
-                        if (minSide > 0) bestHeight = minSide
+                    for (k in listOf("main_url", "backup_url")) {
+                        val cand = decodeDouyinUrl(vn.optString(k))
+                        if (cand.startsWith("http")) vCands.add(DyCand(cand, score, minSide, douyinUrlTier(cand)))
                     }
                 }
             }
@@ -1235,12 +1406,10 @@ object VideoParser {
             if (aList != null) {
                 for (i in 0 until aList.length()) {
                     val an = aList.optJSONObject(i) ?: continue
-                    val candA = decodeDouyinUrl(an.optString("main_url").ifBlank { an.optString("backup_url") })
-                    if (candA.isBlank()) continue
                     val br = an.optLong("bitrate", 0L)
-                    if (br >= bestABr) {
-                        bestABr = br
-                        bestAUrl = candA
+                    for (k in listOf("main_url", "backup_url")) {
+                        val candA = decodeDouyinUrl(an.optString(k))
+                        if (candA.startsWith("http")) aCands.add(DyCand(candA, br, 0, douyinUrlTier(candA)))
                     }
                 }
             }
@@ -1251,20 +1420,12 @@ object VideoParser {
             for (i in 0 until bitRateArr.length()) {
                 val bn = bitRateArr.optJSONObject(i) ?: continue
                 val pa = bn.optJSONObject("play_addr") ?: continue
-                val urls = pa.optJSONArray("url_list") ?: continue
-                if (urls.length() == 0) continue
-                val cand = decodeDouyinUrl(urls.optString(0, ""))
-                if (cand.isBlank()) continue
-                val vw = pa.optInt("width", bn.optInt("width", 0))
-                val vh = pa.optInt("height", bn.optInt("height", 0))
-                val br = bn.optLong("bit_rate", 0L)
-                val minSide = if (vw > 0 && vh > 0) minOf(vw, vh) else maxOf(vw, vh)
-                val score = minSide * 10_000_000L + br
-                if (score > bestVScore) {
-                    bestVScore = score
-                    bestVUrl = cand
-                    if (minSide > 0) bestHeight = minSide
-                }
+                addVideoUrls(
+                    pa.optJSONArray("url_list"),
+                    pa.optInt("width", bn.optInt("width", 0)),
+                    pa.optInt("height", bn.optInt("height", 0)),
+                    bn.optLong("bit_rate", 0L)
+                )
             }
         }
 
@@ -1273,41 +1434,46 @@ object VideoParser {
             for (i in 0 until audArr.length()) {
                 val an = audArr.optJSONObject(i) ?: continue
                 val meta = an.optJSONObject("audio_meta") ?: an
+                val br = an.optLong("bit_rate", meta.optLong("bitrate", 0L))
                 val ulObj = meta.optJSONObject("url_list")
                 val ulArr = meta.optJSONArray("url_list")
                 val paArr = meta.optJSONObject("play_addr")?.optJSONArray("url_list")
-                val candA = when {
-                    ulObj != null -> decodeDouyinUrl(ulObj.optString("main_url").ifBlank { ulObj.optString("backup_url") })
-                    ulArr != null && ulArr.length() > 0 -> decodeDouyinUrl(ulArr.optString(0, ""))
-                    paArr != null && paArr.length() > 0 -> decodeDouyinUrl(paArr.optString(0, ""))
-                    else -> ""
+                if (ulObj != null) {
+                    for (k in listOf("main_url", "backup_url")) {
+                        val c = decodeDouyinUrl(ulObj.optString(k))
+                        if (c.startsWith("http")) aCands.add(DyCand(c, br, 0, douyinUrlTier(c)))
+                    }
                 }
-                if (candA.isNotBlank()) {
-                    val br = an.optLong("bit_rate", meta.optLong("bitrate", 0L))
-                    if (br >= bestABr) {
-                        bestABr = br
-                        bestAUrl = candA
+                if (ulArr != null) {
+                    for (j in 0 until ulArr.length()) {
+                        val c = decodeDouyinUrl(ulArr.optString(j, ""))
+                        if (c.startsWith("http")) aCands.add(DyCand(c, br, 0, douyinUrlTier(c)))
+                    }
+                }
+                if (paArr != null) {
+                    for (j in 0 until paArr.length()) {
+                        val c = decodeDouyinUrl(paArr.optString(j, ""))
+                        if (c.startsWith("http")) aCands.add(DyCand(c, br, 0, douyinUrlTier(c)))
                     }
                 }
             }
         }
 
-        if (bestVUrl.isBlank()) {
-            for (paKey in listOf("play_addr_h264", "play_addr")) {
-                val paUrls = video.optJSONObject(paKey)?.optJSONArray("url_list")
-                if (paUrls != null && paUrls.length() > 0) {
-                    val cand = decodeDouyinUrl(paUrls.optString(0, ""))
-                    if (cand.startsWith("http")) {
-                        bestVUrl = cand
-                        break
-                    }
-                }
-            }
+        for (paKey in listOf("play_addr_h264", "play_addr")) {
+            val pa = video.optJSONObject(paKey) ?: continue
+            addVideoUrls(pa.optJSONArray("url_list"), pa.optInt("width", video.optInt("width", 0)), pa.optInt("height", video.optInt("height", 0)), 1L)
         }
+
+        val sortedV = vCands.distinctBy { it.url }.sortedWith(compareBy<DyCand>({ it.tier }, { -it.score }))
+        val sortedA = aCands.distinctBy { it.url }.sortedWith(compareBy<DyCand>({ it.tier }, { -it.score }))
+        val bestV = sortedV.firstOrNull()
+        val bestA = sortedA.firstOrNull()
+        val bestHeight = bestV?.height?.takeIf { it > 0 } ?: video.optInt("height", 0)
         val resLabel = if (bestHeight > 0) "${bestHeight}P" else "1080P"
-        return arrayOf(bestVUrl, bestAUrl, resLabel, durSec)
+        return arrayOf(bestV?.url.orEmpty(), bestA?.url.orEmpty(), resLabel, durSec, sortedV.map { it.url }, sortedA.map { it.url })
     }
 
+    @Suppress("UNCHECKED_CAST")
     private fun buildDouyinParseResult(item: JSONObject, fallbackTitle: String, headers: MutableMap<String, String>): ParseResult? {
         extractDouyinGallery(item, fallbackTitle)?.let { return it }
         val streams = extractDouyinStreams(item)
@@ -1315,19 +1481,36 @@ object VideoParser {
         var aUrl = streams[1] as String
         val resLabel = streams[2] as String
         val durSec = streams[3] as Int
-        if (!vUrl.startsWith("http")) return null
-        try {
-            val resolved = httpGetWithCookies(vUrl, headers)
-            if (resolved.finalUrl.startsWith("http")) vUrl = resolved.finalUrl
-        } catch (_: Exception) {}
-        if (aUrl.startsWith("http")) {
-            try {
-                val resolvedA = httpGetWithCookies(aUrl, headers)
-                if (resolvedA.finalUrl.startsWith("http")) aUrl = resolvedA.finalUrl
-            } catch (_: Exception) {}
+        val vCands = streams.getOrNull(4) as? List<String> ?: listOfNotNull(vUrl.takeIf { it.isNotBlank() })
+        val aCands = streams.getOrNull(5) as? List<String> ?: listOfNotNull(aUrl.takeIf { it.isNotBlank() })
+        if (vCands.isEmpty()) return null
+
+        val dyHeaders = mutableMapOf(
+            "User-Agent" to (headers["User-Agent"] ?: MOBILE_UA),
+            "Referer" to "https://www.douyin.com/"
+        )
+        headers["Cookie"]?.takeIf { it.isNotBlank() }?.let { dyHeaders["Cookie"] = it }
+        for (cand in vCands.take(6)) {
+            val okUrl = probeDouyinMediaUrl(cand, dyHeaders)
+            if (okUrl != null) {
+                vUrl = okUrl
+                break
+            }
+        }
+        if (aCands.isNotEmpty()) {
+            var pickedA = ""
+            for (candA in aCands.take(6)) {
+                val okA = probeDouyinMediaUrl(candA, dyHeaders)
+                if (okA != null) {
+                    pickedA = okA
+                    break
+                }
+            }
+            aUrl = pickedA.ifBlank { aUrl }
         } else {
             aUrl = ""
         }
+        if (!vUrl.startsWith("http")) return null
         val desc = item.optString("desc").trim().ifBlank { fallbackTitle }
             .replace(Regex("[\\r\\n\\t]+"), " ").take(80)
         return ParseResult(
@@ -1338,7 +1521,7 @@ object VideoParser {
             mediaType = if (aUrl.isNotBlank()) "dual_dash" else "video",
             durationSec = durSec,
             resolution = resLabel,
-            headers = mutableMapOf("User-Agent" to MOBILE_UA, "Referer" to "https://www.douyin.com/")
+            headers = dyHeaders
         )
     }
 
@@ -1507,8 +1690,22 @@ object VideoParser {
                         }
                     }
                     if (bestUrl.isBlank()) {
-                        val pa = stripDouyinWatermarkUrl(video.optString("playAddr"))
-                        if (pa.startsWith("http")) bestUrl = pa
+                        val paObj = video.optJSONObject("playAddr")
+                        if (paObj != null) {
+                            val ul = paObj.optJSONArray("UrlList") ?: paObj.optJSONArray("urlList")
+                            if (ul != null) {
+                                for (j in 0 until ul.length()) {
+                                    val cu = stripDouyinWatermarkUrl(ul.optString(j))
+                                    if (cu.startsWith("http") && !cu.lowercase().contains("watermark=1")) {
+                                        bestUrl = cu
+                                        break
+                                    }
+                                }
+                            }
+                        } else {
+                            val pa = stripDouyinWatermarkUrl(video.optString("playAddr"))
+                            if (pa.startsWith("http")) bestUrl = pa
+                        }
                     }
                     if (bestUrl.startsWith("http")) {
                         return ParseResult(
@@ -1620,11 +1817,16 @@ object VideoParser {
         return null
     }
 
-    private fun parseYouTube(url: String): ParseResult {
+    private fun parseYouTube(url: String, extraHeaders: Map<String, String> = emptyMap()): ParseResult {
         val videoId = extractYouTubeVideoId(url)
         if (videoId.isBlank()) {
             return parseGenericWeb(url, mutableMapOf("User-Agent" to UA))
         }
+        val ytCookie = mergeCookieStrings(
+            extraHeaders["Cookie"],
+            readWebViewCookie("https://www.youtube.com"),
+            readWebViewCookie("https://m.youtube.com")
+        )
         data class ClientSpec(val ua: String, val clientObj: JSONObject)
         val clients = listOf(
             ClientSpec(
@@ -1661,13 +1863,13 @@ object VideoParser {
                     put("contentCheckOk", true)
                     put("racyCheckOk", true)
                 }
-                val req = Request.Builder()
+                val reqB = Request.Builder()
                     .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                     .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .header("User-Agent", spec.ua)
                     .header("Origin", "https://www.youtube.com")
-                    .build()
-                HttpClientProvider.getClient().newCall(req).execute().use { resp ->
+                if (ytCookie.isNotBlank()) reqB.header("Cookie", ytCookie)
+                HttpClientProvider.getClient().newCall(reqB.build()).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val raw = resp.body?.string() ?: "{}"
                         parseYouTubeStreamingJson(JSONObject(raw), url, spec.ua)?.let { return it }
@@ -1676,7 +1878,9 @@ object VideoParser {
             } catch (_: Exception) {}
         }
         return try {
-            val pageRes = httpGetWithCookies(url, mutableMapOf("User-Agent" to UA))
+            val ytHdrs = mutableMapOf("User-Agent" to UA)
+            if (ytCookie.isNotBlank()) ytHdrs["Cookie"] = ytCookie
+            val pageRes = httpGetWithCookies(url, ytHdrs)
             val obj = extractJsonVar(pageRes.body, "ytInitialPlayerResponse")
             if (obj != null) {
                 parseYouTubeStreamingJson(obj, pageRes.finalUrl, UA)?.let { return it }
@@ -1705,16 +1909,24 @@ object VideoParser {
         return u
     }
 
-    private fun parseKuaishou(url: String): ParseResult {
+    private fun parseKuaishou(url: String, extraHeaders: Map<String, String> = emptyMap()): ParseResult {
         return try {
             val isWebDetail = listOf("www.kuaishou.com/short-video", "www.kuaishou.com/f/", "/fw/photo/").any { url.lowercase().contains(it) }
             val primaryUa = if (isWebDetail) UA else MOBILE_UA
+            val initKsCookie = mergeCookieStrings(
+                extraHeaders["Cookie"],
+                readWebViewCookie("https://www.kuaishou.com"),
+                readWebViewCookie(url)
+            )
             val h = mutableMapOf("User-Agent" to primaryUa, "Referer" to "https://www.kuaishou.com/")
+            if (initKsCookie.isNotBlank()) h["Cookie"] = initKsCookie
             var pageRes = httpGetWithCookies(url, h)
             var html = pageRes.body
             if (!html.contains("srcNoMark") && !html.contains("photoUrl") && !html.contains("mainMvUrls")) {
                 val altUa = if (primaryUa == UA) MOBILE_UA else UA
-                val altRes = httpGetWithCookies(pageRes.finalUrl.ifBlank { url }, mutableMapOf("User-Agent" to altUa, "Referer" to "https://www.kuaishou.com/"))
+                val altHdrs = mutableMapOf("User-Agent" to altUa, "Referer" to "https://www.kuaishou.com/")
+                if (h["Cookie"]?.isNotBlank() == true) altHdrs["Cookie"] = h["Cookie"]!!
+                val altRes = httpGetWithCookies(pageRes.finalUrl.ifBlank { url }, altHdrs)
                 if (altRes.body.length > html.length) {
                     html = altRes.body
                     pageRes = altRes
@@ -1783,12 +1995,15 @@ object VideoParser {
                                     photo.optString("caption", "").takeIf { it.isNotBlank() }?.let {
                                         title = it.replace(Regex("[\\r\\n\\t]+"), " ").trim().take(80)
                                     }
-                                    val pu = stripKuaishouWatermarkUrl(photo.optString("photoUrl", ""))
+                                    val pu = stripKuaishouWatermarkUrl(photo.optString("photoUrl", "").ifBlank { photo.optString("h265Url", "") })
                                     if (pu.startsWith("http")) bestUrl = pu
                                     if (bestUrl.isEmpty()) {
                                         val aset = photo.optJSONObject("manifest")?.optJSONArray("adaptationSet")
                                         val reps = aset?.optJSONObject(0)?.optJSONArray("representation")
-                                        val ru = stripKuaishouWatermarkUrl(reps?.optJSONObject(0)?.optString("url", "") ?: "")
+                                        val rep0 = reps?.optJSONObject(0)
+                                        val ru = stripKuaishouWatermarkUrl(
+                                            rep0?.optString("url", "")?.ifBlank { rep0.optJSONArray("backupUrl")?.optString(0) ?: "" }.orEmpty()
+                                        )
                                         if (ru.startsWith("http")) bestUrl = ru
                                     }
                                 }
@@ -1817,6 +2032,10 @@ object VideoParser {
                     }
                     buildGalleryOrFilesResult(ksImgs, title.ifBlank { "快手图集" }, mutableMapOf("Referer" to "https://www.kuaishou.com/"), "gallery")?.let { return it }
                 }
+                val lowHtml = html.lowercase()
+                if (lowHtml.contains("h5-share/client/assets/") || lowHtml.contains("open-in-browser-line-up")) {
+                    return ParseResult(false, title = title, error = "NEED_WEBVIEW:快手当前链接需网页验证或作品已失效")
+                }
                 parseGenericWeb(pageRes.finalUrl, h)
             }
         } catch (e: Exception) {
@@ -1839,12 +2058,27 @@ object VideoParser {
         return if (ok) cleanCand else u
     }
 
-    private fun parseXiaohongshu(url: String): ParseResult {
+    private fun parseXiaohongshu(url: String, extraHeaders: Map<String, String> = emptyMap()): ParseResult {
         return try {
-            val h = mutableMapOf<String, String>()
+            val xhsCookie = mergeCookieStrings(
+                extraHeaders["Cookie"],
+                readWebViewCookie("https://www.xiaohongshu.com"),
+                readWebViewCookie(url)
+            )
+            val h = mutableMapOf(
+                "User-Agent" to UA,
+                "Referer" to "https://www.xiaohongshu.com/"
+            )
+            if (xhsCookie.isNotBlank()) h["Cookie"] = xhsCookie
             val pageRes = httpGetWithCookies(url, h)
+            val finalUrl = pageRes.finalUrl
             val html = pageRes.body
             val unesc = unescapeWebHtml(html)
+            if (finalUrl.contains("/404") || finalUrl.contains("error_code=300031") ||
+                html.contains("你访问的页面不见了") || html.contains("当前笔记暂时无法浏览")
+            ) {
+                return ParseResult(false, title = "小红书笔记", error = "NEED_WEBVIEW:小红书触发访问校验或缺少有效 xsec_token")
+            }
             val noteTitle = Regex("<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE).find(html)
                 ?.groupValues?.get(1)?.take(60)?.trim()?.ifBlank { "小红书视频" } ?: "小红书视频"
             val xhsTitle = Regex("<title>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
@@ -1917,12 +2151,16 @@ object VideoParser {
                 }
                 walkXhs(initObj)
                 val liveCnt = structEps.count { it.mediaType == "live_photo" }
-                if (liveCnt > 0) {
+                val hasXhsVideoInHtml = Regex("\"originVideoKey\"\\s*:\\s*\"[^\"]+\"").containsMatchIn(unesc) ||
+                    Regex("\"masterUrl\"\\s*:\\s*\"https?://[^\"]+xhscdn\\.com/[^\"]+\\.mp4[^\"]*\"", RegexOption.IGNORE_CASE).containsMatchIn(unesc)
+                if (structEps.isNotEmpty() && (liveCnt > 0 || !hasXhsVideoInHtml)) {
                     val first = structEps[0]
                     val resLbl = when {
-                        structEps.size == 1 -> "动态实况图"
-                        liveCnt == structEps.size -> "动态实况图共 ${liveCnt} 张"
-                        else -> "图文共 ${structEps.size} 张 (含 ${liveCnt} 张实况图)"
+                        liveCnt > 0 && structEps.size == 1 -> "动态实况图"
+                        liveCnt > 0 && liveCnt == structEps.size -> "动态实况图共 ${liveCnt} 张"
+                        liveCnt > 0 -> "图文共 ${structEps.size} 张 (含 ${liveCnt} 张实况图)"
+                        structEps.size > 1 -> "图文共 ${structEps.size} 张"
+                        else -> "高清原图"
                     }
                     val seriesObj = if (structEps.size > 1) SeriesInfo(xhsTitle, "gallery", structEps.size, 0, first.coverUrl.ifBlank { first.directUrl }, structEps) else null
                     return ParseResult(
@@ -1932,7 +2170,7 @@ object VideoParser {
                         audioUrl = first.audioUrl,
                         mediaType = first.mediaType,
                         resolution = resLbl,
-                        coverUrl = first.coverUrl,
+                        coverUrl = first.coverUrl.ifBlank { first.directUrl },
                         format = first.format,
                         headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"),
                         series = seriesObj
@@ -1940,15 +2178,15 @@ object VideoParser {
                 }
             }
 
+            val mMaster = Regex("\"masterUrl\"\\s*:\\s*\"(https?://[^\"]+xhscdn\\.com/[^\"]+\\.mp4[^\"]*)\"", RegexOption.IGNORE_CASE).find(unesc)
+            if (mMaster != null) {
+                return ParseResult(true, noteTitle, stripKuaishouWatermarkUrl(mMaster.groupValues[1]), mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"))
+            }
             val mKey = Regex("\"originVideoKey\"\\s*:\\s*\"([^\"]+)\"").find(unesc)
             if (mKey != null) {
                 val key = mKey.groupValues[1].trimStart('/')
                 ParseResult(true, noteTitle, "https://sns-video-bd.xhscdn.com/$key", mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"))
             } else {
-                val mMaster = Regex("\"masterUrl\"\\s*:\\s*\"(https?://[^\"]+xhscdn\\.com/[^\"]+\\.mp4[^\"]*)\"", RegexOption.IGNORE_CASE).find(unesc)
-                if (mMaster != null) {
-                    return ParseResult(true, noteTitle, stripKuaishouWatermarkUrl(mMaster.groupValues[1]), mediaType = "video", resolution = "高清", headers = mutableMapOf("Referer" to "https://www.xiaohongshu.com/"))
-                }
                 val xhsImgs = mutableListOf<Triple<String, String, String>>()
                 val seenStems = HashSet<String>()
                 for (re in listOf(
@@ -1960,7 +2198,7 @@ object VideoParser {
                     for (m in re.findAll(unesc)) {
                         val u = m.groupValues[1].trim()
                         val low = u.lowercase()
-                        if (listOf("avatar", "favicon", "logo", "emoji").any { low.contains(it) }) continue
+                        if (listOf("avatar", "favicon", "logo", "emoji", "fe-static.xhscdn.com", "/as/v1/", "/as/v2/", "formula-static").any { low.contains(it) }) continue
                         val stem = u.substringBefore("!").substringBefore("?").substringAfterLast("/").ifBlank { u }
                         if (!seenStems.add(stem)) continue
                         val cleanImg = resolveXhsCleanImageUrl(u, probeCache)
@@ -2211,9 +2449,11 @@ object VideoParser {
                 return ParseResult(true, cands.firstOrNull() ?: title, ev.url, mediaType = ev.mediaType, resolution = "高清", headers = ev.headers, series = seriesInfo, titleCandidates = cands)
             }
 
+            val noiseStreamRe = Regex("(?:jads\\.co|juicyads|91selfie|exoclick|exosrv|doubleclick|googleads|popads|preroll|midroll|postroll|/ads?/|bvc_preview|storyboard|/thumb(?:nail)?s?/[-_.a-z0-9]*\\.(?:mp4|webm|m3u8)|preview[-_]?(?:video|clip)|\\.gif\\.mp4)", RegexOption.IGNORE_CASE)
+
             val m3u8Cands = Regex("[\"'](https?://[^\"'<>\\s]+\\.m3u8(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE)
                 .findAll(unescapedHtml).map { it.groupValues[1] }
-                .filter { !AppConfig.isExcludedBySitePreferences(finalUrl, it, title) }
+                .filter { !noiseStreamRe.containsMatchIn(it) && !AppConfig.isExcludedBySitePreferences(finalUrl, it, title) }
                 .distinct().toList()
             if (m3u8Cands.isNotEmpty()) {
                 val su = m3u8Cands.maxByOrNull { AppConfig.scoreStreamWithSitePreferences(finalUrl, it, title) } ?: m3u8Cands.first()
@@ -2223,11 +2463,16 @@ object VideoParser {
 
             val vidCands = buildList {
                 Regex("<(?:video|source)[^>]+(?:src|data-src)=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml).forEach { add(it.groupValues[1]) }
-                Regex("property=[\"']og:video(?::url|:secure_url)?[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml).forEach { add(it.groupValues[1]) }
+                Regex("property=[\"']og:video(?::url|:secure_url)?[\"'][^>]+content=[\"'](https?://[^\"']+)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml).forEach {
+                    val uCand = it.groupValues[1]
+                    val pLow = uCand.substringBefore("?").substringBefore("#").lowercase()
+                    val isHtmlIframe = pLow.endsWith(".html") || pLow.endsWith(".htm") || pLow.endsWith(".php") || pLow.endsWith(".swf") ||
+                        uCand.lowercase().let { l -> l.contains("player.bilibili.com") || l.contains("/embed/") || l.contains("player.html") }
+                    if (!isHtmlIframe) add(uCand)
+                }
                 Regex("[\"'](https?://[^\"'<>\\s]+\\.(?:mp4|webm|mkv|flv)(?:\\?[^\"'<>\\s]*)?)[\"']", RegexOption.IGNORE_CASE).findAll(unescapedHtml).forEach { add(it.groupValues[1]) }
             }.filter {
-                !it.contains("jads.co", true) && !it.contains("juicyads", true) && !it.contains("91selfie", true) &&
-                    !AppConfig.isExcludedBySitePreferences(finalUrl, it, title)
+                !noiseStreamRe.containsMatchIn(it) && !AppConfig.isExcludedBySitePreferences(finalUrl, it, title)
             }.distinct()
             if (vidCands.isNotEmpty()) {
                 val su = vidCands.maxByOrNull { AppConfig.scoreStreamWithSitePreferences(finalUrl, it, title) } ?: vidCands.first()
@@ -2573,8 +2818,7 @@ object VideoParser {
 
                 val biliHeaders = mutableMapOf(
                     "Referer" to "https://www.bilibili.com/",
-                    "Origin" to "https://www.bilibili.com",
-                    "User-Agent" to (extraHeaders["User-Agent"] ?: UA)
+                    "User-Agent" to UA
                 ).apply {
                     mergeCookieStrings(extraHeaders["Cookie"], readWebViewCookie("https://www.bilibili.com")).takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
                 }
@@ -2607,7 +2851,7 @@ object VideoParser {
                         if (aUrl.isNotBlank()) ParseResult(true, title, aUrl, "", "audio", ep.durationSec, "高品质音频", headers = HashMap(biliHeaders))
                         else parseVideoUrl(ep.pageUrl, extraHeaders)
                     }
-                    ep.bvid.isNotBlank() && ep.cid > 0L -> {
+                    (ep.bvid.isNotBlank() || (ep.isPgc && ep.epId > 0L)) && ep.cid > 0L -> {
                         ensureBiliSessionCookies(biliHeaders)
                         val stream = fetchBiliPlayUrl(ep.bvid, ep.cid, biliHeaders, ep.isPgc, ep.epId)
                         if (stream != null) {

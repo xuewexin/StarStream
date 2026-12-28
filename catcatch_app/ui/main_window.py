@@ -369,7 +369,6 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(t("mw_title_full", version=APP_VERSION))
         self.setWindowIcon(get_app_icon())
-        self.resize(1180, 720)
         self._cached_bg_pixmap = None
 
         self.current_category = "all"
@@ -383,7 +382,31 @@ class MainWindow(QMainWindow):
         self.apply_theme()
         register_language_listener(lambda code: self._retranslate_ui())
 
+        # 先填充状态栏真实文本（均已走本地缓存或非阻塞检查），避免 show() 后状态栏撑宽窗口产生“先窄后弹开”闪烁
+        self._async_init_status()
+
+        # 根据屏幕可用空间确定初始窗口尺寸与最小尺寸，并在 show() 前完成布局激活与居中
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else None
+        target_w = min(1180, avail.width() - 40) if avail else 1180
+        target_h = min(720, avail.height() - 40) if avail else 720
+        target_w = max(960, target_w)
+        target_h = max(600, target_h)
+        self.setMinimumSize(960, 600)
+        self.resize(target_w, target_h)
+        self._adapt_toolbar(target_w)
+        if hasattr(self, "_main_splitter") and self._main_splitter:
+            self._main_splitter.setSizes([256, max(400, target_w - 256)])
         self.refresh_table()
+        self._fit_title_column_to_viewport()
+        self.ensurePolished()
+        if self.layout():
+            self.layout().activate()
+        if avail:
+            self.move(
+                avail.x() + max(0, (avail.width() - target_w) // 2),
+                avail.y() + max(0, (avail.height() - target_h) // 2),
+            )
         QTimer.singleShot(50, self._restore_hscroll_pos)
 
         # 初始化桌面极简悬浮小窗与手机扫码推流 (悬浮窗独立顶层，主窗口隐藏/最小化到托盘时依然常驻桌面)
@@ -396,8 +419,6 @@ class MainWindow(QMainWindow):
         if config.get("show_floating_widget", False):
             self.floating_widget.show()
 
-        # 启动后异步刷新底层引擎与代理状态，避免主线程初始化网络阻塞卡死
-        QTimer.singleShot(0, self._async_init_status)
         # 启动后异步检查软件版本更新
         QTimer.singleShot(1500, self._check_update_on_startup)
         # 启动后按需展示聚光灯按键新手引导，或按周周期弹出 Star & 分享提示
@@ -489,6 +510,7 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(1)
         splitter.setChildrenCollapsible(False)
+        self._main_splitter = splitter
 
         # 左侧导航分类树
         self.tree = SidebarTreeWidget()
@@ -1000,11 +1022,15 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
+            task_manager.stop_all()
+        except Exception:
+            pass
+        try:
             local_server.stop()
         except Exception:
             pass
         try:
-            task_manager.save_tasks()
+            task_manager.save_tasks(immediate=True)
         except Exception:
             pass
         QApplication.instance().quit()
@@ -1481,9 +1507,7 @@ class MainWindow(QMainWindow):
             saved = int(config.get("table_hscroll_pos", 0) or 0)
             self._fit_title_column_to_viewport()
             if saved > 0:
-                # 先确保滚动范围已根据窗口当前尺寸计算完成
                 self.table.updateGeometries()
-                QApplication.processEvents()
                 hsb.setValue(min(saved, max(0, hsb.maximum())))
         except Exception:
             pass

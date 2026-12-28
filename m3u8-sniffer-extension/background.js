@@ -25,7 +25,7 @@ async function localFetch(path, options = {}, timeoutMs = 3500) {
 }
 
 // 明确的非正文媒体/预览图/打点上报/装饰动效特征正则
-const NOISE_URL_REGEX = /(\/(bvc_preview|cm_preview|preview[-_]?(?:video|clip|img)?|feed[-_]?preview|hover[-_]?(?:video|preview)?|thumb(?:nail)?s?|storyboard|sprite|poster|avatar|emoji|sticker|loading|teaser|watermark|promo|banner[-_]?video|lottie|pendant|telemetry|analytics|beacon|metrics|tracking|heartbeat|logview|report)\b|byteeffecttos\.com|ies\.fe\.effect|effectcdn\.|fe[-_.]resource|web[-_]cross[-_]storage|[-_.](?:thumb|preview|poster|sprite)\.(?:mp4|webm|m4s)(\?|#|$)|\.gif\.mp4(\?|#|$))/i;
+const NOISE_URL_REGEX = /(\/(bvc_preview|cm_preview|preview[-_]?(?:video|clip|img)?|feed[-_]?preview|hover[-_]?(?:video|preview)?|thumb(?:nail)?s?|storyboard|sprite|poster|avatar|emoji|sticker|loading|teaser|watermark|promo|banner[-_]?video|lottie|pendant|telemetry|analytics|beacon|metrics|tracking|heartbeat|logview|report)\b|data\.bilibili\.com\/log|byteeffecttos\.com|ies\.fe\.effect|effectcdn\.|fe[-_.]resource|web[-_]cross[-_]storage|[-_.](?:thumb|preview|poster|sprite)\.(?:mp4|webm|m4s)(\?|#|$)|\.gif\.mp4(\?|#|$))/i;
 
 // 支持的完整视音频与流媒体扩展名正则
 const MEDIA_EXT_REGEX = /\.(m3u8|mpd|mp4|webm|flv|f4v|mkv|avi|mov|wmv|mp3|m4a|aac|wav|ogg|flac|opus)(\?|#|$)/i;
@@ -440,7 +440,7 @@ async function resolveActiveBiliTabMedia(tabId, pageUrl, force = false) {
                   }
                 }
                 if (!rDash && rCid) {
-                  const pr = await fetch(`https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(rBvid)}&cid=${rCid}&qn=80&fnval=4048&fnver=0&fourk=1`, { credentials: "include" });
+                  const pr = await fetch(`https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(rBvid)}&cid=${rCid}&qn=80&fnval=4048&fnver=0&fourk=1&try_look=1`, { credentials: "include" });
                   if (pr.ok) {
                     const pj = await pr.json();
                     if (pj && pj.code === 0 && pj.data && pj.data.dash) rDash = pj.data.dash;
@@ -463,7 +463,7 @@ async function resolveActiveBiliTabMedia(tabId, pageUrl, force = false) {
                     const rawDur = Number(targetEp.duration || 0);
                     rDur = rawDur > 10000 ? Math.round(rawDur / 1000) : Math.round(rawDur);
                     if (rEpId && rCid) {
-                      const pr = await fetch(`https://api.bilibili.com/pgc/player/web/playurl?ep_id=${rEpId}&cid=${rCid}&qn=80&fnval=4048&fourk=1`, { credentials: "include" });
+                      const pr = await fetch(`https://api.bilibili.com/pgc/player/web/playurl?ep_id=${rEpId}&cid=${rCid}&qn=80&fnval=4048&fourk=1&try_look=1`, { credentials: "include" });
                       if (pr.ok) {
                         const pj = await pr.json();
                         if (pj && pj.code === 0 && pj.result && pj.result.dash) rDash = pj.result.dash;
@@ -537,8 +537,8 @@ async function resolveActiveBiliTabMedia(tabId, pageUrl, force = false) {
       if (!cid) return;
       if (!resolvedDash) {
         const playUrlEp = isPgc && epId
-          ? `https://api.bilibili.com/pgc/player/web/playurl?ep_id=${epId}&cid=${cid}&qn=80&fnval=4048&fourk=1`
-          : `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}&qn=80&fnval=4048&fnver=0&fourk=1`;
+          ? `https://api.bilibili.com/pgc/player/web/playurl?ep_id=${epId}&cid=${cid}&qn=80&fnval=4048&fourk=1&try_look=1`
+          : `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${cid}&qn=80&fnval=4048&fnver=0&fourk=1&try_look=1`;
         const pRes = await fetch(playUrlEp, { credentials: "include" });
         if (!pRes.ok) return;
         const pJson = await pRes.json();
@@ -2779,10 +2779,6 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
   }
 
   if (req.action === "CLEAR_PREVIEW_HEADERS") {
-    if (activeSegJob && activeSegJob.running) {
-      sendResponse({ success: true, skippedForActiveJob: true });
-      return true;
-    }
     if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
       chrome.declarativeNetRequest.updateSessionRules({
         removeRuleIds: [20001]
@@ -2802,13 +2798,14 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
   }
 
   if (req.action === "CANCEL_SEGMENT_JOB") {
-    cancelBackgroundSegmentJob();
+    cancelBackgroundSegmentJob(req.jobKey || req.playlistUrl || req.itemUrl || "");
     sendResponse({ success: true });
     return true;
   }
 
   if (req.action === "GET_SEGMENT_JOB_STATE") {
-    getSegJobStateSnapshot().then((state) => sendResponse({ success: true, state }));
+    getSegJobStateSnapshot(req.jobKey || req.playlistUrl || req.itemUrl || "")
+      .then((state) => sendResponse({ success: true, state, activeCount: activeSegJobs.size }));
     return true;
   }
 
@@ -2927,9 +2924,9 @@ async function pushTaskToLocalClient(taskData) {
   } catch (e) {}
 
   for (const host of ['127.0.0.1', 'localhost']) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
       const resp = await fetch(`http://${host}:18910/api/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2947,7 +2944,13 @@ async function pushTaskToLocalClient(taskData) {
           return { success: false, error: `HTTP ${resp.status}` };
         }
       }
-    } catch (e) {}
+    } catch (e) {
+      clearTimeout(timer);
+      // 若请求已发出但等待响应超时，避免重复 POST 到 localhost 或唤起原生 Host 产生重复下载进程
+      if (e && e.name === 'AbortError') {
+        return { success: false, error: 'PC 客户端响应超时（任务可能已入队，请检查客户端列表，避免重复启动）' };
+      }
+    }
   }
 
   return new Promise((resolve) => {
@@ -3359,10 +3362,68 @@ async function injectInlineHlsPlayer(tabId, item) {
 }
 
 
-// ==================== 后台持久分片下载 / 解密 / 合成引擎 (不受弹窗关闭影响) ====================
-let activeSegJob = null;
+// ==================== 后台持久分片下载 / 解密 / 合成引擎 (支持多网站独立并发，互不占用) ====================
+const activeSegJobs = new Map(); // jobKey -> job
+const MAX_CONCURRENT_SEG_JOBS = 4;
+const usedSegDnrRuleIds = new Set();
 const SEG_JOB_DB_NAME = "StarStreamOfflineSegDB";
 const SEG_JOB_STORE_NAME = "chunks";
+let segKeepaliveTimer = null;
+
+function normalizeSegJobKey(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    u.hash = "";
+    return u.toString();
+  } catch (e) {
+    return s.split("#")[0];
+  }
+}
+
+function allocSegDnrRuleId() {
+  for (let id = 20100; id < 20200; id++) {
+    if (!usedSegDnrRuleIds.has(id)) {
+      usedSegDnrRuleIds.add(id);
+      return id;
+    }
+  }
+  return 20199;
+}
+
+function ensureSegKeepalive() {
+  if (segKeepaliveTimer) return;
+  segKeepaliveTimer = setInterval(() => {
+    if (activeSegJobs.size === 0) {
+      clearInterval(segKeepaliveTimer);
+      segKeepaliveTimer = null;
+      return;
+    }
+    try { chrome.runtime.getPlatformInfo(() => {}); } catch (e) {}
+  }, 20000);
+}
+
+function collectJobDomains(cfg) {
+  const set = new Set();
+  const addUrl = (u) => {
+    if (!u || typeof u !== "string") return;
+    try {
+      const h = new URL(u).hostname;
+      if (h && h !== "127.0.0.1" && h !== "localhost") set.add(h.toLowerCase());
+    } catch (e) {}
+  };
+  addUrl(cfg.playlistUrl);
+  addUrl(cfg.mapUrl);
+  if (cfg.item) addUrl(cfg.item.url);
+  const slice = Array.isArray(cfg.slice) ? cfg.slice : [];
+  for (const s of slice) {
+    if (s && s.url) addUrl(s.url);
+    if (s && s.key && s.key.keyUrl) addUrl(s.key.keyUrl);
+    if (set.size >= 40) break;
+  }
+  return Array.from(set);
+}
 
 function openSegJobDbSW() {
   return new Promise((resolve, reject) => {
@@ -3401,7 +3462,7 @@ async function ensureOffscreenDocument() {
   });
 }
 
-async function applySessionRequestHeaders(itemData) {
+async function applySessionRequestHeaders(itemData, ruleId = 20001, requestDomains = null) {
   const referer = (itemData && (itemData.referer || itemData.pageUrl)) || "";
   let origin = "";
   if (referer) {
@@ -3414,25 +3475,30 @@ async function applySessionRequestHeaders(itemData) {
   if (origin) headers.push({ header: "Origin", operation: "set", value: origin });
   if (itemData && itemData.cookie) headers.push({ header: "Cookie", operation: "set", value: itemData.cookie });
   if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
+    const condition = {
+      resourceTypes: ["xmlhttprequest", "media", "image", "other"],
+      initiatorDomains: [chrome.runtime.id]
+    };
+    if (Array.isArray(requestDomains) && requestDomains.length > 0) {
+      condition.requestDomains = requestDomains;
+    }
     await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [20001],
+      removeRuleIds: [ruleId],
       addRules: [{
-        id: 20001,
-        priority: 100,
+        id: ruleId,
+        priority: ruleId === 20001 ? 100 : 120,
         action: { type: "modifyHeaders", requestHeaders: headers },
-        condition: {
-          resourceTypes: ["xmlhttprequest", "media", "image", "other"],
-          initiatorDomains: [chrome.runtime.id]
-        }
+        condition
       }]
     }).catch(() => {});
   }
 }
 
-async function clearSessionRequestHeaders() {
+async function clearSessionRequestHeaders(ruleId = 20001) {
   if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
-    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [20001] }).catch(() => {});
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
   }
+  if (ruleId !== 20001) usedSegDnrRuleIds.delete(ruleId);
 }
 
 function unwrapMediaBytesSW(uint8) {
@@ -3475,8 +3541,41 @@ async function decryptAes128SW(uint8, keyBuf, ivHex, seqNum) {
   return new Uint8Array(plainBuf);
 }
 
+function serializeSegJob(job) {
+  if (!job) return { running: false, status: "idle", percent: 0, statusText: "" };
+  return {
+    running: job.running,
+    aborted: job.aborted,
+    jobKey: job.jobKey,
+    sessionId: job.sessionId,
+    playlistUrl: job.playlistUrl,
+    itemUrl: job.itemUrl || job.playlistUrl,
+    outName: job.outName,
+    percent: job.percent,
+    done: job.done,
+    total: job.total,
+    status: job.status,
+    statusText: job.statusText
+  };
+}
+
 function broadcastSegJobState(stateObj) {
-  chrome.storage.local.set({ segJobState: stateObj }).catch(() => {});
+  if (stateObj && stateObj.jobKey) {
+    chrome.storage.local.get("segJobStates").then((res) => {
+      const map = (res && res.segJobStates && typeof res.segJobStates === "object") ? res.segJobStates : {};
+      map[stateObj.jobKey] = stateObj;
+      // 最多保留最近 12 条历史状态，避免 storage 膨胀
+      const keys = Object.keys(map);
+      if (keys.length > 12) {
+        for (const k of keys.slice(0, keys.length - 12)) {
+          if (!activeSegJobs.has(k)) delete map[k];
+        }
+      }
+      chrome.storage.local.set({ segJobStates: map, segJobState: stateObj }).catch(() => {});
+    }).catch(() => {});
+  } else {
+    chrome.storage.local.set({ segJobState: stateObj }).catch(() => {});
+  }
   try {
     chrome.runtime.sendMessage({ action: "SEGMENT_JOB_UPDATE", state: stateObj }, () => {
       void chrome.runtime.lastError;
@@ -3484,52 +3583,67 @@ function broadcastSegJobState(stateObj) {
   } catch (e) {}
 }
 
-async function getSegJobStateSnapshot() {
-  if (activeSegJob) {
-    return {
-      running: activeSegJob.running,
-      aborted: activeSegJob.aborted,
-      sessionId: activeSegJob.sessionId,
-      playlistUrl: activeSegJob.playlistUrl,
-      outName: activeSegJob.outName,
-      percent: activeSegJob.percent,
-      done: activeSegJob.done,
-      total: activeSegJob.total,
-      statusText: activeSegJob.statusText,
-      status: activeSegJob.status
-    };
+function findMatchingActiveJob(keyOrUrl) {
+  const norm = normalizeSegJobKey(keyOrUrl);
+  if (!norm) return null;
+  if (activeSegJobs.has(norm)) return activeSegJobs.get(norm);
+  for (const job of activeSegJobs.values()) {
+    if (job.playlistUrl === norm || job.itemUrl === norm) return job;
   }
-  const res = await chrome.storage.local.get("segJobState").catch(() => ({}));
-  return (res && res.segJobState) || { running: false, status: "idle", percent: 0, statusText: "" };
+  return null;
 }
 
-function cancelBackgroundSegmentJob() {
-  if (activeSegJob && activeSegJob.running) {
-    activeSegJob.aborted = true;
-    activeSegJob.statusText = "正在取消后台分片下载...";
-    broadcastSegJobState({
-      running: false,
-      aborted: true,
-      sessionId: activeSegJob.sessionId,
-      playlistUrl: activeSegJob.playlistUrl,
-      outName: activeSegJob.outName,
-      percent: activeSegJob.percent,
-      done: activeSegJob.done,
-      total: activeSegJob.total,
-      status: "cancelled",
-      statusText: "已取消分片下载"
-    });
+async function getSegJobStateSnapshot(keyOrUrl = "") {
+  const norm = normalizeSegJobKey(keyOrUrl);
+  if (norm) {
+    const active = findMatchingActiveJob(norm);
+    if (active) return serializeSegJob(active);
+    const res = await chrome.storage.local.get("segJobStates").catch(() => ({}));
+    const map = (res && res.segJobStates && typeof res.segJobStates === "object") ? res.segJobStates : {};
+    if (map[norm]) return map[norm];
+    for (const st of Object.values(map)) {
+      if (st && (st.playlistUrl === norm || st.itemUrl === norm)) return st;
+    }
+    return { running: false, status: "idle", percent: 0, statusText: "", jobKey: norm };
+  }
+  // 无参数调用时优先返回空 idle，避免把 A 网站的任务误显示在 B 网站弹窗中
+  return { running: false, status: "idle", percent: 0, statusText: "" };
+}
+
+function cancelBackgroundSegmentJob(keyOrUrl = "") {
+  const target = keyOrUrl ? findMatchingActiveJob(keyOrUrl) : null;
+  const jobs = target ? [target] : [];
+  for (const job of jobs) {
+    if (job && job.running) {
+      job.aborted = true;
+      job.statusText = "正在取消后台分片下载...";
+      broadcastSegJobState({
+        ...serializeSegJob(job),
+        running: false,
+        aborted: true,
+        status: "cancelled",
+        statusText: "已取消分片下载"
+      });
+    }
   }
 }
 
 async function startBackgroundSegmentJob(cfg) {
-  if (activeSegJob && activeSegJob.running) {
-    throw new Error("已有分片下载任务正在后台运行，请等待完成或先点击取消");
+  const itemData = cfg.item || {};
+  const videoUrl = String(cfg.playlistUrl || itemData.url || "");
+  const itemUrl = String(itemData.url || videoUrl);
+  const jobKey = normalizeSegJobKey(cfg.jobKey || videoUrl || itemUrl);
+  const existing = findMatchingActiveJob(jobKey);
+  if (existing && existing.running) {
+    throw new Error("当前视频已有分片下载任务正在后台运行，请等待完成或先点击取消");
+  }
+  if (activeSegJobs.size >= MAX_CONCURRENT_SEG_JOBS) {
+    throw new Error(`同时进行的分片下载已达上限 (${MAX_CONCURRENT_SEG_JOBS} 个)，请等待其中一项完成后再试`);
   }
   const slice = Array.isArray(cfg.slice) ? cfg.slice : [];
   if (!slice.length) throw new Error("没有可下载的分片");
 
-  const sessionId = cfg.sessionId || ("ext_" + Date.now());
+  const sessionId = cfg.sessionId || ("ext_" + Date.now() + "_" + Math.floor(Math.random() * 1000));
   const targetFolder = String(cfg.targetFolder || "").trim();
   const totalPlaylistCount = Number(cfg.totalPlaylistCount) || slice.length;
   const clientPort = Number(cfg.clientPort) || 18910;
@@ -3540,17 +3654,21 @@ async function startBackgroundSegmentJob(cfg) {
   const mergeScope = String(cfg.mergeScope || "with_existing");
   const keepSegments = segmentsOnly || Boolean(cfg.keepSegments);
   const mapUrl = cfg.mapUrl || "";
-  const itemData = cfg.item || {};
-  const videoUrl = String(cfg.playlistUrl || itemData.url || "");
   const total = slice.length;
   const folderQuery = `&video_url=${encodeURIComponent(videoUrl)}&title=${encodeURIComponent(baseTitle)}&total_segments=${totalPlaylistCount}`
     + (targetFolder ? `&target_folder=${encodeURIComponent(targetFolder)}` : "");
 
+  const dnrRuleId = allocSegDnrRuleId();
+  const jobDomains = collectJobDomains(cfg);
+
   const job = {
     running: true,
     aborted: false,
+    jobKey,
+    dnrRuleId,
     sessionId,
-    playlistUrl: cfg.playlistUrl || itemData.url || "",
+    playlistUrl: videoUrl,
+    itemUrl,
     outName,
     percent: 0,
     done: 0,
@@ -3558,29 +3676,14 @@ async function startBackgroundSegmentJob(cfg) {
     status: "running",
     statusText: "正在后台初始化分片下载..."
   };
-  activeSegJob = job;
+  activeSegJobs.set(jobKey, job);
+  ensureSegKeepalive();
 
   const publish = (patch = {}) => {
     Object.assign(job, patch);
-    broadcastSegJobState({
-      running: job.running,
-      aborted: job.aborted,
-      sessionId: job.sessionId,
-      playlistUrl: job.playlistUrl,
-      outName: job.outName,
-      percent: job.percent,
-      done: job.done,
-      total: job.total,
-      status: job.status,
-      statusText: job.statusText
-    });
+    broadcastSegJobState(serializeSegJob(job));
   };
   publish();
-
-  // MV3 Service Worker 保活心跳（防止长耗时分片下载时被 Chrome 休眠回收）
-  const keepaliveTimer = setInterval(() => {
-    try { chrome.runtime.getPlatformInfo(() => {}); } catch (e) {}
-  }, 20000);
 
   let db = null;
   try {
@@ -3590,7 +3693,7 @@ async function startBackgroundSegmentJob(cfg) {
       serverOnline = stRes.ok;
     } catch (e) {}
 
-    await applySessionRequestHeaders(itemData);
+    await applySessionRequestHeaders(itemData, dnrRuleId, jobDomains);
     if (!serverOnline) {
       db = await openSegJobDbSW();
     }
@@ -3809,12 +3912,15 @@ async function startBackgroundSegmentJob(cfg) {
       statusText: `❌ 错误: ${e && e.message ? e.message : e}`
     });
   } finally {
-    clearInterval(keepaliveTimer);
     if (db) {
       try { db.close(); } catch (e) {}
     }
-    await clearSessionRequestHeaders();
-    activeSegJob = null;
+    await clearSessionRequestHeaders(dnrRuleId);
+    activeSegJobs.delete(jobKey);
+    if (activeSegJobs.size === 0 && segKeepaliveTimer) {
+      clearInterval(segKeepaliveTimer);
+      segKeepaliveTimer = null;
+    }
   }
   return job;
 }

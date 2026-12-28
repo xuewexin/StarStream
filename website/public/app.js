@@ -249,7 +249,7 @@
   function applyStats(stats) {
     if (!stats) return;
     const latest = stats.latest;
-    const tag = (latest && latest.tagName) || "v3.4.3";
+    const tag = (latest && latest.tagName) || "v3.4.4";
 
     animateNumber(document.getElementById("stat-total-downloads"), stats.totalDownloads);
     animateNumber(document.getElementById("stat-stars"), stats.stars);

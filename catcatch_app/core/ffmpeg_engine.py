@@ -446,7 +446,7 @@ def _merge_single_ts_group(ff_exe, seg_paths, out_mp4, work_dir, transcode=False
                 safe_p = os.path.abspath(p).replace(os.sep, "/").replace("'", "'\\''")
                 f.write(f"file '{safe_p}'\n")
         try:
-            for extra in ([], ["-bsf:a", "aac_adtstoasc"]):
+            for extra in (["-bsf:a", "aac_adtstoasc"], []):
                 res = _run_ffmpeg_sync(
                     ff_exe,
                     ["-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", list_txt,

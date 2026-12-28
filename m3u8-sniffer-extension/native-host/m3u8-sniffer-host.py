@@ -49,21 +49,22 @@ def send_message(msg):
 
 
 def forward_to_desktop_server(task_data):
-    """尝试将任务直接转发给本地桌面应用程序 (绕过系统代理直接连接 127.0.0.1)"""
-    try:
-        req_data = json.dumps(task_data).encode('utf-8')
-        req = urllib.request.Request(
-            LOCAL_API_URL,
-            data=req_data,
-            headers={'Content-Type': 'application/json'},
-            method='POST'
-        )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=1.5) as resp:
-            if resp.status == 200:
-                return True, json.loads(resp.read().decode('utf-8'))
-    except Exception:
-        pass
+    """尝试将任务直接转发给本地桌面应用程序 (绕过系统代理直接连接 127.0.0.1 / localhost)"""
+    req_data = json.dumps(task_data).encode('utf-8')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for api_url in (LOCAL_API_URL, "http://localhost:18910/api/tasks"):
+        try:
+            req = urllib.request.Request(
+                api_url,
+                data=req_data,
+                headers={'Content-Type': 'application/json'},
+                method='POST'
+            )
+            with opener.open(req, timeout=6.0) as resp:
+                if resp.status == 200:
+                    return True, json.loads(resp.read().decode('utf-8'))
+        except Exception:
+            pass
     return False, None
 
 

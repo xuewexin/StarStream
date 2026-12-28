@@ -11,8 +11,8 @@ android {
         applicationId = "com.starstream.downloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 343
-        versionName = "3.4.3"
+        versionCode = 344
+        versionName = "3.4.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")

@@ -688,6 +688,24 @@ class TaskManager(QObject):
         self.save_tasks()
         self._schedule_next()
 
+    def stop_all(self):
+        """安全停止全部活跃下载子进程与画质增强线程（退出应用时调用，避免残留孤儿进程）"""
+        with self._lock:
+            workers = list(self._active_workers.values())
+            self._active_workers.clear()
+            enh_ids = list(self._active_enhancers.keys())
+        for w in workers:
+            try:
+                w.cancel()
+            except Exception:
+                pass
+        for eid in enh_ids:
+            try:
+                self.cancel_enhancer(eid, join_timeout=1.5)
+            except Exception:
+                pass
+        self.save_tasks(immediate=True)
+
     def update_task(self, task_id, updates):
         task = self.get_task(task_id)
         if not task or not isinstance(updates, dict):
