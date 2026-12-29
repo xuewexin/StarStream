@@ -1979,7 +1979,9 @@ object VideoParser {
                             })
                             put("query", "query visionVideoDetail(\$photoId: String, \$page: String, \$webPageArea: String) { visionVideoDetail(photoId: \$photoId, page: \$page, webPageArea: \$webPageArea) { status type photo { id caption photoUrl h265Url manifest { adaptationSet { representation { url backupUrl } } } } } }")
                         }
-                        val ck = readWebViewCookie(finalUrl).ifBlank { readWebViewCookie("https://www.kuaishou.com/") }
+                        val ck = listOf(h["Cookie"].orEmpty(), readWebViewCookie(finalUrl), readWebViewCookie("https://www.kuaishou.com/"))
+                            .filter { it.isNotBlank() }
+                            .joinToString("; ")
                         val reqB = Request.Builder()
                             .url("https://www.kuaishou.com/graphql")
                             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))

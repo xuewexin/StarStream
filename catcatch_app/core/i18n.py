@@ -2364,17 +2364,21 @@ def get_current_language():
 
 def set_current_language(code):
     if code in TRANSLATIONS:
+        prev = get_current_language()
+        if code == prev:
+            return
         config.set("language", code)
         try:
             from PyQt5.QtWidgets import QApplication
+            from PyQt5.QtCore import QThread
             from catcatch_app.core.qt_translator import install_qt_translator
             app = QApplication.instance()
-            if app is not None:
+            if app is not None and QThread.currentThread() == app.thread():
                 install_qt_translator(app, code)
                 app.setApplicationName(t("app_title"))
         except Exception:
             pass
-        for cb in _language_listeners:
+        for cb in list(_language_listeners):
             try:
                 cb(code)
             except Exception:

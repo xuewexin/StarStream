@@ -2249,7 +2249,7 @@ def _extract_youtube_video_id(url: str) -> str:
     s = str(url or "").strip()
     if not s:
         return ""
-    m = re.search(r"(?:youtu\\.be/|/shorts/|/embed/|/live/|/v/|[?&]v=)([A-Za-z0-9_-]{11})", s)
+    m = re.search(r"(?:youtu\.be/|/shorts/|/embed/|/live/|/v/|[?&]v=)([A-Za-z0-9_-]{11})", s)
     return m.group(1) if m else ""
 
 
@@ -3042,15 +3042,6 @@ def _parse_xiaohongshu(url, session):
         if xhs_res:
             return xhs_res
 
-        if any(k in (html or "").lower() for k in ("h5-share/client/assets/", "open-in-browser-line-up")) and not atlas_obj:
-            return {
-                "success": False,
-                "title": title,
-                "url": final_u,
-                "target_browser_url": final_u,
-                "need_browser": True,
-                "error": "快手当前链接需网页验证或作品已失效，请点击【在浏览器中打开并嗅探】！",
-            }
         return _parse_generic_web(resp.url, session)
     except Exception as e:
         return {"success": False, "title": "", "url": "", "error": f"小红书解析异常: {e}"}

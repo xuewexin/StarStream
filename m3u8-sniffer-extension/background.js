@@ -956,23 +956,40 @@ chrome.webRequest.onHeadersReceived.addListener(
     const isWorkerDouyin = !hasValidTab && isDouyinVodUrl(url) && /douyin|iesdouyin/i.test(String(details.initiator || ""));
     if (!hasValidTab && !isWorkerDouyin) return;
 
-    // 监测目标站点访问异常与风控人机验证状态 (HTTP 412 / sec.bilibili.com)
-    if (details.statusCode === 412 || (details.url && details.url.includes("sec.bilibili.com"))) {
+    // 监测目标站点访问异常与风控人机验证状态 (仅监测主/子页面导航的 HTTP 412 或明确的 sec.bilibili.com 验证页，避免后台 XHR/媒体请求误报)
+    const isChallengePage = Boolean(details.url && details.url.includes("sec.bilibili.com"));
+    const isPageNav = details.type === "main_frame" || details.type === "sub_frame";
+    if ((details.statusCode === 412 && isPageNav) || isChallengePage) {
       let host = "";
-      try { host = new URL(details.url).hostname; } catch (e) {}
-      localFetch(
-        "/api/browser/abnormal-access/report",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            domain: host || "bilibili.com",
-            reason: "浏览器检测到访问异常 (HTTP 412 / 目标站点风控安全验证拦截)",
-            verification_url: details.url
-          })
-        },
-        2000
-      ).catch(() => {});
+      try { host = new URL(details.url).hostname.toLowerCase(); } catch (e) {}
+      const rootDom = getRootDomainSW(host || "bilibili.com");
+      const nowMs = Date.now();
+      const cooldownUntil = dismissedAbnormalDomains.get(rootDom) || dismissedAbnormalDomains.get(host) || 0;
+      if (nowMs >= cooldownUntil) {
+        const reportForUrl = (pageUrl) => {
+          localFetch(
+            "/api/browser/abnormal-access/report",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                domain: rootDom || host || "bilibili.com",
+                reason: "浏览器检测到访问异常 (HTTP 412 / 目标站点风控安全验证拦截)",
+                verification_url: pageUrl || details.url
+              })
+            },
+            2000
+          ).catch(() => {});
+        };
+        if (hasValidTab && !isPageNav && chrome.tabs && chrome.tabs.get) {
+          chrome.tabs.get(details.tabId, (tab) => {
+            const tabUrl = (!chrome.runtime.lastError && tab && tab.url && /^https?:\/\//i.test(tab.url)) ? tab.url : "";
+            reportForUrl(tabUrl || details.url);
+          });
+        } else {
+          reportForUrl(details.url);
+        }
+      }
     }
 
     if (details.method === "HEAD" || details.method === "OPTIONS") return;
@@ -2781,7 +2798,7 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
   if (req.action === "CLEAR_PREVIEW_HEADERS") {
     if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
       chrome.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: [20001]
+        removeRuleIds: [20001, 20002]
       }).then(() => sendResponse({ success: true }))
         .catch((e) => sendResponse({ success: false, error: String(e) }));
       return true;
@@ -2806,6 +2823,25 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
   if (req.action === "GET_SEGMENT_JOB_STATE") {
     getSegJobStateSnapshot(req.jobKey || req.playlistUrl || req.itemUrl || "")
       .then((state) => sendResponse({ success: true, state, activeCount: activeSegJobs.size }));
+    return true;
+  }
+
+  if (req.action === "DISMISS_ABNORMAL_DOMAIN") {
+    const rawDom = String(req.domain || "").trim().toLowerCase();
+    const rootDom = getRootDomainSW(rawDom);
+    const until = Date.now() + 3 * 60 * 1000;
+    if (rawDom) dismissedAbnormalDomains.set(rawDom, until);
+    if (rootDom) dismissedAbnormalDomains.set(rootDom, until);
+    chrome.storage.local.remove(["activeAbnormalReports"]).catch(() => {});
+    try {
+      chrome.action.getBadgeText({}, (badge) => {
+        if (badge === "!") {
+          chrome.action.setBadgeText({ text: "" });
+          chrome.action.setTitle({ title: "星流媒体嗅探器" });
+        }
+      });
+    } catch (e) {}
+    sendResponse({ success: true });
     return true;
   }
 
@@ -2993,6 +3029,21 @@ setInterval(syncClientLanguage, 15000);
 syncClientLanguage();
 
 // 与本地客户端自动同步当前爬取浏览器的完整凭证与最新 Token
+// 用户点击“已完成，同步凭证”后的 3 分钟域名冷却表，防止后台子请求立即把验证横幅再次弹出来
+const dismissedAbnormalDomains = new Map();
+
+function getRootDomainSW(host) {
+  const h = String(host || "").trim().toLowerCase().replace(/^\.+/, "");
+  const parts = h.split(".").filter(Boolean);
+  if (parts.length <= 2) return h;
+  const sld = parts[parts.length - 2];
+  const tld = parts[parts.length - 1];
+  if (["com", "net", "org", "gov", "edu", "co"].includes(sld) && tld.length === 2 && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return parts.slice(-2).join(".");
+}
+
 async function syncBrowserCookiesWithClient() {
   try {
     const res = await localFetch("/api/browser/token-requests", { method: "GET" }, 2000);
@@ -3026,8 +3077,14 @@ async function syncBrowserCookiesWithClient() {
     try {
       const repRes = await localFetch("/api/browser/abnormal-access", { method: "GET" }, 2000);
       const repData = await repRes.json();
-      if (repData && repData.reports && Array.isArray(repData.reports) && repData.reports.length > 0) {
-        await chrome.storage.local.set({ activeAbnormalReports: repData.reports });
+      const nowMs = Date.now();
+      const filteredReports = (repData && Array.isArray(repData.reports) ? repData.reports : []).filter((r) => {
+        const d = String((r && r.domain) || "").toLowerCase();
+        const rd = String((r && r.root_domain) || getRootDomainSW(d)).toLowerCase();
+        return nowMs >= (dismissedAbnormalDomains.get(rd) || dismissedAbnormalDomains.get(d) || 0);
+      });
+      if (filteredReports.length > 0) {
+        await chrome.storage.local.set({ activeAbnormalReports: filteredReports });
         chrome.action.setBadgeText({ text: "!" });
         chrome.action.setBadgeBackgroundColor({ color: "#ef4444" });
         chrome.action.setTitle({ title: "星流媒体嗅探器 - ⚠️ 检测到访问异常 / 需人机验证" });
@@ -3322,6 +3379,7 @@ async function injectInlineHlsPlayer(tabId, item) {
                 if (Math.abs(inlineAudio.currentTime - video.currentTime) > 0.35) {
                   inlineAudio.currentTime = video.currentTime;
                 }
+                inlineAudio.playbackRate = video.playbackRate || 1;
                 inlineAudio.play().catch(() => {});
               } catch (e) {}
             }
@@ -3559,22 +3617,26 @@ function serializeSegJob(job) {
   };
 }
 
+let segStateWriteQueue = Promise.resolve();
+
 function broadcastSegJobState(stateObj) {
   if (stateObj && stateObj.jobKey) {
-    chrome.storage.local.get("segJobStates").then((res) => {
-      const map = (res && res.segJobStates && typeof res.segJobStates === "object") ? res.segJobStates : {};
-      map[stateObj.jobKey] = stateObj;
-      // 最多保留最近 12 条历史状态，避免 storage 膨胀
-      const keys = Object.keys(map);
-      if (keys.length > 12) {
-        for (const k of keys.slice(0, keys.length - 12)) {
-          if (!activeSegJobs.has(k)) delete map[k];
+    segStateWriteQueue = segStateWriteQueue.then(async () => {
+      try {
+        const res = await chrome.storage.local.get("segJobStates");
+        const map = (res && res.segJobStates && typeof res.segJobStates === "object") ? res.segJobStates : {};
+        map[stateObj.jobKey] = stateObj;
+        const keys = Object.keys(map);
+        if (keys.length > 12) {
+          for (const k of keys.slice(0, keys.length - 12)) {
+            if (!activeSegJobs.has(k)) delete map[k];
+          }
         }
-      }
-      chrome.storage.local.set({ segJobStates: map, segJobState: stateObj }).catch(() => {});
-    }).catch(() => {});
+        await chrome.storage.local.set({ segJobStates: map, segJobState: stateObj });
+      } catch (e) {}
+    });
   } else {
-    chrome.storage.local.set({ segJobState: stateObj }).catch(() => {});
+    segStateWriteQueue = segStateWriteQueue.then(() => chrome.storage.local.set({ segJobState: stateObj }).catch(() => {}));
   }
   try {
     chrome.runtime.sendMessage({ action: "SEGMENT_JOB_UPDATE", state: stateObj }, () => {
@@ -3588,7 +3650,7 @@ function findMatchingActiveJob(keyOrUrl) {
   if (!norm) return null;
   if (activeSegJobs.has(norm)) return activeSegJobs.get(norm);
   for (const job of activeSegJobs.values()) {
-    if (job.playlistUrl === norm || job.itemUrl === norm) return job;
+    if (job.playlistUrl === norm) return job;
   }
   return null;
 }
@@ -3600,9 +3662,23 @@ async function getSegJobStateSnapshot(keyOrUrl = "") {
     if (active) return serializeSegJob(active);
     const res = await chrome.storage.local.get("segJobStates").catch(() => ({}));
     const map = (res && res.segJobStates && typeof res.segJobStates === "object") ? res.segJobStates : {};
-    if (map[norm]) return map[norm];
-    for (const st of Object.values(map)) {
-      if (st && (st.playlistUrl === norm || st.itemUrl === norm)) return st;
+    let st = map[norm] || null;
+    if (!st) {
+      for (const cand of Object.values(map)) {
+        if (cand && cand.playlistUrl === norm) {
+          st = cand;
+          break;
+        }
+      }
+    }
+    if (st) {
+      // 若 Service Worker 重启导致内存 activeSegJobs 已清空，自动修正卡死的 running: true 状态，避免按钮永久禁用
+      if (st.running) {
+        const fixed = { ...st, running: false, status: "interrupted", statusText: "后台任务因扩展休眠/重启已中断，可重新开始" };
+        broadcastSegJobState(fixed);
+        return fixed;
+      }
+      return st;
     }
     return { running: false, status: "idle", percent: 0, statusText: "", jobKey: norm };
   }
@@ -3612,19 +3688,27 @@ async function getSegJobStateSnapshot(keyOrUrl = "") {
 
 function cancelBackgroundSegmentJob(keyOrUrl = "") {
   const target = keyOrUrl ? findMatchingActiveJob(keyOrUrl) : null;
-  const jobs = target ? [target] : [];
-  for (const job of jobs) {
-    if (job && job.running) {
-      job.aborted = true;
-      job.statusText = "正在取消后台分片下载...";
-      broadcastSegJobState({
-        ...serializeSegJob(job),
-        running: false,
-        aborted: true,
-        status: "cancelled",
-        statusText: "已取消分片下载"
-      });
-    }
+  if (target && target.running) {
+    target.aborted = true;
+    target.statusText = "正在取消后台分片下载...";
+    broadcastSegJobState({
+      ...serializeSegJob(target),
+      running: false,
+      aborted: true,
+      status: "cancelled",
+      statusText: "已取消分片下载"
+    });
+  } else if (keyOrUrl) {
+    const norm = normalizeSegJobKey(keyOrUrl);
+    broadcastSegJobState({
+      running: false,
+      aborted: true,
+      jobKey: norm,
+      playlistUrl: norm,
+      percent: 0,
+      status: "cancelled",
+      statusText: "已取消分片下载"
+    });
   }
 }
 

@@ -117,16 +117,23 @@ def _inspect_tmp_m3u8_and_segments(tmp_dir):
         except Exception:
             pass
 
-    # 收集临时目录中的媒体分片文件（排除初始化头 init.mp4/init.m4s，按数字顺序排序）
-    media_files = []
+    # 收集临时目录中的媒体分片文件（排除初始化头 init*，且若根目录已存在原生 segment_*.ts 则不混入 CLI 子目录，防止重复分片）
+    root_native_segs = []
+    sub_cli_segs = []
     for root, _, files in os.walk(tmp_dir):
+        is_root = (os.path.abspath(root) == os.path.abspath(tmp_dir))
         for fn in files:
             low = fn.lower()
             if (
                 low.endswith((".ts", ".m4s"))
                 and not low.startswith(("combined", "_", "init"))
             ):
-                media_files.append(os.path.join(root, fn))
+                fp = os.path.join(root, fn)
+                if is_root and low.startswith("segment_"):
+                    root_native_segs.append(fp)
+                else:
+                    sub_cli_segs.append(fp)
+    media_files = root_native_segs if root_native_segs else sub_cli_segs
 
     def _nat_key(p):
         bn = os.path.basename(p)
@@ -805,7 +812,7 @@ def reexport_completed_task(task_data: dict, new_target_format: str = "", keep_s
             while os.path.exists(cand_mp4) or (old_out and os.path.abspath(cand_mp4) == os.path.abspath(old_out)):
                 cand_mp4 = os.path.join(save_dir, f"{base_name}{tag}_{ts_id}_{seq}.mp4")
                 seq += 1
-            ok_merge, msg = merge_segments_to_mp4([p for _, p in seg_files], cand_mp4, cache_dir=cache_dir)
+            ok_merge, msg = merge_segments_to_mp4([p for _, p in seg_files], cand_mp4, work_dir=cache_dir)
             if ok_merge and os.path.isfile(cand_mp4) and os.path.getsize(cand_mp4) > 0:
                 final_out = cand_mp4
                 if fmt and fmt not in ("auto", "original", "mp4"):
@@ -1119,6 +1126,7 @@ class StreamDownloadTask:
         self._proc_lock = threading.Lock()
         self._active_curl_procs = set()
         self._is_cancelled = False
+        self._is_paused = False
         self._thread = None
         self.output_file = ""
         self._throttle_break_count = 0
@@ -1140,7 +1148,8 @@ class StreamDownloadTask:
                     ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    timeout=4,
                 )
             else:
                 proc.terminate()
@@ -1151,35 +1160,38 @@ class StreamDownloadTask:
                 pass
 
     def trigger_throttle_break(self):
-        """外部主动触发打破限速与刷新凭证"""
+        """外部主动触发打破限速与刷新凭证（非阻塞，避免卡住 UI 线程）"""
         self._manual_throttle_break_requested = True
         with self._proc_lock:
             proc = self.process
-        self._kill_proc(proc)
+        if proc:
+            threading.Thread(target=self._kill_proc, args=(proc,), daemon=True).start()
 
     def start(self):
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def cancel(self):
+    def pause(self):
+        """暂停任务：终止当前进程但严格保留已下载分片，以便继续续传"""
+        self._is_paused = True
+        self.cancel(sync=False)
+
+    def cancel(self, sync=False):
+        """取消任务：默认非阻塞后台终止子进程，不跨线程关闭 stdout 管道（防止 Windows 下与 read() 死锁导致 UI 未响应）"""
         self._is_cancelled = True
         with self._proc_lock:
             proc = self.process
             curls = list(self._active_curl_procs)
             self._active_curl_procs.clear()
-        self._kill_proc(proc)
-        for cp in curls:
-            self._kill_proc(cp)
-        if proc:
-            try:
-                if proc.stdout:
-                    proc.stdout.close()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=2)
-            except Exception:
-                pass
+        if proc or curls:
+            def _bg_kill():
+                self._kill_proc(proc)
+                for cp in curls:
+                    self._kill_proc(cp)
+            if sync:
+                _bg_kill()
+            else:
+                threading.Thread(target=_bg_kill, daemon=True).start()
 
     def _run(self):
         # 若指定了分片下载区间、要求仅下载分片不合并、补充指定目录或要求转码 MP4，交由原生流媒体引擎精准处理
@@ -1895,8 +1907,17 @@ class StreamDownloadTask:
                             spd_val = clean_speed_str(spd_match.group(1)) if spd_match else ""
                             self.on_progress(pct_val, spd_val, "", cur_bytes, total_est_bytes, cur_parts, tot_parts)
 
-            self.process.stdout.close()
-            ret = self.process.wait()
+            try:
+                if self.process and self.process.stdout:
+                    self.process.stdout.close()
+            except Exception:
+                pass
+            try:
+                ret = self.process.wait(timeout=5)
+            except Exception:
+                ret = -1
+            with self._proc_lock:
+                self.process = None
 
             if self._is_cancelled:
                 if self.on_finished:
@@ -2331,10 +2352,14 @@ class StreamDownloadTask:
                 pass
 
             # 2. 回退采用系统内置 curl.exe (受信号量限制最多 4 并发，杜绝瞬间拉起几十个 curl.exe 进程)
+            if self._is_cancelled:
+                return None
             curl_bin = shutil.which("curl") or "C:\\Windows\\System32\\curl.exe"
             if need_curl_fb and os.path.exists(curl_bin) and curl_sem.acquire(timeout=2.0):
                 proc_c = None
                 try:
+                    if self._is_cancelled:
+                        return None
                     cmd_c = [curl_bin, "-s", "-L", "-w", "\n%{http_code}", "--connect-timeout", str(int(timeout)), "-m", str(int(timeout * 2))]
                     c_proxy = _curl_proxy_arg(proxy)
                     if c_proxy:
@@ -2346,8 +2371,10 @@ class StreamDownloadTask:
                             cmd_c.extend(["-H", f"{k}: {v}"])
                     cmd_c.append(target_url)
                     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                    proc_c = subprocess.Popen(cmd_c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
                     with self._proc_lock:
+                        if self._is_cancelled:
+                            return None
+                        proc_c = subprocess.Popen(cmd_c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
                         self._active_curl_procs.add(proc_c)
                     try:
                         out_c, _err_c = proc_c.communicate(timeout=timeout + 5)
@@ -2372,6 +2399,8 @@ class StreamDownloadTask:
                     curl_sem.release()
 
             # 3. 兜底采用 urllib.request (仅直连或 HTTP/HTTPS 代理，绝不传 socks5 以防 unknown url type)
+            if self._is_cancelled:
+                return None
             if not proxy or proxy.lower().startswith(("http://", "https://")):
                 try:
                     req = urllib.request.Request(target_url, headers=req_hdrs)
@@ -2757,8 +2786,10 @@ class StreamDownloadTask:
                             key_bytes = key_cache.get(key_cfg[1], b"")
                             iv_bytes = key_cfg[2] if key_cfg[2] is not None else seg_seq.to_bytes(16, "big")
                             content = decrypt_aes128(content, key_bytes, iv_bytes)
-                        with open(ts_filename, "wb") as f:
+                        tmp_seg_p = ts_filename + ".tmp"
+                        with open(tmp_seg_p, "wb") as f:
                             f.write(content)
+                        os.replace(tmp_seg_p, ts_filename)
                         global_rate_limiter.throttle(len(content), lambda: self._is_cancelled)
                         with lock:
                             downloaded_count += 1
@@ -2803,11 +2834,10 @@ class StreamDownloadTask:
             segments_only_mode = bool(self.task_data.get("segments_only")) or (self.task_data.get("auto_merge") is False)
             should_del_tmp = (not segments_only_mode) and bool(self.task_data.get("del_after_done", config.get("del_tmp_files", True)))
 
-            if self._is_cancelled:
-                if should_del_tmp:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            if self._is_cancelled or self._is_paused:
+                # 暂停时严格保留已下载分片，以便后续继续断点续传
                 if self.on_finished:
-                    self.on_finished(False, "任务已手动取消", "")
+                    self.on_finished(False, "任务已暂停" if self._is_paused else "任务已手动取消", "")
                 return
 
             if downloaded_count < total_segments:
@@ -2914,14 +2944,16 @@ class StreamDownloadTask:
 
         except Exception as e:
             err_str = str(e)
-            if re.search(r"412|Precondition\s*Failed|403|429|sec\.bilibili\.com|验证码|人机验证|风控|challenge|cf-chl", err_str, re.I):
+            # 仅在明确出现 412 / 风控验证页特征时标记需人机验证（普通 403/429 可能是过期链或限流，误报会不断弹窗）
+            if re.search(r"412|Precondition\s*Failed|sec\.bilibili\.com|验证码|人机验证|风控|cf-chl|captcha", err_str, re.I):
                 try:
                     from .server import record_access_abnormality
-                    record_access_abnormality(self.task_data, reason=f"目标站点触发安全风控/人机验证: {err_str[:60]}", verification_url=self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url"))
+                    verify_u = self.task_data.get("pageUrl") or self.task_data.get("referer") or self.task_data.get("url")
+                    record_access_abnormality(self.task_data, reason=f"目标站点触发安全风控/人机验证: {err_str[:60]}", verification_url=verify_u)
                 except Exception:
                     pass
                 self.task_data["verification_required"] = True
-                self.task_data["verification_url"] = self.task_data.get("referer") or self.task_data.get("pageUrl") or self.task_data.get("url")
+                self.task_data["verification_url"] = self.task_data.get("pageUrl") or self.task_data.get("referer") or self.task_data.get("url")
                 if self.on_log:
                     self.on_log("[安全风控告警] 目标站点触发安全风控/人机验证！请在客户端右键点击【去浏览器人机验证】并在浏览器中完成认证")
             if self.on_finished:

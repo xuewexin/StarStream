@@ -553,9 +553,11 @@
       });
 
       let pushed = false;
+      let gotHttpResponse = false;
+      let timedOut = false;
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 2500);
+        const timer = setTimeout(() => controller.abort(), 8000);
         const resp = await fetch(`http://127.0.0.1:${clientPort}/api/tasks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -563,18 +565,38 @@
           signal: controller.signal
         });
         clearTimeout(timer);
-        if (resp && resp.ok) {
-          pushed = true;
-          btn.textContent = t('pushed_count', tasks.length);
+        if (resp) {
+          gotHttpResponse = true;
+          if (resp.ok) {
+            pushed = true;
+            btn.textContent = t('pushed_count', tasks.length);
+            setTimeout(() => {
+              btn.textContent = t('batch_push', '批量推送到客户端');
+              btn.disabled = false;
+            }, 2000);
+            return;
+          }
+          btn.textContent = `HTTP ${resp.status}`;
           setTimeout(() => {
             btn.textContent = t('batch_push', '批量推送到客户端');
             btn.disabled = false;
           }, 2000);
           return;
         }
-      } catch (err) {}
+      } catch (err) {
+        if (err && err.name === 'AbortError') timedOut = true;
+      }
 
-      if (!pushed) {
+      if (timedOut) {
+        btn.textContent = t('pushed_count', tasks.length);
+        setTimeout(() => {
+          btn.textContent = t('batch_push', '批量推送到客户端');
+          btn.disabled = false;
+        }, 2000);
+        return;
+      }
+
+      if (!pushed && !gotHttpResponse) {
         chrome.runtime.sendMessage({ action: 'PUSH_TO_CLIENT', data: tasks }, (res) => {
           const ok = !!(res && res.success);
           btn.textContent = ok ? t('pushed_count', tasks.length) : t('status_offline', '客户端离线');
@@ -1570,13 +1592,46 @@
     setTimeout(() => { tEl.style.opacity = '0'; }, 2500);
   }
 
+  function getRootDomainPopup(host) {
+    const h = String(host || '').trim().toLowerCase().replace(/^\.+/, '');
+    const parts = h.split('.').filter(Boolean);
+    if (parts.length <= 2) return h;
+    const sld = parts[parts.length - 2];
+    const tld = parts[parts.length - 1];
+    if (['com', 'net', 'org', 'gov', 'edu', 'co'].includes(sld) && tld.length === 2 && parts.length >= 3) {
+      return parts.slice(-3).join('.');
+    }
+    return parts.slice(-2).join('.');
+  }
+
+  function isMediaOrApiUrlPopup(u) {
+    if (!u || !/^https?:\/\//i.test(u)) return true;
+    const clean = u.toLowerCase().split('?')[0];
+    if (/\.(m3u8|mpd|ts|m4s|mp4|flv|webm|mp3|m4a)$/.test(clean)) return true;
+    try {
+      const h = new URL(u).hostname.toLowerCase();
+      if (/^(api|cdn|upos-|mcdn)\./.test(h)) return true;
+    } catch (e) {}
+    return false;
+  }
+
+  async function fetchWithTimeoutPopup(url, options = {}, timeoutMs = 5000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function checkAbnormalAccessReports() {
     const banner = document.getElementById('abnormalAccessBanner');
     if (!banner) return;
 
     let reports = [];
     try {
-      const resp = await fetch(`http://127.0.0.1:${clientPort}/api/browser/abnormal-access`, { method: 'GET', cache: 'no-store' });
+      const resp = await fetchWithTimeoutPopup(`http://127.0.0.1:${clientPort}/api/browser/abnormal-access`, { method: 'GET', cache: 'no-store' }, 2500);
       if (resp && resp.ok) {
         const data = await resp.json();
         if (data && data.reports) reports = data.reports;
@@ -1590,24 +1645,27 @@
 
     if (reports && reports.length > 0) {
       const rep = reports[0];
+      const rawDom = String(rep.domain || '').toLowerCase();
+      const rootDom = String(rep.root_domain || getRootDomainPopup(rawDom)).toLowerCase();
       banner.classList.remove('hidden');
       const domEl = document.getElementById('abnormalDomain');
       const titEl = document.getElementById('abnormalTitle');
       const descEl = document.getElementById('abnormalDesc');
       const t = typeof ExtI18n !== 'undefined' ? ExtI18n.t : (k => k);
-      if (domEl) domEl.textContent = rep.domain || '';
+      if (domEl) domEl.textContent = rootDom || rawDom || '';
       if (titEl) titEl.textContent = rep.title ? `${rep.title} - ${t('abnormal_title')}` : t('abnormal_title');
       if (descEl) descEl.textContent = rep.reason || t('abnormal_desc');
 
       const btnOpen = document.getElementById('btnOpenVerificationPage');
       if (btnOpen) {
         btnOpen.onclick = async () => {
-          const targetUrl = rep.verification_url || (rep.domain ? `https://${rep.domain}` : 'https://www.bilibili.com');
+          const fallbackPage = rootDom ? `https://www.${rootDom}/` : (rawDom ? `https://${rawDom}/` : 'https://www.bilibili.com/');
+          const targetUrl = (rep.verification_url && !isMediaOrApiUrlPopup(rep.verification_url))
+            ? rep.verification_url
+            : fallbackPage;
           chrome.tabs.query({}, (tabs) => {
-            let found = null;
-            if (rep.domain) {
-              found = tabs.find((t) => t.url && t.url.includes(rep.domain));
-            }
+            const matchKey = rootDom || rawDom;
+            let found = matchKey ? tabs.find((tb) => tb.url && tb.url.toLowerCase().includes(matchKey) && /^https?:\/\//i.test(tb.url)) : null;
             if (found) {
               chrome.tabs.update(found.id, { active: true });
               if (found.windowId) chrome.windows.update(found.windowId, { focused: true });
@@ -1623,33 +1681,52 @@
         btnSync.onclick = async () => {
           btnSync.disabled = true;
           btnSync.textContent = t('btn_syncing');
+          let clientSynced = false;
           try {
-            if (rep.domain && chrome.cookies) {
-              const cks = await chrome.cookies.getAll({ domain: rep.domain });
-              if (cks && cks.length > 0) {
-                const cookieStr = cks.map((c) => `${c.name}=${c.value}`).join('; ');
-                await fetch(`http://127.0.0.1:${clientPort}/api/browser/cookies`, {
+            // 同时收集子域名与根域名 Cookie（解决 api.xxx.com / cdn.xxx.com 取不到登录 Cookie 的问题）
+            const domList = Array.from(new Set([rawDom, rootDom].filter(Boolean)));
+            const cookieMap = new Map();
+            if (chrome.cookies) {
+              for (const d of domList) {
+                try {
+                  const cks = await chrome.cookies.getAll({ domain: d });
+                  if (Array.isArray(cks)) {
+                    for (const c of cks) cookieMap.set(`${c.name}=${c.value}`, c);
+                  }
+                } catch (e) {}
+              }
+            }
+            const cookieStr = Array.from(cookieMap.values()).map((c) => `${c.name}=${c.value}`).join('; ');
+            if (cookieStr) {
+              for (const d of domList) {
+                await fetchWithTimeoutPopup(`http://127.0.0.1:${clientPort}/api/browser/cookies`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
-                    domain: rep.domain,
+                    domain: d,
                     cookie: cookieStr,
                     browserName: /Edg\//i.test(navigator.userAgent) ? 'Edge' : 'Chrome',
                     userAgent: navigator.userAgent
                   })
-                });
+                }, 4000).catch(() => {});
               }
             }
-            await fetch(`http://127.0.0.1:${clientPort}/api/browser/abnormal-access/resolve`, {
+            const resResp = await fetchWithTimeoutPopup(`http://127.0.0.1:${clientPort}/api/browser/abnormal-access/resolve`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ domain: rep.domain, task_id: rep.task_id })
-            });
+              body: JSON.stringify({ domain: rootDom || rawDom, task_id: rep.task_id })
+            }, 5000);
+            clientSynced = Boolean(resResp && resResp.ok);
+            // 通知后台 Service Worker 对该域名设置 3 分钟冷却，防止后台 XHR 立刻再次弹窗
+            chrome.runtime.sendMessage({ action: 'DISMISS_ABNORMAL_DOMAIN', domain: rootDom || rawDom }, () => { void chrome.runtime.lastError; });
             await chrome.storage.local.remove(['activeAbnormalReports']);
             banner.classList.add('hidden');
-            showToast(t('toast_sync_ok'));
+            showToast(clientSynced ? t('toast_sync_ok') : '已清除扩展验证提示（未检测到在线客户端，请确认 PC 端已启动）');
           } catch (e) {
-            showToast(t('toast_sync_err') + e.message);
+            chrome.runtime.sendMessage({ action: 'DISMISS_ABNORMAL_DOMAIN', domain: rootDom || rawDom }, () => { void chrome.runtime.lastError; });
+            await chrome.storage.local.remove(['activeAbnormalReports']);
+            banner.classList.add('hidden');
+            showToast(t('toast_sync_err') + (e && e.name === 'AbortError' ? 'PC 客户端响应超时，请稍后重试' : (e && e.message ? e.message : e)));
           } finally {
             btnSync.disabled = false;
             btnSync.textContent = t('btn_sync_resume');
@@ -3176,7 +3253,17 @@
               if (currentPreviewItem !== item) return;
               if (currentPreviewTranscodeUrl) {
                 hasDualAudio = false;
-                try { previewAudio.pause(); previewAudio.removeAttribute('src'); } catch (e) {}
+                try {
+                  previewVideo.onplay = null;
+                  previewVideo.onpause = null;
+                  previewVideo.onwaiting = null;
+                  previewVideo.onseeking = null;
+                  previewVideo.onseeked = null;
+                  previewVideo.onratechange = null;
+                  previewVideo.onvolumechange = null;
+                  previewAudio.pause();
+                  previewAudio.removeAttribute('src');
+                } catch (e) {}
                 if (statusEl) statusEl.textContent = '直链编码不兼容 (如 HEVC/AV1)，正在由本地引擎实时转码推流预览…';
                 previewVideo.src = currentPreviewTranscodeUrl;
                 applyPreviewPlaybackUI();
@@ -3693,7 +3780,9 @@
     document.getElementById('closeSegmentsBtn')?.addEventListener('click', () => {
       stopSingleSegmentPreview();
       modal.classList.add('hidden');
-      if (!segDownloading) {
+      const prevModal = document.getElementById('previewModal');
+      const previewOpen = Boolean(prevModal && !prevModal.classList.contains('hidden'));
+      if (!segDownloading && !previewOpen) {
         clearPreviewHeaders();
       }
     });
@@ -3860,12 +3949,8 @@
       if (msg && msg.action === 'SEGMENT_JOB_UPDATE' && msg.state) {
         const st = msg.state;
         const curPl = currentSegPlaylistUrl || (currentSegItem && currentSegItem.url) || '';
-        const curIt = (currentSegItem && currentSegItem.url) || '';
-        if (!curPl && !curIt) return;
-        const sameJob = (
-          (st.playlistUrl && (st.playlistUrl === curPl || st.playlistUrl === curIt)) ||
-          (st.itemUrl && (st.itemUrl === curPl || st.itemUrl === curIt))
-        );
+        if (!curPl) return;
+        const sameJob = Boolean(st.playlistUrl && st.playlistUrl === curPl);
         if (sameJob) {
           applySegmentJobStateToUI(st);
         }
@@ -4233,6 +4318,7 @@
       } catch (e) {}
     }
 
+    if (currentSegItem !== item) return;
     if (!parsedData || !parsedData.segments || parsedData.segments.length === 0) {
       metaEl.textContent = '❌ 解析分片列表失败（请检查网络、代理或先启动星流客户端）';
       currentSegList = [];

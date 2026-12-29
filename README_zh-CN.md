@@ -33,26 +33,26 @@
 <br>
 
 <p align="center">
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.4/StarStream_v3.4.4_Portable.zip">
-    <img src="https://img.shields.io/badge/桌面全套便携包-StarStream_v3.4.4_Portable.zip-2563eb?style=for-the-badge" alt="下载便携全套包">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.5.0/StarStream_v3.5.0_Portable.zip">
+    <img src="https://img.shields.io/badge/桌面全套便携包-StarStream_v3.5.0_Portable.zip-2563eb?style=for-the-badge" alt="下载便携全套包">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.4/StarStream.exe">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.5.0/StarStream.exe">
     <img src="https://img.shields.io/badge/独立主程序-StarStream.exe-059669?style=for-the-badge" alt="下载独立单文件版">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.4/StarStream_Browser_Extension_v3.4.4.zip">
-    <img src="https://img.shields.io/badge/浏览器嗅探扩展-Extension_v3.4.4.zip-7c3aed?style=for-the-badge" alt="下载浏览器扩展">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.5.0/StarStream_Browser_Extension_v3.5.0.zip">
+    <img src="https://img.shields.io/badge/浏览器嗅探扩展-Extension_v3.5.0.zip-7c3aed?style=for-the-badge" alt="下载浏览器扩展">
   </a>
   &nbsp;&nbsp;
-  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.4.4/StarStream-Android-v3.4.4.apk">
-    <img src="https://img.shields.io/badge/Android%20手机端-StarStream--Android--v3.4.4.apk-0284c7?style=for-the-badge" alt="下载安卓客户端">
+  <a href="https://github.com/xuewexin/StarStream/releases/download/v3.5.0/StarStream-Android-v3.5.0.apk">
+    <img src="https://img.shields.io/badge/Android%20手机端-StarStream--Android--v3.5.0.apk-0284c7?style=for-the-badge" alt="下载安卓客户端">
   </a>
 </p>
 
 > [!IMPORTANT]
-> ### 三端一体化协同体验：桌面客户端 + 浏览器扩展 + Android 移动端 (`v3.4.4` 重磅更新)
-> - **v3.4.4 最新升级**：修复 PC 端下载降速至 2MB/s 后失败（`429` 限流检测修复、去广告清单保留 `BYTERANGE` 与鉴权参数、`Range` 续传遇 HTTP `200` 保护、串行凭证刷新与 `N_m3u8DL-RE` 重试调优）；修复手动 `1-500`/`501-1000` 区间分片下载时长偏差（先按原始编号截取再过滤、`disc_groups` 持久化对齐）；重构浏览器扩展为多网站独立并发分片引擎（最多 4 站并发 + 独立 DNR 规则域隔离）；治理后台 `curl.exe`/Native Host 多进程并新增退出清理；修复 PC 端启动“先窄后弹开”现象；同步升级 PC/Android 视频解析引擎。
+> ### 三端一体化协同体验：桌面客户端 + 浏览器扩展 + Android 移动端 (`v3.5.0` 重磅更新)
+> - **v3.5.0 最新升级**：修复 PC 端下载降速至 2MB/s 后失败（`429` 限流检测修复、去广告清单保留 `BYTERANGE` 与鉴权参数、`Range` 续传遇 HTTP `200` 保护、串行凭证刷新与 `N_m3u8DL-RE` 重试调优）；修复手动 `1-500`/`501-1000` 区间分片下载时长偏差（先按原始编号截取再过滤、`disc_groups` 持久化对齐）；重构浏览器扩展为多网站独立并发分片引擎（最多 4 站并发 + 独立 DNR 规则域隔离）；治理后台 `curl.exe`/Native Host 多进程并新增退出清理；修复 PC 端启动“先窄后弹开”现象；同步升级 PC/Android 视频解析引擎。
 > - **浏览器嗅探扩展 (Manifest V3)**：自动截取 HLS (M3U8)、DASH (MPD)、MP4 等真实流媒体数据流，内置 **网站规则与多偏好优先级中心**（学习网页 DOM 标题/流位置特征、整站高优置顶与排除规则，并与桌面端实时双向同步）、M3U8 广告分片选删及悬浮下载胶囊。
 > - **桌面下载客户端 (PyQt5 + N_m3u8DL-RE + FFmpeg)**：工业级多线程分块下载、音视频双轨无损混流 MP4、AES-128 解密、任务详情全量改名/代理/格式/令牌开关/补齐分片、M3U8 单分片预览剔除广告与聚光灯分步教学引导。
 > - **Android 移动端 (原生 Kotlin + FFmpegKit)**：内置无痕/多内核极简嗅探浏览器、下载列表实时搜索、**全能多媒体工具箱**（格式转换重命名、全盘 27 种格式扫描与属性排序、共享自定义路径与指定文件夹范围扫描、本地 M3U8/加密分片先解密后合并转格式导出相册）、边下边看与外部播放器在线预览。
@@ -177,10 +177,10 @@ Android 原生客户端源码位于 [android_app/](android_app/)，编译产物�
 
 | 发行版本 | 内置组件 | 适用场景 | 获取链接 |
 |---|---|---|---|
-| **桌面全套便携包** | `StarStream.exe` + `N_m3u8DL-RE` + `FFmpeg` + 文档 | **推荐未配置环境用户**，解压即用，全部底层核心预置完成 | [StarStream_v3.4.4_Portable.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.4/StarStream_v3.4.4_Portable.zip) |
-| **独立单文件桌面版** | 单文件独立程序（自动全盘探测本地引擎） | 本地已存在 `FFmpeg` 的用户；请置于单独空文件夹内运行 | [StarStream.exe](https://github.com/xuewexin/StarStream/releases/download/v3.4.4/StarStream.exe) |
-| **浏览器嗅探扩展包** | Manifest V3 纯扩展源码目录 | 搭配桌面客户端使用，开启网页悬浮嗅探与批量推送 | [StarStream_Browser_Extension_v3.4.4.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.4/StarStream_Browser_Extension_v3.4.4.zip) |
-| **Android 手机端** | 原生 Kotlin 安装包（含内置浏览器、工具箱与硬件混流） | 手机端独立网页嗅探、格式转换、边下边看与相册导出 | [StarStream-Android-v3.4.4.apk](https://github.com/xuewexin/StarStream/releases/download/v3.4.4/StarStream-Android-v3.4.4.apk) |
+| **桌面全套便携包** | `StarStream.exe` + `N_m3u8DL-RE` + `FFmpeg` + 文档 | **推荐未配置环境用户**，解压即用，全部底层核心预置完成 | [StarStream_v3.5.0_Portable.zip](https://github.com/xuewexin/StarStream/releases/download/v3.5.0/StarStream_v3.5.0_Portable.zip) |
+| **独立单文件桌面版** | 单文件独立程序（自动全盘探测本地引擎） | 本地已存在 `FFmpeg` 的用户；请置于单独空文件夹内运行 | [StarStream.exe](https://github.com/xuewexin/StarStream/releases/download/v3.5.0/StarStream.exe) |
+| **浏览器嗅探扩展包** | Manifest V3 纯扩展源码目录 | 搭配桌面客户端使用，开启网页悬浮嗅探与批量推送 | [StarStream_Browser_Extension_v3.5.0.zip](https://github.com/xuewexin/StarStream/releases/download/v3.5.0/StarStream_Browser_Extension_v3.5.0.zip) |
+| **Android 手机端** | 原生 Kotlin 安装包（含内置浏览器、工具箱与硬件混流） | 手机端独立网页嗅探、格式转换、边下边看与相册导出 | [StarStream-Android-v3.5.0.apk](https://github.com/xuewexin/StarStream/releases/download/v3.5.0/StarStream-Android-v3.5.0.apk) |
 
 ---
 
@@ -198,7 +198,7 @@ Android 原生客户端源码位于 [android_app/](android_app/)，编译产物�
 
 ## 🧩 浏览器扩展加载指南
 
-1. 下载并解压 [StarStream_Browser_Extension_v3.4.4.zip](https://github.com/xuewexin/StarStream/releases/download/v3.4.4/StarStream_Browser_Extension_v3.4.4.zip)（或直接使用仓库内 [m3u8-sniffer-extension/](m3u8-sniffer-extension/) 目录）。
+1. 下载并解压 [StarStream_Browser_Extension_v3.5.0.zip](https://github.com/xuewexin/StarStream/releases/download/v3.5.0/StarStream_Browser_Extension_v3.5.0.zip)（或直接使用仓库内 [m3u8-sniffer-extension/](m3u8-sniffer-extension/) 目录）。
 2. 在常用现代浏览器的地址栏打开 **扩展程序管理页**，开启右上角 **「开发者模式」**。
 3. 点击 **「加载已解压的扩展程序」**，选择 `m3u8-sniffer-extension` 目录后固定到工具栏即可联动桌面客户端使用。
 

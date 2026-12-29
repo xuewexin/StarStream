@@ -123,18 +123,21 @@ class VideoEnhanceTask(threading.Thread):
         self._cancelled = True
         proc = self.process
         if proc is not None:
-            try:
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                else:
-                    proc.terminate()
-            except Exception:
-                pass
+            def _bg_kill():
+                try:
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                            timeout=4,
+                        )
+                    else:
+                        proc.terminate()
+                except Exception:
+                    pass
+            threading.Thread(target=_bg_kill, daemon=True).start()
 
     def is_cancelled(self) -> bool:
         return self._cancelled
@@ -161,7 +164,7 @@ def _mux_video_with_original_audio(video_only_path: str, orig_path: str, final_o
         final_output_path
     ]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", creationflags=flags)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", creationflags=flags, timeout=180)
     if proc.returncode == 0 and os.path.exists(final_output_path) and os.path.getsize(final_output_path) > 0:
         return True, "画质增强并回封音轨完成"
     return False, f"FFmpeg 回封失败 (exit={proc.returncode})"
@@ -393,11 +396,8 @@ def enhance_video_ai(
                 cmd,
                 cwd=os.path.dirname(exe_path),
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="ignore",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 creationflags=flags
             )
             task_obj.process = proc
@@ -405,7 +405,7 @@ def enhance_video_ai(
             # 同时轮询输出帧数量显示真实进度
             while proc.poll() is None:
                 if task_obj.is_cancelled():
-                    proc.terminate()
+                    task_obj.cancel()
                     if on_finished:
                         on_finished(False, "任务已手动取消")
                     return
@@ -420,12 +420,15 @@ def enhance_video_ai(
 
             out_files = sorted(f for f in os.listdir(out_dir) if f.endswith(".png"))
             if not out_files:
-                err_txt = proc.stdout.read() if proc.stdout else ""
                 if on_finished:
-                    on_finished(False, f"Real-ESRGAN 执行失败 (请检查显卡是否支持 Vulkan): {err_txt[:180]}")
+                    on_finished(False, f"Real-ESRGAN 执行失败 (exit={proc.returncode}，请检查显卡是否支持 Vulkan)")
                 return
 
             first_img = cv2.imread(os.path.join(out_dir, out_files[0]))
+            if first_img is None:
+                if on_finished:
+                    on_finished(False, "Real-ESRGAN 输出帧读取失败")
+                return
             uh, uw = first_img.shape[:2]
             if on_log:
                 on_log(f"[AI超分] 正在合成超清视频 ({uw}x{uh} @ {fps:.2f}fps) 并回封原音轨...")

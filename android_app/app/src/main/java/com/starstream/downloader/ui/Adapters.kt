@@ -80,7 +80,11 @@ class SniffedAdapter(
                 Triple(R.drawable.ic_video, R.color.accent_blue, "视频 ${m.fileExt.uppercase().ifBlank { "MP4" }}")
         }
         holder.icon.setImageResource(iconRes)
-        holder.icon.setColorFilter(ContextCompat.getColor(ctx, tintRes))
+        holder.icon.clearColorFilter()
+        androidx.core.widget.ImageViewCompat.setImageTintList(
+            holder.icon,
+            android.content.res.ColorStateList.valueOf(ContextCompat.getColor(ctx, tintRes))
+        )
 
         val parts = mutableListOf(typeLabel)
         if (m.resolution.isNotBlank()) parts.add(m.resolution)

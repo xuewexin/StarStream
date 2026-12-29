@@ -111,7 +111,8 @@ def copy_to_clipboard(text):
     except Exception:
         pass
     try:
-        p = subprocess.Popen(["clip"], stdin=subprocess.PIPE, shell=True)
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        p = subprocess.Popen(["clip"], stdin=subprocess.PIPE, creationflags=flags)
         p.communicate(input=text.encode("utf-16"))
         return True
     except Exception:

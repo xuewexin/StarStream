@@ -577,7 +577,7 @@ class TaskManager(QObject):
         return True
 
     def break_task_throttle(self, task_id):
-        """主动打破限速：刷新凭证与Token，并重置传输链路以打破 CDN 限速"""
+        """主动打破限速：刷新凭证与Token，并重置传输链路以打破 CDN 限速（非阻塞，避免卡住 UI/HTTP 线程）"""
         with self._lock:
             task = self.get_task(task_id)
             if not task:
@@ -590,11 +590,18 @@ class TaskManager(QObject):
             return True
         if st == "completed":
             return False
-        from .download_stream import refresh_task_credentials, is_token_refresh_enabled
-        if is_token_refresh_enabled(task):
-            refresh_task_credentials(task, proxy=task.get("proxy"))
-        self.save_tasks()
-        self.start_task(task_id)
+
+        def _bg_refresh_and_start():
+            try:
+                from .download_stream import refresh_task_credentials, is_token_refresh_enabled
+                if is_token_refresh_enabled(task):
+                    refresh_task_credentials(task, proxy=task.get("proxy"))
+            except Exception:
+                pass
+            self.save_tasks()
+            self.start_task(task_id)
+
+        threading.Thread(target=_bg_refresh_and_start, daemon=True).start()
         return True
 
     def cancel_enhancer(self, task_id, join_timeout=3.0):
@@ -649,8 +656,13 @@ class TaskManager(QObject):
             task = self.get_task(task_id)
             if not task:
                 return False
-            if task.get("status") == "downloading":
-                self.pause_task(task_id)
+            need_pause = (task.get("status") == "downloading")
+        if need_pause:
+            self.pause_task(task_id)
+        with self._lock:
+            task = self.get_task(task_id)
+            if not task:
+                return False
             task["force_internal_engine"] = True
             task["segments_only"] = False
             task["auto_merge"] = True
@@ -679,7 +691,10 @@ class TaskManager(QObject):
 
         if worker:
             try:
-                worker.cancel()
+                if hasattr(worker, "pause"):
+                    worker.pause()
+                else:
+                    worker.cancel()
             except Exception:
                 pass
 
@@ -689,14 +704,19 @@ class TaskManager(QObject):
         self._schedule_next()
 
     def stop_all(self):
-        """安全停止全部活跃下载子进程与画质增强线程（退出应用时调用，避免残留孤儿进程）"""
+        """安全停止全部活跃下载子进程与画质增强线程（退出应用时同步终止，避免残留孤儿进程）"""
         with self._lock:
             workers = list(self._active_workers.values())
             self._active_workers.clear()
             enh_ids = list(self._active_enhancers.keys())
         for w in workers:
             try:
-                w.cancel()
+                w.cancel(sync=True)
+            except TypeError:
+                try:
+                    w.cancel()
+                except Exception:
+                    pass
             except Exception:
                 pass
         for eid in enh_ids:
@@ -722,6 +742,7 @@ class TaskManager(QObject):
             return 0
         count = 0
         to_restart = []
+        to_emit = []
         with self._lock:
             for tid in task_ids:
                 task = self.get_task(tid)
@@ -731,9 +752,11 @@ class TaskManager(QObject):
                     if v is not None:
                         task[k] = v
                 count += 1
-                self.task_updated.emit(tid, task)
+                to_emit.append((tid, dict(task)))
                 if restart_active and task.get("status") in ("downloading", "waiting", "error", "paused"):
                     to_restart.append(tid)
+        for tid, snap in to_emit:
+            self.task_updated.emit(tid, snap)
         self.save_tasks()
         if restart_active:
             for tid in to_restart:
@@ -829,8 +852,11 @@ class TaskManager(QObject):
     def _create_worker(self, task):
         task_id = task["id"]
         worker_holder = [None]
+        last_emit_ts = [0.0]
 
         def on_prog(percent, speed_str, eta_str, cur_dl=0, tot_dl=0, cur_parts=0, tot_parts=0):
+            snapshot = None
+            now_m = time.monotonic()
             with self._lock:
                 cur_w = worker_holder[0]
                 if cur_w is None or self._active_workers.get(task_id) is not cur_w:
@@ -844,7 +870,12 @@ class TaskManager(QObject):
                 task["total_bytes"] = tot_dl
                 task["cur_parts"] = cur_parts
                 task["tot_parts"] = tot_parts
-            self.task_updated.emit(task_id, task)
+                # 节流 UI 信号至最多 ~6Hz/任务（100% 或 0% 立即刷新），避免高频跨线程信号淹没 Qt 主线程导致“未响应”
+                if percent >= 100.0 or percent <= 0.0 or (now_m - last_emit_ts[0]) >= 0.16:
+                    last_emit_ts[0] = now_m
+                    snapshot = dict(task)
+            if snapshot is not None:
+                self.task_updated.emit(task_id, snapshot)
 
         def on_log(line):
             with self._lock:
@@ -1044,11 +1075,11 @@ class TaskManager(QObject):
                                     if self.get_task(task_id) is not None:
                                         self.task_completed.emit(task_id, task.get("output_file", output_path))
 
-                            if mode == "ai" and find_realesrgan_path():
-                                enh_task = enhance_video_ai(output_path, hd_out, scale=scale, on_finished=_on_enh_done)
-                            else:
-                                enh_task = enhance_video_fast(output_path, hd_out, scale=scale, on_finished=_on_enh_done)
                             with self._lock:
+                                if mode == "ai" and find_realesrgan_path():
+                                    enh_task = enhance_video_ai(output_path, hd_out, scale=scale, on_finished=_on_enh_done)
+                                else:
+                                    enh_task = enhance_video_fast(output_path, hd_out, scale=scale, on_finished=_on_enh_done)
                                 self._active_enhancers[task_id] = enh_task
                             return
                         except Exception as enh_ex:

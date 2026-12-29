@@ -5,6 +5,32 @@
 
 ---
 
+## [v3.5.0] - 2026-12-29
+
+**主题：彻底修复托盘重复图标与下载未响应、浏览器人机验证同步闭环、分区合并 +1s 时长偏差修复、全端死锁/进程/并发深度治理与快手移动端适配**
+
+- **PC 端重复托盘图标与跨线程语言刷新修复（根治「多个后台图标、退出一个全退出」）**：
+  - `MainWindow._init_tray()` 改为严格全局单例复用，切换语言仅刷新 tooltip 与右键菜单并通过 `deleteLater()` 回收旧菜单/动作，退出时显式 `hide()` 托盘图标杜绝幽灵残留；
+  - 移除 `_on_language_selected()` 中重复的 `_retranslate_ui()` 调用；新增 `_lang_changed_signal` 将浏览器扩展 `POST /api/language` 触发的语言变更安全切换回 Qt 主线程，并在 `i18n.set_current_language()` 增加同语言短路判断。
+- **PC 端下载未响应、死锁与进程治理**：
+  - `download_stream.py` / `download_file.py` 的 `cancel(sync=False)` 与 `trigger_throttle_break()` 改为后台线程结束进程（`taskkill` 增加 `timeout=4`），不再跨线程关闭 `proc.stdout` 消除 Windows 管道死锁；新增 `pause()` 保留临时分片支持暂停续传；分片原子写入（`.tmp` + `os.replace`）；
+  - `video_enhancer.py` 修复 `realesrgan-ncnn-vulkan.exe` 未读管道阻塞死锁；`danmaku_engine.py` 补全异常退出 FFmpeg 清理；`browser_helper.py` 移除 `clip` 的 `shell=True`；
+  - `task_manager.py` 节流 `task_updated`（>= 0.16s）并传快照，锁外调用暂停与批更新，`main_window.py` 跳过无变化重绘；直连并发上限放宽（`16 → 32`，代理 `8 → 16`），`download_file.py` 补全令牌桶限速、`429 Retry-After` 与 `200` 响应防护。
+- **分区下载合并 +1s 时长偏差修复**：
+  - `ffmpeg_engine.py` concat 补充 `-start_at_zero`，合并结果相对 `expected_duration` 偏长 0.85~3.5s 时执行无损 `-t` 精确裁切；
+  - `download_stream.py` 修复 `_inspect_tmp_m3u8_and_segments()` 混扫根目录 `segment_*.ts` 与 CLI 子目录分片导致的重复收录。
+- **PC 端解析、预览、服务端并发与 UI 修复**：
+  - 修复 `video_parser.py` YouTube `youtu.be` 双转义正则与小红书误贴快手代码引发的 `NameError`；补全 `config.py` 缺失的 `urlparse` 导入；
+  - `preview_engine.py` 对齐新临时目录及 `dual_*`/`file_*` 实时预览路径；`server.py` 保护 `seg_meta.json` 并发原子写入与任务 Cookie 锁，补全快手预览 `Referer` 及转码进程 `wait()` 回收；`styles.py` 提升 `QProgressBar` 高度防止高 DPI 百分比文字裁切。
+- **浏览器扩展人机验证同步闭环 & 并发状态隔离（MV3）**：
+  - 将 `dismissedAbnormalDomains` 与 `getRootDomainSW()` 提升至顶层作用域，仅对主/子框架真实 `412` 或挑战页上报并加 3 分钟冷却；弹窗「已完成，同步凭证」同时采集子域与根域 Cookie、增加超时保护并按域名/任务异步恢复；
+  - 串行化 `segJobStates` 写入，按 `playlistUrl` 精确匹配并自动清理 SW 重启后的僵尸状态；`CLEAR_PREVIEW_HEADERS` 同步清理 `[20001, 20002]`；修复 Native Host 对 JSON 数组载荷崩溃、非 200 响应重复 POST、浅色杂志风 `#fragmentsModal`/横幅对比度及设置抽屉 `z-index`。
+- **Android 移动端与快手网页端修复**：
+  - `BrowserActivity.kt` 补充 `onReceivedError`/`onReceivedHttpError`/`onRenderProcessGone` 自动恢复与 `intent://` fallback，快手纯享入口更新至 `https://www.kuaishou.com/new-reco` 并重置桌面 UA 避免 UA/`Sec-CH-UA` 不匹配，同步 `sniffedList` 线程读写；
+  - `SnifferScripts.kt` 保护 `responseText` 读取并降低 DOM 扫描频率；`DownloadEngine.kt` 强制拦截失败/过短 AES-128 key、原子写入分片、持久化 `.meta` 续传校验并透传 `proxyOverride`；`LocalStreamProxy.kt` 修正 HTTP 错误状态短语；`VideoParser.kt` 快手 `/graphql` 合并自定义 Cookie；`ThemeManager.kt` 修正浅色主题强调色映射。
+
+---
+
 ## [v3.4.4] - 2026-12-28
 
 **主题：修复 PC 下载降速失败与手动分片时长偏差、浏览器多网站分片并发互不占用、后台多进程治理与启动窗口防抖、视频解析引擎升级**

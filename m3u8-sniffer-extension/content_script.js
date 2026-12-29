@@ -1957,6 +1957,7 @@
 
       let pushed = false;
       let timedOut = false;
+      let gotHttpResponse = false;
       try {
         Object.keys(taskData.headers).forEach((k) => {
           if (!taskData.headers[k]) delete taskData.headers[k];
@@ -1970,18 +1971,24 @@
           signal: controller.signal
         });
         clearTimeout(timer);
-        if (resp && resp.ok) {
-          pushed = true;
-          pushBtn.textContent = t('cap_pushed', '已加入下载队列');
-          pushBtn.className = 'catcatch-btn success';
-          setTimeout(() => removeFloatingBar(), 1500);
+        if (resp) {
+          gotHttpResponse = true;
+          if (resp.ok) {
+            pushed = true;
+            pushBtn.textContent = t('cap_pushed', '已加入下载队列');
+            pushBtn.className = 'catcatch-btn success';
+            setTimeout(() => removeFloatingBar(), 1500);
+            return;
+          }
+          pushBtn.textContent = '推送失败 (HTTP ' + resp.status + ')';
+          setTimeout(() => removeFloatingBar(), 1800);
           return;
         }
       } catch (err) {
         if (err && err.name === 'AbortError') timedOut = true;
       }
 
-      if (!pushed && !timedOut) {
+      if (!pushed && !timedOut && !gotHttpResponse) {
         chrome.runtime.sendMessage({
           action: 'PUSH_TO_CLIENT',
           data: taskData

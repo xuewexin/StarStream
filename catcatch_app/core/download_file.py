@@ -245,6 +245,7 @@ class FileDownloadTask:
         self._active_proc = None
         self._throttle_break_requested = False
         self._refresh_lock = threading.Lock()
+        self._session_lock = threading.Lock()
         self._last_refresh_ts = 0.0
 
     def trigger_throttle_break(self):
@@ -255,11 +256,7 @@ class FileDownloadTask:
         try:
             from .download_stream import refresh_task_credentials
             refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
-            if self.session:
-                try:
-                    self.session.close()
-                except Exception:
-                    pass
+            with self._session_lock:
                 self.session = get_requests_session(self.proxy)
         except Exception:
             pass
@@ -268,26 +265,33 @@ class FileDownloadTask:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def cancel(self):
+    def cancel(self, sync=False):
+        """取消任务：默认非阻塞后台终止 FFmpeg 子进程，避免卡住 Qt 主界面"""
         self._is_cancelled = True
         proc = getattr(self, "_active_proc", None)
         if proc is not None:
-            try:
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                else:
-                    proc.kill()
-            except Exception:
-                pass
+            def _bg_kill():
+                try:
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                            timeout=4,
+                        )
+                    else:
+                        proc.kill()
+                except Exception:
+                    pass
+            if sync:
+                _bg_kill()
+            else:
+                threading.Thread(target=_bg_kill, daemon=True).start()
 
     def pause(self):
-        self.cancel()
         self._is_paused = True
+        self.cancel(sync=False)
 
     def _run_cancellable_subprocess(self, cmd, timeout=180):
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -711,15 +715,14 @@ class FileDownloadTask:
             self.on_log(f"目标文件: {self.output_file}")
             self.on_log(f"文件大小: {format_size(content_length)} | 支持分块加速: {'是' if accept_ranges else '否'}")
 
-        # 2. 选择下载策略：多线程分块 vs 单流直下
-        thread_num = int(self.task_data.get("thread_count", config.get("max_threads_per_task", 8)) or 8)
-        # 代理通道或过高线程易造成队头阻塞与路由器拥塞（表现为 2-3MB/s 且拖慢其他软件）
-        if self.proxy and thread_num > 8:
+        # 2. 选择下载策略：多线程分块 vs 单流直下（尊重用户线程数配置，代理下适当收敛防拥塞）
+        thread_num = int(self.task_data.get("thread_count", config.get("max_threads_per_task", 16)) or 16)
+        if self.proxy and thread_num > 16:
             if self.on_log:
-                self.on_log(f"[并发调优] 代理链路下将分块并发收敛至 8 线程（原 {thread_num}），避免拥塞与抢占其他软件带宽")
-            thread_num = 8
-        elif thread_num > 16:
+                self.on_log(f"[并发调优] 代理链路下将分块并发收敛至 16 线程（原 {thread_num}），避免代理拥塞")
             thread_num = 16
+        elif thread_num > 32:
+            thread_num = 32
         if accept_ranges and content_length > 2 * 1024 * 1024 and thread_num > 1:
             self._download_multithread(url, req_headers, content_length, thread_num)
         else:
@@ -839,9 +842,10 @@ class FileDownloadTask:
                 executor.submit(download_chunk, idx, s, e)
 
         if self._is_cancelled or self._is_paused:
-            self._cleanup_work_dir(work_dir)
+            if not self._is_paused:
+                self._cleanup_work_dir(work_dir)
             if self.on_finished:
-                self.on_finished(False, "任务已暂停或取消", "")
+                self.on_finished(False, "任务已暂停" if self._is_paused else "任务已取消", "")
             return
 
         # 检查是否全部下载完成
@@ -974,9 +978,10 @@ class FileDownloadTask:
                     return
 
         if self._is_cancelled or self._is_paused:
-            self._cleanup_work_dir(work_dir)
+            if not self._is_paused:
+                self._cleanup_work_dir(work_dir)
             if self.on_finished:
-                self.on_finished(False, "任务已取消或暂停", "")
+                self.on_finished(False, "任务已暂停" if self._is_paused else "任务已取消", "")
             return
 
         # 重试耗尽仍未拿到任何数据（典型如链接被 CDN 以 403 拒绝）：如实报告状态码，绝不对不存在的临时文件重命名
@@ -1444,7 +1449,7 @@ class FileDownloadTask:
             if cur_start > end_byte:
                 return
 
-            max_retries = 3
+            max_retries = 5
             mode = "ab" if cur_start > start_byte else "wb"
             for attempt in range(max_retries):
                 if self._is_cancelled or self._is_paused:
@@ -1452,13 +1457,23 @@ class FileDownloadTask:
                 try:
                     chunk_headers = dict(headers)
                     chunk_headers["Range"] = f"bytes={cur_start}-{end_byte}"
-                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=(8, 18)) as r:
+                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=(10, 25)) as r:
+                        if r.status_code == 429:
+                            ra = 0.0
+                            try:
+                                ra = float(r.headers.get("Retry-After", 0) or 0)
+                            except Exception:
+                                ra = 0.0
+                            time.sleep(min(max(ra, 1.5 + attempt * 1.2), 10.0))
+                            continue
                         if r.status_code in (401, 403, 412):
                             self._handle_rejected_response(r, label=f"[分块 {idx}] ", mark_abnormal=attempt >= max_retries - 2)
                             headers.update(self.task_data.get("headers", {}))
                             chunk_headers.update(headers)
                             time.sleep(1.0)
                             continue
+                        if r.status_code == 200 and cur_start > start_byte:
+                            raise IOError("服务器不支持断点 Range 续传 (返回 HTTP 200)")
                         if r.status_code not in (200, 206):
                             r.raise_for_status()
                         with open(part_path, mode) as f:
@@ -1466,6 +1481,7 @@ class FileDownloadTask:
                                 if self._is_cancelled or self._is_paused:
                                     return
                                 if chunk:
+                                    global_rate_limiter.throttle(len(chunk), lambda: self._is_cancelled or self._is_paused)
                                     f.write(chunk)
                                     cur_start += len(chunk)
                                     with lock:

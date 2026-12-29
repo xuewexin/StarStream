@@ -1389,16 +1389,32 @@ def merge_danmaku_with_video(
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
     last_lines: List[str] = []
-    if proc.stdout:
-        for line in proc.stdout:
-            s = line.strip()
-            if s:
-                last_lines.append(s)
-                if len(last_lines) > 20:
-                    last_lines.pop(0)
-                if progress_cb and ("time=" in s or "frame=" in s):
-                    progress_cb(f"[弹幕合并] {s[:90]}")
-    ret = proc.wait()
+    try:
+        if proc.stdout:
+            for line in proc.stdout:
+                s = line.strip()
+                if s:
+                    last_lines.append(s)
+                    if len(last_lines) > 20:
+                        last_lines.pop(0)
+                    if progress_cb and ("time=" in s or "frame=" in s):
+                        progress_cb(f"[弹幕合并] {s[:90]}")
+        ret = proc.wait()
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        if proc.stdout:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
     if ret != 0 or not os.path.isfile(output_path):
         tail = "\n".join(last_lines[-5:])
         raise RuntimeError(f"FFmpeg 弹幕合并失败 (code={ret}):\n{tail}")

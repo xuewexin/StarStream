@@ -1442,7 +1442,11 @@ class DownloadRunner(
 
         val keyCache = ConcurrentHashMap<String, ByteArray>()
         parsed.segmentKeyUrls.distinct().filter { it.isNotEmpty() }.forEach { ku ->
-            fetchBytes(ku)?.let { keyCache[ku] = it }
+            val kb = fetchBytes(ku)
+            if (kb == null || kb.size < 16) {
+                throw Exception("无法获取有效的 AES-128 解密密钥: $ku")
+            }
+            keyCache[ku] = kb
         }
 
         val jobs = parsed.segments.mapIndexed { idx, segUrl ->
@@ -1467,7 +1471,12 @@ class DownloadRunner(
                             val segIv = parsed.segmentIvs.getOrNull(idx)
                             bytes = decryptAes128(bytes, kBytes, segIv ?: defaultIv(mediaSeq))
                         }
-                        FileOutputStream(segFile).use { it.write(bytes) }
+                        val tmpSeg = File(tmpDir, "${segFile.name}.tmp")
+                        FileOutputStream(tmpSeg).use { it.write(bytes) }
+                        if (!tmpSeg.renameTo(segFile)) {
+                            tmpSeg.copyTo(segFile, overwrite = true)
+                            tmpSeg.delete()
+                        }
                         bytesLen = bytes.size.toLong()
                     }
 
@@ -1949,6 +1958,14 @@ class DownloadRunner(
             partDir.mkdirs()
 
             val chunkSize = (totalLen / threads).coerceAtLeast(256 * 1024)
+            // 校验分块元数据：若暂停期间用户修改了线程数导致分块边界变化，清空旧分块防止拼接错位损坏
+            val metaFile = File(partDir, ".meta")
+            val metaSig = "$totalLen|$threads|$chunkSize"
+            val prevSig = if (metaFile.exists()) runCatching { metaFile.readText().trim() }.getOrDefault("") else ""
+            if (prevSig != metaSig) {
+                partDir.listFiles()?.forEach { if (it.name.startsWith("p_")) it.delete() }
+                runCatching { metaFile.writeText(metaSig) }
+            }
             val ranges = mutableListOf<Pair<Long, Long>>()
             var s = 0L
             while (s < totalLen) {
@@ -1987,7 +2004,7 @@ class DownloadRunner(
                                 val req = buildRequest(reqUrl).newBuilder()
                                     .header("Range", "bytes=$curStart-$re")
                                     .build()
-                                HttpClientProvider.getClient().newCall(req).execute().use { resp ->
+                                HttpClientProvider.getClient(task.proxyOverride).newCall(req).execute().use { resp ->
                                     if (resp.code in listOf(401, 403, 410, 412)) {
                                         synchronized(refreshLock) {
                                             task.speedText = "HTTP ${resp.code} 刷新令牌中..."
@@ -1998,6 +2015,9 @@ class DownloadRunner(
                                         attempt++
                                         boostedReconnect = true
                                     } else {
+                                        if (resp.code == 200 && curStart > rs) {
+                                            throw Exception("服务器忽略 Range 返回 HTTP 200，避免追加损坏")
+                                        }
                                         if (!resp.isSuccessful) throw Exception("Range HTTP ${resp.code}")
                                         val body = resp.body ?: throw Exception("空分块")
                                         val append = curStart > rs

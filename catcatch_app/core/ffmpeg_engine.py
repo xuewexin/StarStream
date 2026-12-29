@@ -450,11 +450,26 @@ def _merge_single_ts_group(ff_exe, seg_paths, out_mp4, work_dir, transcode=False
                 res = _run_ffmpeg_sync(
                     ff_exe,
                     ["-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", list_txt,
-                     "-c", "copy", *extra, "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", out_mp4],
+                     "-c", "copy", *extra, "-avoid_negative_ts", "make_zero", "-start_at_zero", "-movflags", "+faststart", out_mp4],
                     timeout=dyn_timeout
                 )
                 if res.returncode == 0:
                     ok, dur = _is_duration_ok(out_mp4, expected_duration)
+                    # 若合并后时长因首尾音视频 PTS 偏移比预期清单多出 0.8~3.0 秒，按精确预期时长无损裁齐
+                    if ok and expected_duration and expected_duration >= 10.0 and (expected_duration + 0.85 < dur < expected_duration + 3.5):
+                        trim_tmp = out_mp4 + ".trim.mp4"
+                        tr_res = _run_ffmpeg_sync(
+                            ff_exe,
+                            ["-y", "-i", out_mp4, "-t", f"{expected_duration:.3f}", "-c", "copy", "-movflags", "+faststart", trim_tmp],
+                            timeout=dyn_timeout
+                        )
+                        if tr_res.returncode == 0 and os.path.exists(trim_tmp) and os.path.getsize(trim_tmp) > 1024:
+                            os.replace(trim_tmp, out_mp4)
+                        elif os.path.exists(trim_tmp):
+                            try:
+                                os.remove(trim_tmp)
+                            except Exception:
+                                pass
                     if ok:
                         return True, ""
                     if expected_duration >= 30.0 and dur > 0:

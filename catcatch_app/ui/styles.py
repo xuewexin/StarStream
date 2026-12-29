@@ -872,14 +872,14 @@ QHeaderView::section {{
 /* 进度条 (流光胶囊渐变) */
 QProgressBar {{
     border: 1px solid {t["border"]};
-    border-radius: 7px;
+    border-radius: 8px;
     text-align: center;
     background-color: {t["progress_bg"]};
     color: {t["progress_text"]};
     font-size: 11px;
     font-weight: 600;
-    min-height: 14px;
-    max-height: 14px;
+    min-height: 18px;
+    max-height: 20px;
 }}
 
 QProgressBar::chunk {{

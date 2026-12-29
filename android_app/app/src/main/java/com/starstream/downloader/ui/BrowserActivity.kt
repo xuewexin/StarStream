@@ -883,13 +883,65 @@ class BrowserActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: android.webkit.WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true && !isFinishing) {
+                    swipeBrowser.isRefreshing = false
+                    val desc = error?.description?.toString().orEmpty()
+                    Toast.makeText(this@BrowserActivity, "页面加载失败: $desc", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (request?.isForMainFrame == true && !isFinishing) {
+                    val code = errorResponse?.statusCode ?: 0
+                    if (code >= 400) {
+                        swipeBrowser.isRefreshing = false
+                        Toast.makeText(this@BrowserActivity, "目标网页返回 HTTP $code", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: android.webkit.RenderProcessGoneDetail?
+            ): Boolean {
+                // 防止重型视频 SPA (如快手/抖音) 渲染进程崩溃导致整个 Activity 闪退
+                try {
+                    if (!isFinishing) {
+                        Toast.makeText(this@BrowserActivity, "网页渲染进程异常，已自动恢复", Toast.LENGTH_SHORT).show()
+                        swipeBrowser.isRefreshing = false
+                        view?.reload()
+                    }
+                } catch (_: Throwable) {}
+                return true
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val u = request?.url?.toString() ?: return false
                 val scheme = request.url?.scheme?.lowercase() ?: ""
-                if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "javascript") {
+                if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "javascript" || scheme == "blob" || scheme == "data") {
                     return false
                 }
-                // 合规拦截外部 App 唤醒协议（snssdk/bilibili/market/intent），停留在纯净网页登录与播放
+                // 处理 intent:// 中携带的 browser_fallback_url，否则拦截外部 App 唤醒协议停留在网页
+                if (scheme == "intent") {
+                    val mFb = Regex("S\\.browser_fallback_url=([^;]+)").find(u)
+                    val fb = mFb?.groupValues?.getOrNull(1)?.let {
+                        try { java.net.URLDecoder.decode(it, "UTF-8") } catch (_: Throwable) { "" }
+                    }.orEmpty()
+                    if (fb.startsWith("http://") || fb.startsWith("https://")) {
+                        view?.loadUrl(fb)
+                    }
+                }
                 return true
             }
 
@@ -1331,12 +1383,19 @@ class BrowserActivity : AppCompatActivity() {
         val (targetUrl, label) = when (platform) {
             "bilibili" -> "https://www.bilibili.com/" to "纯净 B 站"
             "xiaohongshu" -> "https://www.xiaohongshu.com/explore" to "纯净小红书"
-            "kuaishou" -> "https://www.kuaishou.com/" to "纯净快手"
+            "kuaishou" -> "https://www.kuaishou.com/new-reco" to "纯净快手"
             "youtube" -> "https://www.youtube.com/" to "纯净 YouTube"
             "tiktok" -> "https://www.tiktok.com/" to "纯净 TikTok"
             else -> "https://www.douyin.com/?recommend=1" to "纯净抖音"
         }
-        if (AppConfig.uaProfile == "native_android" || AppConfig.uaProfile == "chrome_mobile") {
+        // 快手网页端在强制旧版桌面 Chrome UA + Android Client Hints 冲突时会被风控拦截或白屏，
+        // 快手默认保留本机原生 UA 以保证 Sec-CH-UA 指纹完全一致且视口正常；其余平台按用户设置保留
+        if (platform == "kuaishou") {
+            if (AppConfig.uaProfile == "chrome_pc") {
+                cachedUserAgent = android.webkit.WebSettings.getDefaultUserAgent(this)
+                tab.webView?.settings?.userAgentString = cachedUserAgent
+            }
+        } else if (AppConfig.uaProfile == "native_android" || AppConfig.uaProfile == "chrome_mobile") {
             AppConfig.uaProfile = "chrome_pc"
             cachedUserAgent = AppConfig.getUserAgentString()
             tab.webView?.settings?.userAgentString = cachedUserAgent
@@ -2054,17 +2113,19 @@ class BrowserActivity : AppCompatActivity() {
             titleMatched = isTitleMatched || prefExactTitle != null || prefLocTitle != null,
             awemeId = resolvedAid
         )
-        if (isAudio) {
-            tab.sniffedList.add(item)
-        } else {
-            tab.sniffedList.add(0, item)
-        }
-        if (prefsForSite.isNotEmpty() && tab.sniffedList.size > 1) {
-            val sorted = tab.sniffedList.sortedByDescending {
-                AppConfig.scoreStreamWithSitePreferences(siteUrlRef, it.url, it.title)
+        synchronized(tab.seenKeys) {
+            if (isAudio) {
+                tab.sniffedList.add(item)
+            } else {
+                tab.sniffedList.add(0, item)
             }
-            tab.sniffedList.clear()
-            tab.sniffedList.addAll(sorted)
+            if (prefsForSite.isNotEmpty() && tab.sniffedList.size > 1) {
+                val sorted = tab.sniffedList.sortedByDescending {
+                    AppConfig.scoreStreamWithSitePreferences(siteUrlRef, it.url, it.title)
+                }
+                tab.sniffedList.clear()
+                tab.sniffedList.addAll(sorted)
+            }
         }
         if (currentTab() === tab) updateSniffBadge()
     }

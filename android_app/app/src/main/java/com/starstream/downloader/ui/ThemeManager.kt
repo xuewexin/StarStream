@@ -391,14 +391,16 @@ object ThemeManager {
 
     private fun readableOnSurface(cur: Int, p: ThemePalette): Int? {
         val lum = colorLum(cur)
-        // 统一将 XML 默认蓝/青/紫/粉强调色映射为当前主题主强调色，避免深色或浅色主题下出现割裂配色
+        // 统一将 XML 默认蓝/青/紫/粉以及浅色预设强调色映射为当前主题主强调色，避免深色或浅色主题下出现割裂配色
         when (cur) {
             Color.parseColor("#38BDF8"),
             Color.parseColor("#00B4D8"),
             Color.parseColor("#2196F3"),
             Color.parseColor("#5C6BC0"),
             Color.parseColor("#AB47BC"),
-            Color.parseColor("#EC407A") -> return p.accent
+            Color.parseColor("#EC407A"),
+            Color.parseColor("#28594B"),
+            Color.parseColor("#2563EB") -> return p.accent
         }
         if (p.isLight) {
             return when (cur) {

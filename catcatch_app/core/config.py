@@ -9,8 +9,9 @@ import time
 import uuid
 import re
 import urllib.request
+from urllib.parse import urlparse
 
-APP_VERSION = "v3.4.4"
+APP_VERSION = "v3.5.0"
 
 if getattr(sys, 'frozen', False):
     ROOT_DIR = os.path.dirname(os.path.abspath(sys.executable))

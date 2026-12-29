@@ -1000,7 +1000,7 @@ object SnifferScripts {
                         publishDyCatalog(dyItems);
                         setTimeout(syncActiveDyVideo, 40);
                       }
-                    } else if (isDouyinPage() && typeof this.responseText === 'string' && /(aweme_id|play_addr|video_model|bit_rate_audio)/i.test(this.responseText)) {
+                    } else if (isDouyinPage() && (!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string' && /(aweme_id|play_addr|video_model|bit_rate_audio)/i.test(this.responseText)) {
                       const dyItems = extractDyFromText(this.responseText);
                       if (dyItems.length) {
                         publishDyCatalog(dyItems);
@@ -1013,7 +1013,7 @@ object SnifferScripts {
               };
               syncTitleCandidates();
               scanDomMedia();
-              setInterval(scanDomMedia, 1800);
+              setInterval(scanDomMedia, 4500);
               if (isYouTubePage()) {
                 window.addEventListener('yt-navigate-finish', function() { setTimeout(checkYouTubePlayerInfo, 200); });
                 window.addEventListener('yt-page-data-updated', function() { setTimeout(checkYouTubePlayerInfo, 200); });

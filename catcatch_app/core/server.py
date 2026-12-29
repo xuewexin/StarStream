@@ -33,6 +33,23 @@ BROWSER_COOKIE_POOL = {}
 TOKEN_REFRESH_REQUESTS = set()
 ABNORMAL_ACCESS_REPORTS = {}
 _TOKEN_LOCK = threading.Lock()
+_SEG_META_LOCKS = {}
+_SEG_META_LOCKS_GUARD = threading.Lock()
+
+def _get_seg_meta_lock(folder_path: str) -> threading.Lock:
+    key = os.path.abspath(folder_path or "").lower()
+    with _SEG_META_LOCKS_GUARD:
+        lk = _SEG_META_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _SEG_META_LOCKS[key] = lk
+        return lk
+
+def _atomic_write_json(path: str, payload: dict):
+    tmp_p = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp_p, "w", encoding="utf-8") as wf:
+        json.dump(payload, wf, ensure_ascii=False, indent=2)
+    os.replace(tmp_p, path)
 
 def request_browser_token_refresh(domain):
     if not domain:
@@ -46,8 +63,35 @@ def get_cached_browser_credentials(domain):
     with _TOKEN_LOCK:
         return BROWSER_COOKIE_POOL.get(domain)
 
+def _is_direct_media_or_api_url(u: str) -> bool:
+    if not u:
+        return True
+    low = str(u).lower().split("?", 1)[0]
+    if any(low.endswith(ext) for ext in (".m3u8", ".mpd", ".ts", ".m4s", ".mp4", ".flv", ".webm", ".mp3", ".m4a")):
+        return True
+    try:
+        host = (urlparse(u).hostname or "").lower()
+        if host.startswith(("api.", "cdn.", "v1", "v2", "v3", "upos-", "mcdn.")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _root_domain(host: str) -> str:
+    h = (host or "").strip().lower().lstrip(".")
+    parts = [p for p in h.split(".") if p]
+    if len(parts) <= 2:
+        return h
+    if parts[-2] in ("com", "net", "org", "gov", "edu", "co") and len(parts[-1]) == 2 and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
 def record_access_abnormality(task_data, reason="检测到目标站点触发访问异常或人机验证", verification_url=""):
-    ref = task_data.get("referer") or task_data.get("pageUrl") or task_data.get("url") or ""
+    page_u = task_data.get("pageUrl") or task_data.get("referer") or ""
+    raw_u = task_data.get("url") or ""
+    ref = page_u if (page_u and not _is_direct_media_or_api_url(page_u)) else (raw_u or page_u)
     dom = ""
     try:
         dom = urlparse(ref).hostname or ""
@@ -55,14 +99,20 @@ def record_access_abnormality(task_data, reason="检测到目标站点触发访�
         pass
     if not dom:
         try:
-            dom = urlparse(task_data.get("url", "")).hostname or ""
+            dom = urlparse(raw_u).hostname or ""
         except Exception:
             pass
-    if not verification_url:
-        verification_url = task_data.get("referer") or task_data.get("pageUrl") or task_data.get("url") or ""
+    # 优先使用可直接在浏览器打开验证的网页地址（避免跳到 m3u8 / api / cdn 直链）
+    if not verification_url or _is_direct_media_or_api_url(verification_url):
+        if page_u and not _is_direct_media_or_api_url(page_u):
+            verification_url = page_u
+        elif dom:
+            root = _root_domain(dom)
+            verification_url = f"https://www.{root}/" if root else f"https://{dom}/"
     report = {
         "task_id": task_data.get("id"),
         "domain": dom,
+        "root_domain": _root_domain(dom),
         "title": task_data.get("title") or task_data.get("save_name") or "未命名任务",
         "reason": reason,
         "verification_url": verification_url,
@@ -77,16 +127,27 @@ def record_access_abnormality(task_data, reason="检测到目标站点触发访�
     return report
 
 def clear_access_abnormality(domain_or_task_id=""):
+    key = (domain_or_task_id or "").strip().lower()
+    root_k = _root_domain(key) if "." in key else ""
     with _TOKEN_LOCK:
-        if not domain_or_task_id:
+        if not key:
             ABNORMAL_ACCESS_REPORTS.clear()
+            TOKEN_REFRESH_REQUESTS.clear()
             return
-        if domain_or_task_id in ABNORMAL_ACCESS_REPORTS:
-            del ABNORMAL_ACCESS_REPORTS[domain_or_task_id]
-        else:
-            for k, v in list(ABNORMAL_ACCESS_REPORTS.items()):
-                if v.get("task_id") == domain_or_task_id or v.get("domain") == domain_or_task_id:
-                    del ABNORMAL_ACCESS_REPORTS[k]
+        for k, v in list(ABNORMAL_ACCESS_REPORTS.items()):
+            kd = str(k).lower()
+            vd = str(v.get("domain") or "").lower()
+            vr = str(v.get("root_domain") or _root_domain(vd)).lower()
+            vt = str(v.get("task_id") or "").lower()
+            if (
+                key in (kd, vd, vr, vt)
+                or (root_k and (vr == root_k or vd.endswith("." + root_k)))
+            ):
+                del ABNORMAL_ACCESS_REPORTS[k]
+        for td in list(TOKEN_REFRESH_REQUESTS):
+            tl = str(td).lower()
+            if tl == key or (root_k and (tl == root_k or tl.endswith("." + root_k))):
+                TOKEN_REFRESH_REQUESTS.discard(td)
 
 _PREVIEW_SOURCES = {}
 _PREVIEW_LOCK = threading.Lock()
@@ -712,8 +773,14 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 target_folder = ""
             video_url = (qs.get("video_url", [""])[0] or "").strip()
             video_title = (qs.get("title", [""])[0] or "").strip()
-            total_pl = int(qs.get("total_segments", ["0"])[0] or 0)
-            seg_idx = int(qs.get("index", ["0"])[0] or 0)
+            try:
+                total_pl = int(qs.get("total_segments", ["0"])[0] or 0)
+            except (ValueError, TypeError):
+                total_pl = 0
+            try:
+                seg_idx = int(qs.get("index", ["0"])[0] or 0)
+            except (ValueError, TypeError):
+                seg_idx = 0
             is_init = (qs.get("is_init", ["0"])[0] in ("1", "true", "True"))
             if not sess_id and not target_folder and not video_url:
                 self._send_json_response(400, {"success": False, "error": "缺少 session_id / target_folder / video_url"})
@@ -727,27 +794,27 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             # 统一 vid_* 目录默认 0-based (segment_00000.ts 对应 #1)，兼容旧目录
             is_unified_vid_dir = os.path.basename(sess_dir).startswith("vid_")
             use_0based = is_unified_vid_dir
-            if os.path.isfile(meta_p):
-                try:
-                    with open(meta_p, "r", encoding="utf-8") as mf:
-                        use_0based = ((json.load(mf) or {}).get("indexing") == "0based")
-                except Exception:
-                    pass
-            elif os.path.exists(os.path.join(sess_dir, "segment_00000.ts")):
-                use_0based = True
+            with _get_seg_meta_lock(sess_dir):
+                if os.path.isfile(meta_p):
+                    try:
+                        with open(meta_p, "r", encoding="utf-8") as mf:
+                            use_0based = ((json.load(mf) or {}).get("indexing") == "0based")
+                    except Exception:
+                        pass
+                elif os.path.exists(os.path.join(sess_dir, "segment_00000.ts")):
+                    use_0based = True
 
-            if not os.path.isfile(meta_p) and (video_url or total_pl > 0 or is_unified_vid_dir):
-                try:
-                    with open(meta_p, "w", encoding="utf-8") as wmf:
-                        json.dump({
+                if not os.path.isfile(meta_p) and (video_url or total_pl > 0 or is_unified_vid_dir):
+                    try:
+                        _atomic_write_json(meta_p, {
                             "video_key": compute_video_key(video_url) if video_url else "",
                             "total_segments": total_pl,
                             "indexing": "0based" if use_0based else "1based",
                             "title": video_title,
                             "url": video_url,
-                        }, wmf, ensure_ascii=False, indent=2)
-                except Exception:
-                    pass
+                        })
+                    except Exception:
+                        pass
 
             if is_init:
                 fname = "init_map.bin"
@@ -755,8 +822,10 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 file_num = max(0, seg_idx - 1) if use_0based else seg_idx
                 fname = f"segment_{file_num:05d}.ts"
             fpath = os.path.join(sess_dir, fname)
-            with open(fpath, "wb") as wf:
+            tmp_fpath = f"{fpath}.tmp.{threading.get_ident()}"
+            with open(tmp_fpath, "wb") as wf:
                 wf.write(body)
+            os.replace(tmp_fpath, fpath)
             self._send_json_response(200, {"success": True, "file": fname, "folder": os.path.basename(sess_dir), "size": len(body)})
             return
 
@@ -904,12 +973,13 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                     if dom in TOKEN_REFRESH_REQUESTS:
                         TOKEN_REFRESH_REQUESTS.remove(dom)
                 try:
-                    for t in task_manager.get_all_tasks():
-                        t_ref = t.get("pageUrl") or t.get("referer") or t.get("url") or ""
-                        if dom in t_ref:
-                            t.setdefault("headers", {})["Cookie"] = cookie_val
-                            if user_agent and not t.get("headers", {}).get("User-Agent"):
-                                t["headers"]["User-Agent"] = user_agent
+                    with task_manager._lock:
+                        for t in task_manager._tasks:
+                            t_ref = t.get("pageUrl") or t.get("referer") or t.get("url") or ""
+                            if dom in t_ref:
+                                t.setdefault("headers", {})["Cookie"] = cookie_val
+                                if user_agent and not t.get("headers", {}).get("User-Agent"):
+                                    t["headers"]["User-Agent"] = user_agent
                 except Exception:
                     pass
             self._send_json_response(200, {"success": True, "domain": dom})
@@ -921,18 +991,32 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             return
 
         elif path == "/api/browser/abnormal-access/resolve":
-            dom = data.get("domain", "")
-            t_id = data.get("task_id", "")
+            dom = (data.get("domain") or "").strip()
+            t_id = (data.get("task_id") or "").strip()
+            root_d = _root_domain(dom) if dom else ""
             clear_access_abnormality(dom or t_id)
-            # 自动通知 task_manager 尝试恢复任务
+            resumed_count = 0
+            # 仅恢复关联任务（按 task_id 或已标记 verification_required 的同站任务），并异步触发重试，立即响应弹窗
             try:
                 for t in task_manager.get_all_tasks():
-                    if t.get("id") == t_id or (dom and dom in (t.get("referer") or t.get("pageUrl") or t.get("url") or "")):
+                    t_ref = (t.get("referer") or t.get("pageUrl") or t.get("url") or "").lower()
+                    match_id = bool(t_id and t.get("id") == t_id)
+                    match_dom = bool(
+                        t.get("verification_required")
+                        and ((dom and dom.lower() in t_ref) or (root_d and root_d in t_ref))
+                    )
+                    if match_id or match_dom:
                         t["verification_required"] = False
-                        task_manager.break_task_throttle(t.get("id"))
+                        if match_id or t.get("status") in ("error", "paused", "downloading"):
+                            resumed_count += 1
+                            task_manager.break_task_throttle(t.get("id"))
             except Exception:
                 pass
-            self._send_json_response(200, {"success": True, "message": "已清除访问异常状态并恢复下载"})
+            self._send_json_response(200, {
+                "success": True,
+                "resumed": resumed_count,
+                "message": "已清除访问异常状态并恢复相关下载" if resumed_count else "已清除访问异常提示并同步最新凭证"
+            })
             return
 
         elif path == "/api/series/parse":
@@ -1784,6 +1868,8 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 ref = "https://www.bilibili.com/"
             elif is_dy_cdn:
                 ref = "https://www.douyin.com/"
+            elif any(k in low_u for k in ("kwaicdn", "kwimgs", "kwai.net", "kuaishou")):
+                ref = "https://www.kuaishou.com/"
             elif "googlevideo.com" in low_u:
                 ref = "https://www.youtube.com/"
         if ref:
@@ -2066,6 +2152,7 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                     try:
                         if proc.poll() is None:
                             proc.kill()
+                            proc.wait(timeout=2)
                     except Exception:
                         pass
                     try:

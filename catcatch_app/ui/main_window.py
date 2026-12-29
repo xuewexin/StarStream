@@ -15,7 +15,7 @@ from PyQt5.QtWidgets import (
     QSlider, QInputDialog, QCheckBox, QComboBox, QSpinBox, QFormLayout,
     QDialogButtonBox, QAbstractItemView
 )
-from PyQt5.QtCore import Qt, QTimer, QSize, QUrl
+from PyQt5.QtCore import Qt, QTimer, QSize, QUrl, pyqtSignal
 from PyQt5.QtGui import QIcon, QColor, QFont, QPainter, QPixmap, QPen, QPainterPath
 try:
     from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent
@@ -365,6 +365,8 @@ class SidebarTreeWidget(QTreeWidget):
 
 
 class MainWindow(QMainWindow):
+    _lang_changed_signal = pyqtSignal(str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(t("mw_title_full", version=APP_VERSION))
@@ -380,7 +382,8 @@ class MainWindow(QMainWindow):
         self._init_tray()
         self._connect_signals()
         self.apply_theme()
-        register_language_listener(lambda code: self._retranslate_ui())
+        self._lang_changed_signal.connect(self._on_language_changed_ui, Qt.AutoConnection)
+        register_language_listener(lambda code: self._lang_changed_signal.emit(code))
 
         # 先填充状态栏真实文本（均已走本地缓存或非阻塞检查），避免 show() 后状态栏撑宽窗口产生“先窄后弹开”闪烁
         self._async_init_status()
@@ -934,34 +937,46 @@ class MainWindow(QMainWindow):
 
         self.tree.setCurrentItem(self.node_all)
 
-    def _init_tray(self):
-        self.tray = QSystemTrayIcon(self)
-        self.tray.setIcon(get_app_icon())
-        self.tray.setToolTip(t("mw_tray_tip"))
-
-        tray_menu = QMenu()
-        act_show = QAction(t("tray_show"), self)
+    def _build_tray_menu(self):
+        tray_menu = QMenu(self)
+        act_show = QAction(t("tray_show"), tray_menu)
         act_show.triggered.connect(self._restore_and_activate)
-        act_new = QAction(t("tray_new"), self)
+        act_new = QAction(t("tray_new"), tray_menu)
         act_new.triggered.connect(self._action_new_task)
-        act_clean = QAction(t("tray_clean"), self)
+        act_clean = QAction(t("tray_clean"), tray_menu)
         act_clean.triggered.connect(self._action_clean_cache)
-        act_ff = QAction(t("tray_ff"), self)
+        act_ext = QAction(t("tray_ext"), tray_menu)
+        act_ext.triggered.connect(self._action_extension_tutorial)
+        act_ff = QAction(t("tray_ff"), tray_menu)
         act_ff.triggered.connect(self._action_ffmpeg_toolbox)
-        act_quit = QAction(t("tray_quit"), self)
+        act_quit = QAction(t("tray_quit"), tray_menu)
         act_quit.triggered.connect(self.quit_app)
 
         tray_menu.addAction(act_show)
         tray_menu.addAction(act_new)
         tray_menu.addAction(act_clean)
-        act_ext = QAction(t("tray_ext"), self)
-        act_ext.triggered.connect(self._action_extension_tutorial)
         tray_menu.addAction(act_ext)
         tray_menu.addAction(act_ff)
         tray_menu.addSeparator()
         tray_menu.addAction(act_quit)
+        return tray_menu
 
-        self.tray.setContextMenu(tray_menu)
+    def _init_tray(self):
+        # 严格保证全局仅创建一个 QSystemTrayIcon；语言刷新时只更新提示与菜单，防止托盘图标重复堆叠
+        if hasattr(self, "tray") and self.tray is not None:
+            self.tray.setToolTip(t("mw_tray_tip"))
+            old_menu = self.tray.contextMenu()
+            self.tray.setContextMenu(self._build_tray_menu())
+            if old_menu is not None:
+                old_menu.deleteLater()
+            if not self.tray.isVisible():
+                self.tray.show()
+            return
+
+        self.tray = QSystemTrayIcon(self)
+        self.tray.setIcon(get_app_icon())
+        self.tray.setToolTip(t("mw_tray_tip"))
+        self.tray.setContextMenu(self._build_tray_menu())
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
@@ -1027,6 +1042,15 @@ class MainWindow(QMainWindow):
             pass
         try:
             local_server.stop()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "tray") and self.tray is not None:
+                self.tray.hide()
+                old_menu = self.tray.contextMenu()
+                self.tray.setContextMenu(None)
+                if old_menu is not None:
+                    old_menu.deleteLater()
         except Exception:
             pass
         try:
@@ -1674,12 +1698,16 @@ class MainWindow(QMainWindow):
     def _on_task_updated(self, task_id, task):
         row = self._find_row_by_task_id(task_id)
         if row >= 0:
-            # 6: 进度条
+            # 6: 进度条（仅在值变化时更新，避免无意义的 Qt 重绘阻塞主线程）
             pbar = self.table.cellWidget(row, 6)
             if pbar:
                 prog = float(task.get("progress", 0.0))
-                pbar.setValue(int(prog))
-                pbar.setFormat(f"{prog:.1f}%")
+                int_prog = int(prog)
+                fmt_prog = f"{prog:.1f}%"
+                if pbar.value() != int_prog:
+                    pbar.setValue(int_prog)
+                if pbar.format() != fmt_prog:
+                    pbar.setFormat(fmt_prog)
             
             # 7: 实时速度
             it_spd = self.table.item(row, 7)
@@ -1690,12 +1718,15 @@ class MainWindow(QMainWindow):
                     spd_val = "--"
                 elif st_val == "error" or spd_val in ["失败", "Failed", "Error", t("mw_st_failed")]:
                     spd_val = t("st_failed")
-                it_spd.setText(spd_val)
+                if it_spd.text() != spd_val:
+                    it_spd.setText(spd_val)
             
             # 8: 剩余时间
             it_eta = self.table.item(row, 8)
             if it_eta:
-                it_eta.setText(task.get("eta", ""))
+                eta_val = task.get("eta", "")
+                if it_eta.text() != eta_val:
+                    it_eta.setText(eta_val)
 
             # 5: 文件大小
             tot = task.get("total_bytes", 0)
@@ -1705,14 +1736,17 @@ class MainWindow(QMainWindow):
             it_sz = self.table.item(row, 5)
             if it_sz:
                 st_val = task.get("status", "waiting")
+                new_sz = None
                 if st_val == "downloading" and cur > 0:
                     p_info = f" ({cur_p}/{tot_p})" if tot_p > 0 else ""
                     if tot > cur:
-                        it_sz.setText(f"{format_size(cur)} / ~{format_size(tot)}{p_info}")
+                        new_sz = f"{format_size(cur)} / ~{format_size(tot)}{p_info}"
                     else:
-                        it_sz.setText(f"{format_size(cur)}{p_info}")
+                        new_sz = f"{format_size(cur)}{p_info}"
                 elif tot > 0:
-                    it_sz.setText(format_size(tot))
+                    new_sz = format_size(tot)
+                if new_sz is not None and it_sz.text() != new_sz:
+                    it_sz.setText(new_sz)
 
             # 2: 规格/分辨率
             res = task.get("resolution", "")
@@ -2595,7 +2629,19 @@ class MainWindow(QMainWindow):
         return menu
 
     def _on_language_selected(self, code):
+        if code == get_current_language():
+            return
         set_current_language(code)
+
+    def _on_language_changed_ui(self, code):
+        try:
+            from catcatch_app.core.qt_translator import install_qt_translator
+            app = QApplication.instance()
+            if app is not None:
+                install_qt_translator(app, code)
+                app.setApplicationName(t("app_title"))
+        except Exception:
+            pass
         self._retranslate_ui()
 
     def _retranslate_ui(self):
@@ -2627,10 +2673,16 @@ class MainWindow(QMainWindow):
         self.act_settings.setToolTip(t("tip_sys_settings"))
         self.btn_theme.setText(t("theme_bg"))
         self.btn_theme.setToolTip(t("tip_theme_bg"))
+        old_theme_menu = self.btn_theme.menu()
         self.btn_theme.setMenu(self._create_theme_menu())
+        if old_theme_menu is not None:
+            old_theme_menu.deleteLater()
         self.btn_lang.setText(t("language"))
         self.btn_lang.setToolTip(t("tip_language"))
+        old_lang_menu = self.btn_lang.menu()
         self.btn_lang.setMenu(self._create_language_menu())
+        if old_lang_menu is not None:
+            old_lang_menu.deleteLater()
 
         if hasattr(self, "chk_auto_shutdown") and self.chk_auto_shutdown:
             self.chk_auto_shutdown.setText(t("cb_auto_shutdown"))

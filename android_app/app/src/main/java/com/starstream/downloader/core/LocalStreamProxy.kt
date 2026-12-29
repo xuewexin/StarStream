@@ -334,7 +334,13 @@ object LocalStreamProxy {
                     if (!resp.isSuccessful && code != 206 && cIdx + 1 < candidates.size) {
                         return@use
                     }
-                    val statusMsg = if (code == 206) "Partial Content" else "OK"
+                    val statusMsg = when (code) {
+                        200 -> "OK"
+                        206 -> "Partial Content"
+                        403 -> "Forbidden"
+                        404 -> "Not Found"
+                        else -> if (resp.message.isNotBlank()) resp.message else "Error"
+                    }
                     var cType = resp.header("Content-Type") ?: if (segIdx != null) "video/mp2t" else "video/mp4"
                     if (cType.contains("octet-stream", ignoreCase = true) || cType.isBlank()) {
                         cType = if (src.mediaType == "audio") "audio/mp4" else "video/mp4"

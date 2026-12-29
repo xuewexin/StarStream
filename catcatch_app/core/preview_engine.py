@@ -13,9 +13,30 @@ from .ffmpeg_engine import get_ffmpeg_path
 from .task_manager import task_manager
 
 
-def get_task_temp_dir(task_id):
-    """获取指定任务专用的分片临时目录"""
-    return os.path.join(get_temp_segments_dir(), f".tmp_{task_id}")
+def get_task_temp_dir(task_id, task=None):
+    """获取指定任务专用的分片临时目录（优先匹配统一 vid_* 目录，兼容旧版 .tmp_{task_id}）"""
+    if isinstance(task, dict):
+        tmp_d = (task.get("tmp_dir") or "").strip()
+        if tmp_d and os.path.isdir(tmp_d):
+            return tmp_d
+        try:
+            from .download_stream import resolve_video_segment_folder
+            cand = resolve_video_segment_folder(
+                url=task.get("url") or "",
+                title=task.get("save_name") or task.get("title") or "",
+                temp_root=get_temp_segments_dir(),
+                explicit_folder=(task.get("target_folder") or "").strip(),
+            )
+            if cand and os.path.isdir(cand):
+                return cand
+        except Exception:
+            pass
+    root = get_temp_segments_dir()
+    for pfx in (f".tmp_{task_id}", f".tmp_py_{task_id}", f"dual_{task_id}", f"file_{task_id}"):
+        p = os.path.join(root, pfx)
+        if os.path.isdir(p):
+            return p
+    return os.path.join(root, f".tmp_{task_id}")
 
 
 def find_media_segments(task_tmp_dir):
@@ -70,7 +91,7 @@ def generate_task_preview(task_id):
 
     # 2. M3U8 / 流媒体分片实时拼装预览
     if media_type == "m3u8":
-        task_tmp_dir = get_task_temp_dir(task_id)
+        task_tmp_dir = get_task_temp_dir(task_id, task=task)
         segments = find_media_segments(task_tmp_dir)
 
         if not segments:
@@ -136,17 +157,20 @@ def generate_task_preview(task_id):
         except Exception as e:
             return False, "", f"生成预览异常: {e}"
 
-    # 3. 普通 HTTP / MP4 视音频文件边下边播
+    # 3. 普通 HTTP / MP4 / 双轨视音频文件边下边播
     else:
         save_dir = task.get("save_dir") or config.get("save_dir")
         save_name = task.get("save_name") or "video"
-        candidate_p = os.path.join(save_dir, f"{save_name}.mp4")
-
-        # 检查是否有正在写入的文件
-        if os.path.exists(candidate_p) and os.path.getsize(candidate_p) > 1024 * 1024 * 2:
-            return True, candidate_p, "已定位正在下载的媒体流数据"
-        else:
-            return False, "", "文件下载进度不足 (需至少下载 2MB 数据)，请稍后再试！"
+        temp_root = get_temp_segments_dir()
+        candidates = [
+            os.path.join(save_dir, f"{save_name}.mp4"),
+            os.path.join(temp_root, f"dual_{task_id}", "video.m4s"),
+            os.path.join(temp_root, f"file_{task_id}", "data.tmp"),
+        ]
+        for candidate_p in candidates:
+            if os.path.exists(candidate_p) and os.path.getsize(candidate_p) > 1024 * 1024 * 2:
+                return True, candidate_p, "已定位正在下载的媒体流数据"
+        return False, "", "文件下载进度不足 (需至少下载 2MB 数据)，请稍后再试！"
 
 
 def play_task_preview(task_id):

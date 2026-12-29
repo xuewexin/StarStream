@@ -787,6 +787,59 @@ body {
 }
 
 /* 模态弹窗与毛玻璃遮罩 */
+.frag-list-container {
+  max-height: 205px;
+  overflow-y: auto;
+  background: var(--bg-secondary, rgba(15, 23, 42, 0.55));
+  border-radius: 8px;
+  padding: 8px;
+  border: 1px solid var(--border-color);
+  margin-bottom: 10px;
+}
+.frag-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  margin-bottom: 6px;
+}
+.frag-item-info { min-width: 0; flex: 1; }
+.frag-item-name { font-size: 12px; font-weight: 600; color: var(--text-main); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.frag-item-meta { font-size: 11px; color: var(--text-muted); }
+.frag-del-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.12);
+  color: #ef4444;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+[data-theme="editorial"] .abnormal-title { color: #b91c1c !important; }
+[data-theme="editorial"] .abnormal-desc { color: #475569 !important; }
+[data-theme="editorial"] .seg-ad-banner {
+  background: rgba(217, 119, 6, 0.12) !important;
+  border-color: rgba(217, 119, 6, 0.35) !important;
+  color: #92400e !important;
+}
+[data-theme="editorial"] .seg-missing-banner {
+  background: rgba(217, 119, 6, 0.12) !important;
+  border-color: rgba(217, 119, 6, 0.35) !important;
+  color: #92400e !important;
+}
+[data-theme="editorial"] .seg-single-preview {
+  background: #f8fafc !important;
+  border-color: rgba(40, 89, 75, 0.35) !important;
+}
+[data-theme="editorial"] .seg-single-preview-hdr { color: #1e2421 !important; }
+[data-theme="editorial"] .seg-toggle-btn.excluded { color: #b91c1c !important; }
+.settings-drawer { z-index: 300 !important; }
+
 .modal-overlay {
   position: absolute;
   top: 0;

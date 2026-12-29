@@ -114,9 +114,23 @@ def main():
             break
 
         try:
-            # 兼容两种格式：{ action: 'download', data: {...} } 或直接传递 task 属性
-            task_data = msg.get('data') if 'data' in msg else msg
-            if not task_data or not task_data.get('url'):
+            # 兼容批量数组格式 ([{url:...}, ...])、{ action: 'download', data: {...} } 或单个 task 对象
+            if isinstance(msg, list):
+                results = []
+                for entry in msg:
+                    if not isinstance(entry, dict) or not entry.get('url'):
+                        continue
+                    forwarded, resp = forward_to_desktop_server(entry)
+                    if forwarded:
+                        results.append({'success': True, 'client_response': resp})
+                    else:
+                        ok, message = launch_fallback_cli(entry)
+                        results.append({'success': ok, 'message': message})
+                send_message({'success': any(r.get('success') for r in results), 'results': results})
+                continue
+
+            task_data = msg.get('data') if isinstance(msg, dict) and 'data' in msg else msg
+            if not isinstance(task_data, dict) or not task_data.get('url'):
                 send_message({'success': False, 'message': 'Missing url field'})
                 continue
 
