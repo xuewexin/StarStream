@@ -178,11 +178,19 @@ class FFmpegTask:
 
     def cancel(self):
         self._is_cancelled = True
-        if self.process:
-            try:
-                self.process.terminate()
-            except Exception:
-                pass
+        proc = getattr(self, "process", None)
+        if proc:
+            def _kill():
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                except Exception:
+                    pass
+            threading.Thread(target=_kill, daemon=True).start()
 
     def _run(self):
         ffmpeg_exe = get_ffmpeg_path()
@@ -203,6 +211,7 @@ class FFmpegTask:
         try:
             self.process = subprocess.Popen(
                 full_cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

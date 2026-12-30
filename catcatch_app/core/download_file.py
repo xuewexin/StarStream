@@ -47,18 +47,21 @@ class _GlobalRateLimiter:
             return
         rate = kbps * 1024.0
         burst = max(rate * 0.5, 256 * 1024.0)
-        while True:
+        remaining = float(nbytes)
+        while remaining > 0:
             if cancel_check and cancel_check():
                 return
+            take = min(remaining, burst)
             with self._lock:
                 now = time.monotonic()
                 elapsed = max(0.0, now - self._last)
                 self._last = now
                 self._tokens = min(burst, self._tokens + elapsed * rate)
-                if self._tokens >= nbytes:
-                    self._tokens -= nbytes
-                    return
-                need = nbytes - self._tokens
+                if self._tokens >= take:
+                    self._tokens -= take
+                    remaining -= take
+                    continue
+                need = take - self._tokens
                 wait_s = min(need / rate, 0.5)
             time.sleep(max(0.01, wait_s))
 
@@ -255,9 +258,18 @@ class FileDownloadTask:
             self.on_log("[打破限速] 已触发凭证刷新与 CDN 链路重置...")
         try:
             from .download_stream import refresh_task_credentials
-            refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
+            with self._refresh_lock:
+                refresh_task_credentials(self.task_data, proxy=self.proxy, on_log=self.on_log)
+            old_sess = None
+            new_sess = get_requests_session(self.proxy)
             with self._session_lock:
-                self.session = get_requests_session(self.proxy)
+                old_sess = self.session
+                self.session = new_sess
+            if old_sess is not None:
+                try:
+                    old_sess.close()
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -774,9 +786,12 @@ class FileDownloadTask:
                 if self._is_cancelled or self._is_paused:
                     return
                 try:
-                    chunk_headers = dict(headers)
+                    with self._refresh_lock:
+                        chunk_headers = dict(headers)
                     chunk_headers["Range"] = f"bytes={cur_start}-{end_byte}"
-                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=(10, 25)) as r:
+                    with self._session_lock:
+                        cur_sess = self.session
+                    with cur_sess.get(url, headers=chunk_headers, stream=True, timeout=(10, 25)) as r:
                         if r.status_code == 429:
                             ra = 0.0
                             try:
@@ -787,8 +802,9 @@ class FileDownloadTask:
                             continue
                         if r.status_code in (401, 403, 412):
                             self._handle_rejected_response(r, label=f"[分块 {idx}] ", mark_abnormal=attempt >= max_retries - 2)
-                            headers.update(self.task_data.get("headers", {}))
-                            chunk_headers.update(headers)
+                            with self._refresh_lock:
+                                headers.update(self.task_data.get("headers", {}))
+                                chunk_headers.update(headers)
                             time.sleep(1.0)
                             continue
                         if r.status_code == 200 and cur_start > start_byte:
@@ -908,7 +924,7 @@ class FileDownloadTask:
             try:
                 cur_headers = dict(headers)
                 mode = "wb"
-                if os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 0 and attempt > 0:
+                if os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 0:
                     cur_dl = os.path.getsize(tmp_out)
                     cur_headers["Range"] = f"bytes={cur_dl}-"
                     mode = "ab"
@@ -924,8 +940,9 @@ class FileDownloadTask:
                         continue
                     if r.status_code in (401, 403, 412):
                         self._handle_rejected_response(r, mark_abnormal=attempt >= max_retries - 2)
-                        headers.update(self.task_data.get("headers", {}))
-                        cur_headers.update(headers)
+                        with self._refresh_lock:
+                            headers.update(self.task_data.get("headers", {}))
+                            cur_headers.update(headers)
                         time.sleep(1.0)
                         continue
                     if r.status_code == 200 and mode == "ab":
@@ -1455,9 +1472,12 @@ class FileDownloadTask:
                 if self._is_cancelled or self._is_paused:
                     return
                 try:
-                    chunk_headers = dict(headers)
+                    with self._refresh_lock:
+                        chunk_headers = dict(headers)
                     chunk_headers["Range"] = f"bytes={cur_start}-{end_byte}"
-                    with self.session.get(url, headers=chunk_headers, stream=True, timeout=(10, 25)) as r:
+                    with self._session_lock:
+                        cur_sess = self.session
+                    with cur_sess.get(url, headers=chunk_headers, stream=True, timeout=(10, 25)) as r:
                         if r.status_code == 429:
                             ra = 0.0
                             try:
@@ -1468,8 +1488,9 @@ class FileDownloadTask:
                             continue
                         if r.status_code in (401, 403, 412):
                             self._handle_rejected_response(r, label=f"[分块 {idx}] ", mark_abnormal=attempt >= max_retries - 2)
-                            headers.update(self.task_data.get("headers", {}))
-                            chunk_headers.update(headers)
+                            with self._refresh_lock:
+                                headers.update(self.task_data.get("headers", {}))
+                                chunk_headers.update(headers)
                             time.sleep(1.0)
                             continue
                         if r.status_code == 200 and cur_start > start_byte:
@@ -1513,11 +1534,13 @@ class FileDownloadTask:
             for idx, (s, e) in enumerate(part_ranges):
                 executor.submit(download_chunk, idx, s, e)
 
-        if self._is_cancelled or self._is_paused:
+        if self._is_cancelled and not self._is_paused:
             for p in part_files:
                 if os.path.exists(p):
                     try: os.remove(p)
                     except Exception: pass
+            return False
+        if self._is_paused:
             return False
 
         if sum(downloaded_bytes) < total_size:
@@ -1556,7 +1579,7 @@ class FileDownloadTask:
             try:
                 cur_headers = dict(headers)
                 mode = "wb"
-                if os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 0 and attempt > 0:
+                if os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 0:
                     cur_dl = os.path.getsize(tmp_out)
                     cur_headers["Range"] = f"bytes={cur_dl}-"
                     mode = "ab"
@@ -1572,8 +1595,9 @@ class FileDownloadTask:
                         continue
                     if r.status_code in (401, 403, 412):
                         self._handle_rejected_response(r, mark_abnormal=attempt >= max_retries - 2)
-                        headers.update(self.task_data.get("headers", {}))
-                        cur_headers.update(headers)
+                        with self._refresh_lock:
+                            headers.update(self.task_data.get("headers", {}))
+                            cur_headers.update(headers)
                         time.sleep(1.0)
                         continue
                     if r.status_code == 200 and mode == "ab":
@@ -1619,10 +1643,12 @@ class FileDownloadTask:
                         except Exception: pass
                     return False
 
-        if self._is_cancelled or self._is_paused:
+        if self._is_cancelled and not self._is_paused:
             if os.path.exists(tmp_out):
                 try: os.remove(tmp_out)
                 except Exception: pass
+            return False
+        if self._is_paused:
             return False
 
         # 重试耗尽仍未拿到任何数据：如实报告原因，绝不对不存在的临时文件重命名

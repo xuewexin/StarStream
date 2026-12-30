@@ -317,6 +317,9 @@ class TaskDetailDialog(QDialog):
         old_out = (self.task.get("output_file") or "").strip()
         old_fmt = os.path.splitext(old_out)[1].lower().lstrip(".") if old_out else ""
         self._apply_form_to_task()
+        # 重命名可能已移动磁盘上的输出文件，重新获取最新 output_file 防止跳过重导出
+        old_out = (self.task.get("output_file") or old_out).strip()
+        old_fmt = os.path.splitext(old_out)[1].lower().lstrip(".") if old_out else old_fmt
         t_fmt = (self.task.get("target_format") or "").strip().lower()
         fmt_changed = bool(t_fmt and t_fmt not in ("auto", "original") and old_out and os.path.isfile(old_out) and old_fmt != t_fmt)
         excl_changed = (list(self._excluded_segments) != list(self._orig_excl)) or (self.task.get("auto_filter_ads") != self._orig_ads)
@@ -350,7 +353,14 @@ class TaskDetailDialog(QDialog):
                             os.remove(old_out)
                         except Exception:
                             pass
-                    task_manager.retry_task(self.task_id)
+                    task_manager.update_task(self.task_id, {
+                        "status": "paused",
+                        "progress": 0.0,
+                        "downloaded_bytes": 0,
+                        "output_file": "",
+                        "error_msg": "",
+                    })
+                    task_manager.start_task(self.task_id)
             elif res.get("error"):
                 QMessageBox.warning(self, "重新导出提示", res["error"])
         self.accept()

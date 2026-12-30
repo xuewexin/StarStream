@@ -2820,6 +2820,7 @@ object VideoParser {
 
                 val biliHeaders = mutableMapOf(
                     "Referer" to "https://www.bilibili.com/",
+                    "Origin" to "https://www.bilibili.com",
                     "User-Agent" to UA
                 ).apply {
                     mergeCookieStrings(extraHeaders["Cookie"], readWebViewCookie("https://www.bilibili.com")).takeIf { it.isNotBlank() }?.let { put("Cookie", it) }
@@ -2830,9 +2831,12 @@ object VideoParser {
                         val cleanDirect = cleanResourceWatermarkUrl(ep.directUrl)
                         val cleanAud = if (ep.audioUrl.isNotBlank()) cleanResourceWatermarkUrl(ep.audioUrl) else ""
                         val cleanCover = if (ep.coverUrl.isNotBlank()) cleanResourceWatermarkUrl(ep.coverUrl) else ""
-                        val directHdrs = mutableMapOf<String, String>()
-                        if (extraHeaders["Referer"].isNullOrBlank()) {
-                            directHdrs["Referer"] = ep.pageUrl.ifBlank { cleanDirect }
+                        val directHdrs = HashMap(extraHeaders)
+                        if (directHdrs["User-Agent"].isNullOrBlank()) {
+                            directHdrs["User-Agent"] = UA
+                        }
+                        if (directHdrs["Referer"].isNullOrBlank() && ep.pageUrl.isNotBlank() && ep.pageUrl != cleanDirect) {
+                            directHdrs["Referer"] = ep.pageUrl
                         }
                         ParseResult(
                             success = true,
@@ -2867,7 +2871,7 @@ object VideoParser {
 
                 if (res.success && res.url.isNotBlank()) {
                     val mergedHeaders = HashMap(extraHeaders).apply { putAll(res.headers) }
-                    if (ep.pageUrl.isNotBlank() && !mergedHeaders.containsKey("Referer")) {
+                    if (ep.pageUrl.isNotBlank() && ep.pageUrl != res.url && !mergedHeaders.containsKey("Referer")) {
                         mergedHeaders["Referer"] = ep.pageUrl
                     }
                     val task = DownloadTask(

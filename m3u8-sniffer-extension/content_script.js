@@ -1491,7 +1491,11 @@
 
   /** 画面分辨率展示：1920x1080 → 1080P */
   function formatResLabel(value) {
-    if (!value) return t('cap_hd_stream', '高清流');
+    if (!value) {
+      return (typeof ExtI18n !== 'undefined' && typeof ExtI18n.t === 'function')
+        ? (ExtI18n.t('cap_hd_stream') || '高清流')
+        : '高清流';
+    }
     const s = String(value).toUpperCase();
     const dim = s.match(/(\d{3,4})[X×*](\d{3,4})/);
     if (dim) return `${Math.min(parseInt(dim[1], 10), parseInt(dim[2], 10))}P`;
@@ -1964,7 +1968,12 @@
         });
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 15000);
-        const resp = await fetch(`http://127.0.0.1:18910/api/tasks`, {
+        let pushPort = 18910;
+        try {
+          const pCfg = await chrome.storage.local.get({ settings: null, clientPort: 18910 });
+          pushPort = Number((pCfg.settings && pCfg.settings.serverPort) || pCfg.clientPort) || 18910;
+        } catch (e) {}
+        const resp = await fetch(`http://127.0.0.1:${pushPort}/api/tasks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(taskData),

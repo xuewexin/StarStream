@@ -306,15 +306,7 @@ def parse_speed_to_bytes(spd_str):
     # 严格校验: 必须明确含有速率时间分母 /s, ps 或 bps，绝不可将纯文件大小 (如 1.60GB) 算作速率！
     if not re.search(r"(?:/s|ps|bps)", s, re.I):
         return 0.0
-    m = re.search(r"([\d\.]+)\s*([KMGkmg]?)(?:i?[Bb])(?:/s|ps)", s, re.I)
-    if m:
-        try:
-            val = float(m.group(1))
-            unit = m.group(2).upper()
-            factors = {"": 1, "K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024}
-            return val * factors.get(unit, 1)
-        except Exception:
-            return 0.0
+    # 先匹配比特率单位 (kbps/Mbps/Gbps/bps)，再匹配字节率单位，防止 re.I 将 Mbps 误放大 8 倍
     m2 = re.search(r"([\d\.]+)\s*(kbps|mbps|gbps|bps)", s, re.I)
     if m2:
         try:
@@ -327,6 +319,15 @@ def parse_speed_to_bytes(spd_str):
             elif unit == "gbps":
                 return val / 8 * 1024 * 1024 * 1024
             return val / 8
+        except Exception:
+            return 0.0
+    m = re.search(r"([\d\.]+)\s*([KMGkmg]?)(?:i?[Bb])(?:/s|ps)", s, re.I)
+    if m:
+        try:
+            val = float(m.group(1))
+            unit = m.group(2).upper()
+            factors = {"": 1, "K": 1024, "M": 1024 * 1024, "G": 1024 * 1024 * 1024}
+            return val * factors.get(unit, 1)
         except Exception:
             return 0.0
     return 0.0
@@ -2021,10 +2022,7 @@ class MainWindow(QMainWindow):
         new_title, ok = QInputDialog.getText(self, "重命名任务", "请输入新的任务名称:", QLineEdit.Normal, cur_title)
         if ok and new_title.strip():
             clean_name = new_title.strip()
-            task["title"] = clean_name
-            task["save_name"] = re.sub(r'[\\/*?:"<>|]', '_', clean_name).strip()
-            task_manager.update_task(task_id, {"title": clean_name, "save_name": task["save_name"]})
-            task_manager.save_tasks()
+            task_manager.rename_task(task_id, clean_name)
             self.refresh_table()
 
     def _on_table_item_changed(self, item):
@@ -2051,10 +2049,7 @@ class MainWindow(QMainWindow):
             return
         task = task_manager.get_task(task_id)
         if task and task.get("title") != new_title:
-            task["title"] = new_title
-            task["save_name"] = re.sub(r'[\\/*?:"<>|]', '_', new_title).strip()
-            task_manager.update_task(task_id, {"title": new_title, "save_name": task["save_name"]})
-            task_manager.save_tasks()
+            task_manager.rename_task(task_id, new_title)
 
     def _on_cell_double_clicked(self, row, col):
         it = self.table.item(row, 0)

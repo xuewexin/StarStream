@@ -83,15 +83,19 @@ async function setOffscreenTabGain(msg) {
   if (entry.ctx.state === 'suspended') {
     await entry.ctx.resume().catch(() => {});
   }
-  entry.gain.gain.value = muted ? 0 : volume;
-  return { ok: true, active: true, volume, muted };
+  entry.volume = Number.isFinite(volume) ? volume : 1.0;
+  entry.muted = Boolean(muted);
+  entry.gain.gain.value = entry.muted ? 0 : entry.volume;
+  return { ok: true, active: true, volume: entry.volume, muted: entry.muted };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.action === 'OFFSCREEN_TAB_GAIN_STATUS') {
     const entry = tabBoosters.get(msg.tabId);
     if (entry && entry.gain) {
-      sendResponse({ active: true, volume: entry.gain.gain.value, muted: entry.gain.gain.value === 0 });
+      const savedVol = Number.isFinite(entry.volume) ? entry.volume : entry.gain.gain.value;
+      const savedMuted = typeof entry.muted === 'boolean' ? entry.muted : (entry.gain.gain.value === 0);
+      sendResponse({ active: true, volume: savedVol, muted: savedMuted });
     } else {
       sendResponse({ active: false, volume: 1.0, muted: false });
     }

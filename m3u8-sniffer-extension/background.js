@@ -2,12 +2,38 @@
 // 专注抓取完整媒体流 (M3U8 / MPD / MP4 / 音频)，严格过滤海量无用切片，页面消失自动实时清理关联爬取视频
 const MAX_ITEMS = 150;
 const LOCAL_SERVER_URL = "http://127.0.0.1:18910";
+let cachedClientPort = 18910;
+
+async function getClientPort() {
+  try {
+    const data = await chrome.storage.local.get({ settings: null, clientPort: 18910 });
+    const p = Number((data.settings && data.settings.serverPort) || data.clientPort);
+    if (Number.isFinite(p) && p >= 1 && p <= 65535) {
+      cachedClientPort = p;
+    }
+  } catch (e) {}
+  return cachedClientPort;
+}
+
+if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (changes.settings && changes.settings.newValue && changes.settings.newValue.serverPort) {
+      const p = Number(changes.settings.newValue.serverPort);
+      if (Number.isFinite(p) && p >= 1 && p <= 65535) cachedClientPort = p;
+    } else if (changes.clientPort && changes.clientPort.newValue) {
+      const p = Number(changes.clientPort.newValue);
+      if (Number.isFinite(p) && p >= 1 && p <= 65535) cachedClientPort = p;
+    }
+  });
+}
 
 /**
- * 访问本地客户端：在 127.0.0.1 / localhost 之间快速尝试，带超时保护
+ * 访问本地客户端：使用配置端口 (settings.serverPort)，在 127.0.0.1 / localhost 之间快速尝试，带超时保护
  */
 async function localFetch(path, options = {}, timeoutMs = 3500) {
-  const targets = [LOCAL_SERVER_URL, LOCAL_SERVER_URL.replace("127.0.0.1", "localhost")];
+  const port = await getClientPort();
+  const targets = [`http://127.0.0.1:${port}`, `http://localhost:${port}`];
   let lastErr = null;
   for (const base of targets) {
     const controller = new AbortController();
@@ -2758,6 +2784,15 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           if (h && h !== "127.0.0.1" && h !== "localhost") hostSet.add(h);
         } catch (e) {}
       });
+      const rule20001Cond = {
+        resourceTypes: ["xmlhttprequest", "media", "image", "other"],
+        initiatorDomains: [chrome.runtime.id]
+      };
+      if (hostSet.size > 0) {
+        rule20001Cond.requestDomains = Array.from(hostSet).slice(0, 30);
+      } else {
+        rule20001Cond.excludedRequestDomains = ["127.0.0.1", "localhost"];
+      }
       const rules = [{
         id: 20001,
         priority: 100,
@@ -2765,25 +2800,8 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
           type: "modifyHeaders",
           requestHeaders: headers
         },
-        condition: {
-          resourceTypes: ["xmlhttprequest", "media", "image", "other"],
-          initiatorDomains: [chrome.runtime.id]
-        }
+        condition: rule20001Cond
       }];
-      if (hostSet.size > 0) {
-        rules.push({
-          id: 20002,
-          priority: 100,
-          action: {
-            type: "modifyHeaders",
-            requestHeaders: headers
-          },
-          condition: {
-            resourceTypes: ["main_frame", "sub_frame"],
-            requestDomains: Array.from(hostSet).slice(0, 20)
-          }
-        });
-      }
       chrome.declarativeNetRequest.updateSessionRules({
         removeRuleIds: [20001, 20002],
         addRules: rules
@@ -2959,41 +2977,56 @@ async function pushTaskToLocalClient(taskData) {
     }
   } catch (e) {}
 
+  const clientPort = await getClientPort();
+
   for (const host of ['127.0.0.1', 'localhost']) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
+    let resp;
     try {
-      const resp = await fetch(`http://${host}:18910/api/tasks`, {
+      resp = await fetch(`http://${host}:${clientPort}/api/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(taskData),
         signal: controller.signal
       });
       clearTimeout(timer);
-      if (resp.ok) {
-        return await resp.json();
-      } else {
-        try {
-          const errJson = await resp.json();
-          return { success: false, error: errJson.error || `HTTP ${resp.status}` };
-        } catch (e) {
-          return { success: false, error: `HTTP ${resp.status}` };
-        }
-      }
     } catch (e) {
       clearTimeout(timer);
       // 若请求已发出但等待响应超时，避免重复 POST 到 localhost 或唤起原生 Host 产生重复下载进程
       if (e && e.name === 'AbortError') {
         return { success: false, error: 'PC 客户端响应超时（任务可能已入队，请检查客户端列表，避免重复启动）' };
       }
+      continue;
+    }
+    if (resp.ok) {
+      try {
+        return await resp.json();
+      } catch (e) {
+        return { success: true };
+      }
+    }
+    try {
+      const errJson = await resp.json();
+      return { success: false, error: errJson.error || `HTTP ${resp.status}` };
+    } catch (e) {
+      return { success: false, error: `HTTP ${resp.status}` };
     }
   }
 
   return new Promise((resolve) => {
     try {
+      // 透传配置端口给 Native Messaging Host，避免自定义端口回退到 18910 误拉起独立 CLI
+      const attachPort = (obj) => {
+        if (obj && typeof obj === "object" && !obj.serverPort && !obj.clientPort) {
+          return { ...obj, serverPort: clientPort };
+        }
+        return obj;
+      };
+      const nativePayload = Array.isArray(taskData) ? taskData.map(attachPort) : attachPort(taskData);
       chrome.runtime.sendNativeMessage(
         "com.m3u8.sniffer",
-        taskData,
+        nativePayload,
         (response) => {
           if (chrome.runtime.lastError) {
             resolve({
@@ -3168,7 +3201,14 @@ async function injectInlineHlsPlayer(tabId, item) {
       func: (cfg) => {
         const OLD_ID = "__starstream_inline_preview__";
         const old = document.getElementById(OLD_ID);
-        if (old) old.remove();
+        if (old) {
+          const oldClose = old.querySelector("[data-ss-close]");
+          if (oldClose) {
+            try { oldClose.click(); } catch (e) { old.remove(); }
+          } else {
+            old.remove();
+          }
+        }
 
         const box = document.createElement("div");
         box.id = OLD_ID;
@@ -3228,6 +3268,7 @@ async function injectInlineHlsPlayer(tabId, item) {
         boostUnit.style.cssText = "font-size:12px;color:#a1a1aa;";
 
         const close = document.createElement("button");
+        close.setAttribute("data-ss-close", "1");
         close.textContent = "✕ 关闭";
         close.style.cssText = "flex:none;background:#27272a;color:#f4f4f5;border:1px solid #3f3f46;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:13px;";
 
@@ -3250,15 +3291,19 @@ async function injectInlineHlsPlayer(tabId, item) {
 
         let inlineGain = null;
         let inlineAudioCtx = null;
+        let inlineAudio = null;
         const applyInlineVolume = async (mult) => {
           const m = Math.max(0, Math.min(800, Number(mult)));
           const safeM = Number.isFinite(m) ? m : 1;
           video.muted = safeM === 0;
+          if (inlineAudio) inlineAudio.muted = safeM === 0;
           if (safeM <= 1) {
             video.volume = safeM;
+            if (inlineAudio) inlineAudio.volume = safeM;
             if (inlineGain) inlineGain.gain.value = 1;
           } else {
             video.volume = 1;
+            if (inlineAudio) inlineAudio.volume = 1;
             try {
               const Ctx = window.AudioContext || window.webkitAudioContext;
               if (Ctx && !inlineAudioCtx) {
@@ -3284,7 +3329,9 @@ async function injectInlineHlsPlayer(tabId, item) {
         };
 
         speedSelect.onchange = () => {
-          video.playbackRate = Math.max(0.25, Math.min(16, parseFloat(speedSelect.value) || 1));
+          const r = Math.max(0.25, Math.min(16, parseFloat(speedSelect.value) || 1));
+          video.playbackRate = r;
+          if (inlineAudio) inlineAudio.playbackRate = r;
         };
         volRange.oninput = () => {
           const val = parseInt(volRange.value, 10) || 0;
@@ -3294,8 +3341,10 @@ async function injectInlineHlsPlayer(tabId, item) {
           applyInlineVolume(parseFloat(boostInp.value) || 0);
         };
         muteBtn.onclick = () => {
-          video.muted = !video.muted;
-          muteBtn.textContent = video.muted || video.volume === 0 ? "🔇" : "🔊";
+          const nextMuted = !video.muted;
+          video.muted = nextMuted;
+          if (inlineAudio) inlineAudio.muted = nextMuted;
+          muteBtn.textContent = nextMuted || video.volume === 0 ? "🔇" : "🔊";
         };
 
         const status = document.createElement("div");
@@ -3310,7 +3359,6 @@ async function injectInlineHlsPlayer(tabId, item) {
         (document.body || document.documentElement).appendChild(box);
 
         let hls = null;
-        let inlineAudio = null;
         if (cfg.isM3u8 && window.Hls && window.Hls.isSupported()) {
           hls = new window.Hls({ enableWorker: true, lowLatencyMode: false });
           hls.loadSource(cfg.url);
@@ -3354,14 +3402,6 @@ async function injectInlineHlsPlayer(tabId, item) {
             };
             video.onpause = () => { try { inlineAudio.pause(); } catch (e) {} };
             video.onwaiting = () => { try { inlineAudio.pause(); } catch (e) {} };
-            video.onplaying = () => {
-              try {
-                if (Math.abs(inlineAudio.currentTime - video.currentTime) > 0.35) {
-                  inlineAudio.currentTime = video.currentTime;
-                }
-                inlineAudio.play().catch(() => {});
-              } catch (e) {}
-            };
             video.onseeking = () => { try { inlineAudio.currentTime = video.currentTime; } catch (e) {} };
             video.onratechange = () => { try { inlineAudio.playbackRate = video.playbackRate || 1; } catch (e) {} };
           }
@@ -3399,6 +3439,9 @@ async function injectInlineHlsPlayer(tabId, item) {
           try { if (hls) hls.destroy(); } catch (e) {}
           try { video.pause(); } catch (e) {}
           try { if (inlineAudio) { inlineAudio.pause(); inlineAudio.removeAttribute("src"); } } catch (e) {}
+          try { if (inlineAudioCtx) inlineAudioCtx.close().catch(() => {}); } catch (e) {}
+          inlineAudioCtx = null;
+          inlineGain = null;
           box.remove();
         };
       },
@@ -3507,30 +3550,37 @@ function idbPutChunkSW(db, key, uint8Arr) {
   });
 }
 
+let creatingOffscreenPromise = null;
+
 async function ensureOffscreenDocument() {
   if (!chrome.offscreen) throw new Error("当前浏览器不支持 chrome.offscreen");
   if (typeof chrome.offscreen.hasDocument === "function") {
     const exists = await chrome.offscreen.hasDocument();
     if (exists) return;
   }
-  await chrome.offscreen.createDocument({
-    url: "offscreen.html",
-    reasons: ["BLOBS", "USER_MEDIA", "AUDIO_PLAYBACK"],
-    justification: "Merge offline video/audio segments and boost tab media audio gain"
-  });
+  if (!creatingOffscreenPromise) {
+    creatingOffscreenPromise = chrome.offscreen.createDocument({
+      url: "offscreen.html",
+      reasons: ["BLOBS", "USER_MEDIA", "AUDIO_PLAYBACK"],
+      justification: "Merge offline video/audio segments and boost tab media audio gain"
+    }).finally(() => {
+      creatingOffscreenPromise = null;
+    });
+  }
+  await creatingOffscreenPromise;
 }
 
 async function applySessionRequestHeaders(itemData, ruleId = 20001, requestDomains = null) {
-  const referer = (itemData && (itemData.referer || itemData.pageUrl)) || "";
+  const referer = String((itemData && (itemData.referer || itemData.pageUrl)) || "").trim();
   let origin = "";
   if (referer) {
     try { origin = new URL(referer).origin; } catch (e) {}
   }
   const headers = [
-    { header: "Referer", operation: "set", value: referer },
     { header: "User-Agent", operation: "set", value: (itemData && itemData.userAgent) || navigator.userAgent }
   ];
-  if (origin) headers.push({ header: "Origin", operation: "set", value: origin });
+  if (referer) headers.push({ header: "Referer", operation: "set", value: referer });
+  if (origin && origin !== "null") headers.push({ header: "Origin", operation: "set", value: origin });
   if (itemData && itemData.cookie) headers.push({ header: "Cookie", operation: "set", value: itemData.cookie });
   if (chrome.declarativeNetRequest && chrome.declarativeNetRequest.updateSessionRules) {
     const condition = {
@@ -3539,6 +3589,8 @@ async function applySessionRequestHeaders(itemData, ruleId = 20001, requestDomai
     };
     if (Array.isArray(requestDomains) && requestDomains.length > 0) {
       condition.requestDomains = requestDomains;
+    } else {
+      condition.excludedRequestDomains = ["127.0.0.1", "localhost"];
     }
     await chrome.declarativeNetRequest.updateSessionRules({
       removeRuleIds: [ruleId],
@@ -3650,7 +3702,7 @@ function findMatchingActiveJob(keyOrUrl) {
   if (!norm) return null;
   if (activeSegJobs.has(norm)) return activeSegJobs.get(norm);
   for (const job of activeSegJobs.values()) {
-    if (job.playlistUrl === norm) return job;
+    if (job.playlistUrl === norm || job.itemUrl === norm) return job;
   }
   return null;
 }
@@ -3690,6 +3742,8 @@ function cancelBackgroundSegmentJob(keyOrUrl = "") {
   const target = keyOrUrl ? findMatchingActiveJob(keyOrUrl) : null;
   if (target && target.running) {
     target.aborted = true;
+    target.running = false;
+    target.status = "cancelled";
     target.statusText = "正在取消后台分片下载...";
     broadcastSegJobState({
       ...serializeSegJob(target),
@@ -3847,18 +3901,27 @@ async function startBackgroundSegmentJob(cfg) {
           await new Promise((r) => setTimeout(r, 600));
         }
         if (job.aborted) return;
-        if (!bytes) throw new Error(`分片 #${seg.index} 下载失败`);
+        if (!bytes) {
+          job.aborted = true;
+          job.running = false;
+          throw new Error(`分片 #${seg.index} 下载失败`);
+        }
 
         if (serverOnline) {
           const up = await fetch(
             `http://127.0.0.1:${clientPort}/api/segments/session/upload?session_id=${encodeURIComponent(sessionId)}&index=${seg.index}&is_init=0${folderQuery}`,
             { method: "POST", body: bytes }
           );
-          if (!up.ok) throw new Error(`本地写入分片 #${seg.index} 失败`);
+          if (!up.ok) {
+            job.aborted = true;
+            job.running = false;
+            throw new Error(`本地写入分片 #${seg.index} 失败`);
+          }
         } else if (db) {
           await idbPutChunkSW(db, `${sessionId}_${i}`, bytes);
         }
 
+        if (job.aborted) return;
         done++;
         const pct = Math.round((done / total) * (serverOnline ? 88 : 96));
         publish({
@@ -3872,7 +3935,13 @@ async function startBackgroundSegmentJob(cfg) {
     const workers = [];
     const concurrency = Math.min(4, total);
     for (let w = 0; w < concurrency; w++) workers.push(worker());
-    await Promise.all(workers);
+    const results = await Promise.allSettled(workers);
+    const rejected = results.find((r) => r.status === "rejected");
+    if (rejected) {
+      job.aborted = true;
+      job.running = false;
+      throw rejected.reason;
+    }
 
     if (job.aborted) {
       publish({ running: false, status: "cancelled", statusText: "已取消分片下载" });
@@ -3990,6 +4059,8 @@ async function startBackgroundSegmentJob(cfg) {
       });
     }
   } catch (e) {
+    job.aborted = true;
+    job.running = false;
     publish({
       running: false,
       status: "error",
@@ -3997,10 +4068,26 @@ async function startBackgroundSegmentJob(cfg) {
     });
   } finally {
     if (db) {
+      // 取消或失败时清理本会话尚未被 Offscreen 消费的离线分块，防止 IndexedDB 泄漏
+      if (job.aborted || job.status === "error") {
+        try {
+          const tx = db.transaction(SEG_JOB_STORE_NAME, "readwrite");
+          const store = tx.objectStore(SEG_JOB_STORE_NAME);
+          if (hasInit) store.delete(`${sessionId}_init`);
+          for (let k = 0; k < total; k++) store.delete(`${sessionId}_${k}`);
+          await new Promise((res) => {
+            tx.oncomplete = () => res();
+            tx.onerror = () => res();
+            tx.onabort = () => res();
+          });
+        } catch (e) {}
+      }
       try { db.close(); } catch (e) {}
     }
     await clearSessionRequestHeaders(dnrRuleId);
-    activeSegJobs.delete(jobKey);
+    if (activeSegJobs.get(jobKey) === job) {
+      activeSegJobs.delete(jobKey);
+    }
     if (activeSegJobs.size === 0 && segKeepaliveTimer) {
       clearInterval(segKeepaliveTimer);
       segKeepaliveTimer = null;

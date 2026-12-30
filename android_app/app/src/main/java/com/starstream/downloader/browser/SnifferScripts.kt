@@ -979,13 +979,13 @@ object SnifferScripts {
                     const ctype = (this.getResponseHeader('Content-Type') || '').toLowerCase();
                     if (ctype.includes('mpegurl') || ctype.startsWith('video/') || ctype.startsWith('audio/')) {
                       report(u, ctype.includes('mpegurl') ? 'm3u8' : ((ctype.startsWith('audio/') || /[?&]mime(?:=|%3D)audio/i.test(u)) ? 'audio' : 'video'), 0, '', null, '');
-                    } else if (typeof this.responseText === 'string' && this.responseText.trim().startsWith('#EXTM3U')) {
+                    } else if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string' && this.responseText.trim().startsWith('#EXTM3U')) {
                       report(u, 'm3u8', 0, '', null, '');
                     } else if (isYouTubePage() && (ctype.includes('json') || this.responseType === 'json')) {
                       try {
                         if (this.responseType === 'json' && this.response && this.response.streamingData) {
                           notifyYtPlayerObj(this.response);
-                        } else if (typeof this.responseText === 'string' && this.responseText.includes('"streamingData"')) {
+                        } else if ((!this.responseType || this.responseType === 'text') && typeof this.responseText === 'string' && this.responseText.includes('"streamingData"')) {
                           notifyYtPlayerObj(JSON.parse(this.responseText));
                         }
                       } catch (e) {}

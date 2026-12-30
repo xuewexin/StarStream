@@ -149,7 +149,7 @@
     if (selAllLabel && selAllLabel.childNodes.length > 1) {
       selAllLabel.childNodes[selAllLabel.childNodes.length - 1].textContent = ' ' + t('select_all');
     }
-    const filterAdsLabel = document.querySelector('.search-bar label:nth-child(2)');
+    const filterAdsLabel = document.querySelector('.search-bar label:nth-of-type(2)');
     if (filterAdsLabel && filterAdsLabel.childNodes.length > 1) {
       filterAdsLabel.title = t('filter_ads');
       filterAdsLabel.childNodes[filterAdsLabel.childNodes.length - 1].textContent = ' ' + t('filter_ads');
@@ -278,6 +278,10 @@
     } catch (e) {}
 
     try {
+      await loadSettings();
+    } catch (e) {}
+
+    try {
       await loadExtSiteRulesAndPrefs();
     } catch (e) {}
 
@@ -290,10 +294,6 @@
       chrome.runtime.sendMessage({ action: 'PURGE_CLOSED_TABS' }, () => {
         loadAndRenderMedia();
       });
-    } catch (e) {}
-
-    try {
-      await loadSettings();
     } catch (e) {}
 
 
@@ -1106,7 +1106,7 @@
         ? `唯一规则 · 类型:${rule.download_type || 'auto'} · 格式:${rule.target_format || 'auto'} · 广告:${rule.auto_filter_ads === false ? '关' : '开'} · 令牌:${rule.token_refresh === true ? '开' : (rule.token_refresh === false ? '关' : '全局')}`
         : '唯一规则 · 尚未单独自定义（全部跟随全局）';
       rDiv.innerHTML = `
-        <span style="flex:1;color:#fde68a;">${escapeHtml(rSummary)}</span>
+        <span class="prefs-rule-text" style="flex:1;">${escapeHtml(rSummary)}</span>
         <div style="display:flex;gap:4px;flex-shrink:0;">
           <button type="button" class="btn-mini js-edit-rule">编辑</button>
           ${rule ? '<button type="button" class="btn-mini js-del-rule" style="color:#f87171;">重置</button>' : ''}
@@ -1144,7 +1144,7 @@
           <div style="flex:1;min-width:0;">
             <div>
               <span class="prefs-badge-prio ${isExcl ? 'prefs-badge-excl' : ''}">${isExcl ? `排除|${prioTxt}` : `偏好|${prioTxt}`}</span>
-              <span style="color:#e2e8f0;font-weight:600;">${escapeHtml(p.title || p.video_url || '(位置匹配)')}</span>
+              <span class="prefs-pref-title" style="font-weight:600;">${escapeHtml(p.title || p.video_url || '(位置匹配)')}</span>
             </div>
             <div style="color:#94a3b8;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">位置: ${escapeHtml(locTxt)}</div>
           </div>
@@ -2235,8 +2235,13 @@
     const filtered = getFilteredMedia();
 
     if (filtered.length === 0) {
+      Array.from(mediaListContainer.children).forEach((el) => {
+        if (el !== emptyPlaceholder) el.remove();
+      });
+      if (emptyPlaceholder.parentElement !== mediaListContainer) {
+        mediaListContainer.appendChild(emptyPlaceholder);
+      }
       emptyPlaceholder.classList.remove('hidden');
-      mediaListContainer.innerHTML = '';
       return;
     }
     emptyPlaceholder.classList.add('hidden');
@@ -2822,6 +2827,15 @@
           if (h && h !== '127.0.0.1' && h !== 'localhost') hostSet.add(h);
         } catch (e) {}
       });
+      const rule20001Cond = {
+        resourceTypes: ['xmlhttprequest', 'media', 'image', 'other'],
+        initiatorDomains: [chrome.runtime.id]
+      };
+      if (hostSet.size > 0) {
+        rule20001Cond.requestDomains = Array.from(hostSet).slice(0, 30);
+      } else {
+        rule20001Cond.excludedRequestDomains = ['127.0.0.1', 'localhost'];
+      }
       const rules = [{
         id: PREVIEW_RULE_ID,
         priority: 100,
@@ -2829,25 +2843,8 @@
           type: 'modifyHeaders',
           requestHeaders: headers
         },
-        condition: {
-          resourceTypes: ['xmlhttprequest', 'media', 'image', 'other'],
-          initiatorDomains: [chrome.runtime.id]
-        }
+        condition: rule20001Cond
       }];
-      if (hostSet.size > 0) {
-        rules.push({
-          id: PREVIEW_RULE_ID + 1,
-          priority: 100,
-          action: {
-            type: 'modifyHeaders',
-            requestHeaders: headers
-          },
-          condition: {
-            resourceTypes: ['main_frame', 'sub_frame'],
-            requestDomains: Array.from(hostSet).slice(0, 20)
-          }
-        });
-      }
       chrome.declarativeNetRequest.updateSessionRules({
         removeRuleIds: [PREVIEW_RULE_ID, PREVIEW_RULE_ID + 1],
         addRules: rules

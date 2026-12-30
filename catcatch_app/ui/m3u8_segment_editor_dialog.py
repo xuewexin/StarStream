@@ -140,6 +140,8 @@ class M3u8SegmentEditorDialog(QDialog):
         layout.addLayout(btn_row)
 
     def _start_analyze(self):
+        if hasattr(self, "_worker") and self._worker is not None and self._worker.isRunning():
+            return
         self.lbl_summary.setText("正在解析 M3U8 清单并扫描疑似插播广告片段...")
         self.table.setRowCount(0)
         self._worker = _AnalyzeM3u8Worker(self.m3u8_url, self.headers, self.proxy, self.task_data)
@@ -209,9 +211,13 @@ class M3u8SegmentEditorDialog(QDialog):
         self._update_checked_count()
 
     def _preview_segment(self, seg_info: dict):
+        if not hasattr(self, "_active_prev_workers"):
+            self._active_prev_workers = []
         idx1 = seg_info.get("index", 1)
         self.lbl_hint.setText(f"正在拉取并解码第 #{idx1} 个分片，请稍候...")
-        self._prev_worker = _PreviewSegmentWorker(seg_info, headers=self.headers, proxy=self.proxy)
+        worker = _PreviewSegmentWorker(seg_info, headers=self.headers, proxy=self.proxy)
+        self._active_prev_workers.append(worker)
+        self._prev_worker = worker
 
         def _done(res: dict):
             if res.get("success") and res.get("file_path"):
@@ -220,8 +226,17 @@ class M3u8SegmentEditorDialog(QDialog):
             else:
                 self.lbl_hint.setText(f"第 #{idx1} 分片试看失败: {res.get('error') or '未知错误'}")
 
-        self._prev_worker.done_sig.connect(_done)
-        self._prev_worker.start()
+        worker.done_sig.connect(_done)
+        worker.finished.connect(lambda w=worker: self._active_prev_workers.remove(w) if w in self._active_prev_workers else None)
+        worker.start()
+
+    def closeEvent(self, event):
+        if hasattr(self, "_worker") and self._worker is not None and self._worker.isRunning():
+            self._worker.wait(1500)
+        for w in list(getattr(self, "_active_prev_workers", [])):
+            if w.isRunning():
+                w.wait(1500)
+        super().closeEvent(event)
 
     def _on_item_changed(self, item):
         if item and item.column() == 0:

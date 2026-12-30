@@ -44,6 +44,10 @@ class AsyncParseThread(QThread):
 
 
 class VideoParserDialog(QDialog):
+    _cover_ready_sig = pyqtSignal(object)
+    _cover_fail_sig = pyqtSignal()
+    _dm_crawl_done_sig = pyqtSignal(bool, str)
+
     def __init__(self, parent=None, initial_url=""):
         super().__init__(parent)
         self.setWindowTitle(t("vp_window_title"))
@@ -55,6 +59,10 @@ class VideoParserDialog(QDialog):
         self._current_result = None
         self._current_series = None
         self._parse_thread = None
+
+        self._cover_ready_sig.connect(self._on_cover_ready)
+        self._cover_fail_sig.connect(lambda: self.cover_lbl.setText(t("vp_no_cover")))
+        self._dm_crawl_done_sig.connect(self._on_dm_crawl_done)
 
         self._init_ui()
         if initial_url:
@@ -628,9 +636,19 @@ class VideoParserDialog(QDialog):
             self.status_lbl.setText(f"{t('notice')}: {msg}")
             self.status_lbl.setStyleSheet("color: #f87171; font-size: 11px;")
 
+    def _on_cover_ready(self, qimg):
+        try:
+            pix = QPixmap.fromImage(qimg)
+            if not pix.isNull():
+                scaled = pix.scaled(148, 96, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                self.cover_lbl.setPixmap(scaled)
+        except Exception:
+            self.cover_lbl.setText(t("vp_no_cover"))
+
     def _load_cover(self, url, extra_headers=None):
         def _fetch():
             try:
+                from PyQt5.QtGui import QImage
                 hdrs = {"User-Agent": "Mozilla/5.0"}
                 if isinstance(extra_headers, dict):
                     for k, v in extra_headers.items():
@@ -639,15 +657,29 @@ class VideoParserDialog(QDialog):
                 req = urllib.request.Request(url, headers=hdrs)
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     data = resp.read()
-                    pix = QPixmap()
-                    pix.loadFromData(data)
-                    if not pix.isNull():
-                        scaled = pix.scaled(148, 96, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-                        QTimer.singleShot(0, lambda: self.cover_lbl.setPixmap(scaled))
+                    qimg = QImage()
+                    if qimg.loadFromData(data) and not qimg.isNull():
+                        try:
+                            self._cover_ready_sig.emit(qimg)
+                        except RuntimeError:
+                            return
+                    else:
+                        try:
+                            self._cover_fail_sig.emit()
+                        except RuntimeError:
+                            return
             except Exception:
-                QTimer.singleShot(0, lambda: self.cover_lbl.setText(t("vp_no_cover")))
+                try:
+                    self._cover_fail_sig.emit()
+                except RuntimeError:
+                    pass
         import threading
         threading.Thread(target=_fetch, daemon=True).start()
+
+    def closeEvent(self, event):
+        if self._parse_thread and self._parse_thread.isRunning():
+            self._parse_thread.wait(1500)
+        super().closeEvent(event)
 
     def _open_segment_editor(self):
         url = self.url_display.text().strip() or (self._current_result or {}).get("url", "")
@@ -732,11 +764,11 @@ class VideoParserDialog(QDialog):
             "excluded_segments": getattr(self, "_excluded_segments", []),
             "keep_all_segments": getattr(self, "_keep_all_segments", False),
             "thread_count": config.get("max_threads_per_task", 16),
-            "proxy": self._current_result.get("preferred_proxy") or config.get_effective_proxy(),
-            # 抖音适配：视频 ID 与候选直链（解析结果已逐条验证，候选供下载阶段兜底切换）
+            "proxy": self._current_result.get("preferred_proxy") or self._current_result.get("used_proxy") or config.get_effective_proxy(),
+            # 抖音/YouTube 适配：视频 ID 与候选直链（兼容 url_list/video_urls 与 audio_url_list/audio_urls）
             "aweme_id": self._current_result.get("aweme_id", ""),
-            "video_url_list": [u for u in (self._current_result.get("url_list") or []) if isinstance(u, str) and u.strip()],
-            "audio_url_list": [u for u in (self._current_result.get("audio_url_list") or []) if isinstance(u, str) and u.strip()],
+            "video_url_list": [u for u in (self._current_result.get("url_list") or self._current_result.get("video_urls") or []) if isinstance(u, str) and u.strip()],
+            "audio_url_list": [u for u in (self._current_result.get("audio_url_list") or self._current_result.get("audio_urls") or []) if isinstance(u, str) and u.strip()],
         }
 
         task_manager.add_task(task_info, auto_start=True)
@@ -764,10 +796,9 @@ class VideoParserDialog(QDialog):
                 base = os.path.join(config.get("save_dir"), re.sub(r'[\\/*?:"<>|]', "_", meta.get("title") or title) or title)
                 xml_p = save_danmaku_xml(items, f"{base}.xml")
                 ass_p = convert_danmaku_to_ass(items, f"{base}.ass")
-                QTimer.singleShot(0, lambda: self._on_dm_crawl_done(True, f"成功爬取 {len(items)} 条弹幕！\nASS: {ass_p}\nXML: {xml_p}"))
+                self._dm_crawl_done_sig.emit(True, f"成功爬取 {len(items)} 条弹幕！\nASS: {ass_p}\nXML: {xml_p}")
             except Exception as ex:
-                msg = str(ex)
-                QTimer.singleShot(0, lambda: self._on_dm_crawl_done(False, msg))
+                self._dm_crawl_done_sig.emit(False, str(ex))
 
         import threading
         threading.Thread(target=_work, daemon=True).start()

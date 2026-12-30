@@ -411,14 +411,31 @@ object TaskManager {
         return added
     }
 
+    private val saveLock = Any()
+    private val saveSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var lastWrittenSeq = 0L
+
     private fun saveTasksAsync() {
         val ctx = appContext ?: return
-        val snapshot = tasks.take(200)
+        val (seq, jsonStr) = synchronized(this) {
+            val s = saveSeq.incrementAndGet()
+            val arr = serializeTasks(tasks.take(200))
+            s to arr.toString()
+        }
         scope.launch(Dispatchers.IO) {
-            try {
-                val arr = serializeTasks(snapshot)
-                File(ctx.filesDir, "tasks_v1.json").writeText(arr.toString())
-            } catch (_: Exception) {}
+            synchronized(saveLock) {
+                if (seq < lastWrittenSeq) return@launch
+                try {
+                    val target = File(ctx.filesDir, "tasks_v1.json")
+                    val tmp = File(ctx.filesDir, "tasks_v1.json.tmp")
+                    tmp.writeText(jsonStr)
+                    if (!tmp.renameTo(target)) {
+                        target.writeText(jsonStr)
+                        tmp.delete()
+                    }
+                    lastWrittenSeq = seq
+                } catch (_: Exception) {}
+            }
         }
     }
 
@@ -805,15 +822,15 @@ object TaskManager {
 
         if (exclusionsChanged && hasCache) {
             val excl = task.excludedSegments.toMutableSet()
-            val hasZero = folder.listFiles()?.any { it.name.contains("segment_00000") } == true
+            val hasZero = folder.listFiles()?.any { it.name.contains("segment_00000") || it.name.contains("vseg_00000") } == true
             val segFiles = folder.listFiles()
                 ?.filter { f ->
                     val low = f.name.lowercase()
-                    f.isFile && (low.endsWith(".ts") || low.endsWith(".m4s")) && !low.startsWith("combined") && !low.startsWith("_") && f.length() > 0
+                    f.isFile && (low.endsWith(".ts") || low.endsWith(".m4s")) && !low.startsWith("combined") && !low.startsWith("vseg_merged") && !low.startsWith("_") && f.length() > 0
                 }
                 ?.mapNotNull { f ->
                     val num = Regex("\\d+").findAll(f.name).lastOrNull()?.value?.toIntOrNull() ?: return@mapNotNull null
-                    val idx1 = if (hasZero || f.name.contains("segment_00000")) num + 1 else num
+                    val idx1 = if (hasZero || f.name.contains("segment_00000") || f.name.contains("vseg_00000")) num + 1 else num
                     if (idx1 in excl) null else (idx1 to f)
                 }
                 ?.sortedBy { it.first }
@@ -844,7 +861,7 @@ object TaskManager {
                     tsFile.delete()
                     if (convOk && finalFile.exists() && finalFile.length() > 64) {
                         if (AppConfig.saveToGallery) {
-                            AndroidMediaMuxer.exportVideoToSystemGallery(ctx, finalFile, finalFile.nameWithoutExtension)
+                            AndroidMediaMuxer.exportVideoToSystemGallery(ctx, finalFile, "")
                         }
                         if (!keepSource && oldFile != null && oldFile.exists() && oldFile.absolutePath != finalFile.absolutePath) {
                             oldFile.delete()
@@ -879,7 +896,7 @@ object TaskManager {
                 || AndroidMediaMuxer.convertFileFormat(oldFile, fmt, destFile, reencode = true)
             if (ok && destFile.exists() && destFile.length() > 64) {
                 if (fmt in setOf("mp4", "mkv", "mov") && AppConfig.saveToGallery) {
-                    AndroidMediaMuxer.exportVideoToSystemGallery(ctx, destFile, destFile.nameWithoutExtension)
+                    AndroidMediaMuxer.exportVideoToSystemGallery(ctx, destFile, "")
                 }
                 if (!keepSource && oldFile.absolutePath != destFile.absolutePath) {
                     oldFile.delete()

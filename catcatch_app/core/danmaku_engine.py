@@ -948,6 +948,9 @@ def _burn_danmaku_python_ffmpeg(
     try:
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1920)
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
+        # libx264 + yuv420p 强制要求偶数宽高
+        width = max(2, width - (width % 2))
+        height = max(2, height - (height % 2))
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
         if fps <= 0 or fps > 240:
             fps = 30.0
@@ -1119,6 +1122,8 @@ def _burn_danmaku_python_ffmpeg(
                     a_roi = a_f[sy1:sy2, sx1:sx2]
                     frame[fy1:fy2, fx1:fx2] = (roi * (1.0 - a_roi) + bgr[sy1:sy2, sx1:sx2] * a_roi).astype(np.uint8)
 
+            if frame.shape[1] != width or frame.shape[0] != height:
+                frame = cv2.resize(frame, (width, height))
             if proc is not None and proc.stdin is not None:
                 proc.stdin.write(frame.tobytes())
             elif writer is not None:
@@ -1192,6 +1197,14 @@ def _burn_danmaku_python_ffmpeg(
                     proc.stdin.close()
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
 
 
 # ── FFmpeg Resolution Probe & Burn/Soft Merge ─────────────────────────────────

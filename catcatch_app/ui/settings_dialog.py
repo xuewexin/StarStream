@@ -48,6 +48,8 @@ class AsyncProxyTester(QThread):
             self.finished.emit(False, t("st_proxy_test_title"), t("pt_empty"))
             return
 
+        host = proxy_url
+        port = ""
         try:
             parsed = urllib.parse.urlsplit(proxy_url)
             host = parsed.hostname or "127.0.0.1"
@@ -64,33 +66,38 @@ class AsyncProxyTester(QThread):
         t0 = time.time()
         sess = requests.Session()
         sess.proxies = {"http": proxy_url, "https": proxy_url}
+        try:
+            last_err = ""
+            for target in ["http://cp.cloudflare.com/generate_204", "http://www.google.com/generate_204"]:
+                try:
+                    resp = sess.get(target, timeout=3.5)
+                    if resp.status_code in [200, 204]:
+                        cost = int((time.time() - t0) * 1000)
+                        msg = t("pt_ok_intl", url=proxy_url, cost=cost)
+                        self.finished.emit(True, t("pt_ok_title"), msg)
+                        return
+                except Exception as e:
+                    last_err = str(e)
 
-        last_err = ""
-        for target in ["http://cp.cloudflare.com/generate_204", "http://www.google.com/generate_204"]:
+            t1 = time.time()
+            for target in ["http://www.baidu.com", "http://connect.rom.miui.com/generate_204"]:
+                try:
+                    resp = sess.get(target, timeout=3.5)
+                    if resp.status_code in [200, 204]:
+                        cost = int((time.time() - t1) * 1000)
+                        msg = t("pt_ok_domestic", url=proxy_url, cost=cost)
+                        self.finished.emit(True, t("pt_ok_title"), msg)
+                        return
+                except Exception as e:
+                    last_err = str(e)
+
+            fail_msg = t("pt_ext_fail_msg", url=proxy_url, err=last_err)
+            self.finished.emit(False, t("pt_ext_fail_title"), fail_msg)
+        finally:
             try:
-                resp = sess.get(target, timeout=3.5)
-                if resp.status_code in [200, 204]:
-                    cost = int((time.time() - t0) * 1000)
-                    msg = t("pt_ok_intl", url=proxy_url, cost=cost)
-                    self.finished.emit(True, t("pt_ok_title"), msg)
-                    return
-            except Exception as e:
-                last_err = str(e)
-
-        t1 = time.time()
-        for target in ["http://www.baidu.com", "http://connect.rom.miui.com/generate_204"]:
-            try:
-                resp = sess.get(target, timeout=3.5)
-                if resp.status_code in [200, 204]:
-                    cost = int((time.time() - t1) * 1000)
-                    msg = t("pt_ok_domestic", url=proxy_url, cost=cost)
-                    self.finished.emit(True, t("pt_ok_title"), msg)
-                    return
-            except Exception as e:
-                last_err = str(e)
-
-        fail_msg = t("pt_ext_fail_msg", url=proxy_url, err=last_err)
-        self.finished.emit(False, t("pt_ext_fail_title"), fail_msg)
+                sess.close()
+            except Exception:
+                pass
 
 
 class SettingsDialog(QDialog):
@@ -652,9 +659,20 @@ class SettingsDialog(QDialog):
         self._test_single_proxy(eff)
 
     def _test_single_proxy(self, proxy_url):
-        self._proxy_tester = AsyncProxyTester(proxy_url)
-        self._proxy_tester.finished.connect(self._on_proxy_test_finished)
-        self._proxy_tester.start()
+        if not hasattr(self, "_active_proxy_testers"):
+            self._active_proxy_testers = []
+        tester = AsyncProxyTester(proxy_url)
+        self._active_proxy_testers.append(tester)
+        self._proxy_tester = tester
+        tester.finished.connect(self._on_proxy_test_finished)
+        tester.finished.connect(lambda *_, w=tester: self._active_proxy_testers.remove(w) if w in self._active_proxy_testers else None)
+        tester.start()
+
+    def closeEvent(self, event):
+        for w in list(getattr(self, "_active_proxy_testers", [])):
+            if w.isRunning():
+                w.wait(1500)
+        super().closeEvent(event)
 
     def _on_proxy_test_finished(self, success, title, msg):
         if success:

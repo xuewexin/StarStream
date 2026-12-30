@@ -1265,13 +1265,15 @@ class DownloadRunner(
         val initUrl: String = "",
         val durations: List<Double> = emptyList(),
         val discontinuities: List<Int> = emptyList(),
-        val originalIndices: List<Int> = emptyList()
+        val originalIndices: List<Int> = emptyList(),
+        val mediaSeqOffset: Int = 0
     )
 
     private fun parseSegmentPlaylist(playlistUrl: String, m3u8Text: String): HlsPlaylistParsed {
         var curKeyUrl = ""
         var curIv: ByteArray? = null
         var initUrl = ""
+        var mediaSeqOffset = 0
         val segments = mutableListOf<String>()
         val segmentKeyUrls = mutableListOf<String>()
         val segmentIvs = mutableListOf<ByteArray?>()
@@ -1285,6 +1287,10 @@ class DownloadRunner(
         for (rawLine in m3u8Text.lines()) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
+            if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+                mediaSeqOffset = line.removePrefix("#EXT-X-MEDIA-SEQUENCE:").trim().toIntOrNull() ?: 0
+                continue
+            }
             if (line.startsWith("#EXT-X-DISCONTINUITY")) {
                 if (segments.isNotEmpty()) curDiscont++
                 continue
@@ -1306,11 +1312,13 @@ class DownloadRunner(
                     curKeyUrl = ""
                     curIv = null
                 } else if (line.contains("AES-128", ignoreCase = true)) {
-                    val uriMatch = Regex("URI=\"([^\"]+)\"").find(line)
+                    val uriMatch = Regex("URI=[\"']([^\"']+)[\"']").find(line)
                     curKeyUrl = if (uriMatch != null) {
-                        URL(URL(playlistUrl), uriMatch.groupValues[1]).toString()
+                        var ku = URL(URL(playlistUrl), uriMatch.groupValues[1]).toString()
+                        if (querySuffix.isNotEmpty() && !ku.contains("?")) ku = "$ku?$querySuffix"
+                        ku
                     } else ""
-                    val ivMatch = Regex("IV=0x([0-9a-fA-F]+)").find(line)
+                    val ivMatch = Regex("IV=0[xX]([0-9a-fA-F]+)").find(line)
                     curIv = if (ivMatch != null) hexToBytes(ivMatch.groupValues[1]) else null
                 }
                 continue
@@ -1328,7 +1336,7 @@ class DownloadRunner(
             discontinuities.add(curDiscont)
             curDur = 0.0
         }
-        return HlsPlaylistParsed(playlistUrl, segments, segmentKeyUrls, segmentIvs, initUrl, durations, discontinuities, originalIndices)
+        return HlsPlaylistParsed(playlistUrl, segments, segmentKeyUrls, segmentIvs, initUrl, durations, discontinuities, originalIndices, mediaSeqOffset)
     }
 
     private fun detectSuspectedAdIndices(parsed: HlsPlaylistParsed): Set<Int> {
@@ -1399,7 +1407,8 @@ class DownloadRunner(
             initUrl = parsed.initUrl,
             durations = keepIdx.map { parsed.durations.getOrNull(it) ?: 0.0 },
             discontinuities = keepIdx.map { parsed.discontinuities.getOrNull(it) ?: 0 },
-            originalIndices = keepIdx.map { parsed.originalIndices.getOrNull(it) ?: it }
+            originalIndices = keepIdx.map { parsed.originalIndices.getOrNull(it) ?: it },
+            mediaSeqOffset = parsed.mediaSeqOffset
         )
     }
 
@@ -1443,8 +1452,8 @@ class DownloadRunner(
         val keyCache = ConcurrentHashMap<String, ByteArray>()
         parsed.segmentKeyUrls.distinct().filter { it.isNotEmpty() }.forEach { ku ->
             val kb = fetchBytes(ku)
-            if (kb == null || kb.size < 16) {
-                throw Exception("无法获取有效的 AES-128 解密密钥: $ku")
+            if (kb == null || kb.size != 16) {
+                throw Exception("无法获取有效的 AES-128 解密密钥 (需 16 字节，实际 ${kb?.size ?: 0}): $ku")
             }
             keyCache[ku] = kb
         }
@@ -1469,7 +1478,7 @@ class DownloadRunner(
                         val kBytes = if (kUrl.isNotEmpty()) keyCache[kUrl] else null
                         if (kBytes != null) {
                             val segIv = parsed.segmentIvs.getOrNull(idx)
-                            bytes = decryptAes128(bytes, kBytes, segIv ?: defaultIv(mediaSeq))
+                            bytes = decryptAes128(bytes, kBytes, segIv ?: defaultIv(parsed.mediaSeqOffset + mediaSeq))
                         }
                         val tmpSeg = File(tmpDir, "${segFile.name}.tmp")
                         FileOutputStream(tmpSeg).use { it.write(bytes) }
@@ -2015,6 +2024,9 @@ class DownloadRunner(
                                         attempt++
                                         boostedReconnect = true
                                     } else {
+                                        if (resp.code == 200 && rs > 0L) {
+                                            throw Exception("服务器忽略 Range 返回 HTTP 200，中止分块以避免文件损坏")
+                                        }
                                         if (resp.code == 200 && curStart > rs) {
                                             throw Exception("服务器忽略 Range 返回 HTTP 200，避免追加损坏")
                                         }
@@ -2024,9 +2036,10 @@ class DownloadRunner(
                                         FileOutputStream(partFile, append).use { fos ->
                                             body.byteStream().use { inp ->
                                                 val buf = ByteArray(32 * 1024)
-                                                while (true) {
+                                                while (curStart <= re) {
                                                     if (cancelled.get()) throw CancellationException()
-                                                    val n = inp.read(buf)
+                                                    val maxRead = minOf(buf.size.toLong(), re - curStart + 1L).toInt()
+                                                    val n = inp.read(buf, 0, maxRead)
                                                     if (n <= 0) break
                                                     fos.write(buf, 0, n)
                                                     curStart += n
@@ -2073,8 +2086,12 @@ class DownloadRunner(
             FileOutputStream(destFile, false).use { outFos ->
                 val buf = ByteArray(64 * 1024)
                 for (idx in ranges.indices) {
+                    val (rs, re) = ranges[idx]
+                    val expectedLen = re - rs + 1L
                     val pf = File(partDir, "p_$idx")
-                    if (!pf.exists()) throw Exception("缺失分块 #$idx")
+                    if (!pf.exists() || pf.length() != expectedLen) {
+                        throw Exception("分块 #$idx 不完整 (${if (pf.exists()) pf.length() else 0}/$expectedLen)")
+                    }
                     pf.inputStream().use { inp ->
                         while (true) {
                             val n = inp.read(buf)
@@ -2093,6 +2110,8 @@ class DownloadRunner(
         if (downloadedForFile > 0) sharedDl.addAndGet(downloadedForFile)
 
         var attempt = 0
+        var lastErrMsg = "连接中断或鉴权失败"
+        var finishedClean = false
         while (attempt < 5) {
             if (cancelled.get()) throw CancellationException()
             val reqUrl = urlSupplier()
@@ -2101,14 +2120,17 @@ class DownloadRunner(
 
             var needReconnect = false
             var countAsRetry = false
-            HttpClientProvider.getClient().newCall(reqB.build()).execute().use { resp ->
+            try {
+            HttpClientProvider.getClient(task.proxyOverride).newCall(reqB.build()).execute().use { resp ->
                 if (resp.code in listOf(401, 403, 410, 412)) {
+                    lastErrMsg = "HTTP ${resp.code}"
                     task.speedText = "HTTP ${resp.code} 自动刷新令牌..."
                     onProgress()
                     CredentialRefresher.refreshTaskCredentials(task, rotateUa = true)
                     needReconnect = true
                     countAsRetry = true
                 } else if (resp.code == 416) {
+                    finishedClean = true
                     return@coroutineScope
                 } else {
                     if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
@@ -2155,9 +2177,22 @@ class DownloadRunner(
                     }
                 }
             }
-            if (!needReconnect) break
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastErrMsg = e.message ?: e.javaClass.simpleName
+                needReconnect = true
+                countAsRetry = true
+            }
+            if (!needReconnect) {
+                finishedClean = true
+                break
+            }
             if (countAsRetry) attempt++
             delay(350)
+        }
+        if (!finishedClean || !destFile.exists() || destFile.length() == 0L) {
+            throw Exception("单流下载未完成 ($lastErrMsg)")
         }
     }
 
@@ -2169,8 +2204,10 @@ class DownloadRunner(
 
     private fun defaultIv(seq: Int): ByteArray {
         val iv = ByteArray(16)
-        iv[14] = ((seq shr 8) and 0xFF).toByte()
-        iv[15] = (seq and 0xFF).toByte()
+        val s = seq.toLong()
+        for (i in 0 until 8) {
+            iv[15 - i] = ((s shr (i * 8)) and 0xFFL).toByte()
+        }
         return iv
     }
 

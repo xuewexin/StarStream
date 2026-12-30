@@ -9,7 +9,9 @@ import os
 import json
 import struct
 import subprocess
+import re
 import urllib.request
+import urllib.error
 import platform
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -28,16 +30,38 @@ DEFAULT_CONFIG = {
 }
 
 
+def _resolve_port(task_data):
+    port = 18910
+    if isinstance(task_data, dict):
+        for k in ('serverPort', 'clientPort', 'port'):
+            v = task_data.get(k)
+            if v is not None:
+                try:
+                    pi = int(v)
+                    if 1 <= pi <= 65535:
+                        port = pi
+                        break
+                except (ValueError, TypeError):
+                    pass
+    return port
+
+
 def read_message():
-    raw_len = sys.stdin.buffer.read(4)
-    if len(raw_len) < 4:
-        return None
+    raw_len = b''
+    while len(raw_len) < 4:
+        chunk = sys.stdin.buffer.read(4 - len(raw_len))
+        if not chunk:
+            return None
+        raw_len += chunk
     msg_len = struct.unpack('@I', raw_len)[0]
     if msg_len == 0:
         return None
-    msg_data = sys.stdin.buffer.read(msg_len)
-    if not msg_data:
-        return None
+    msg_data = bytearray()
+    while len(msg_data) < msg_len:
+        chunk = sys.stdin.buffer.read(msg_len - len(msg_data))
+        if not chunk:
+            return None
+        msg_data.extend(chunk)
     return json.loads(msg_data.decode('utf-8'))
 
 
@@ -50,9 +74,10 @@ def send_message(msg):
 
 def forward_to_desktop_server(task_data):
     """尝试将任务直接转发给本地桌面应用程序 (绕过系统代理直接连接 127.0.0.1 / localhost)"""
+    port = _resolve_port(task_data)
     req_data = json.dumps(task_data).encode('utf-8')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for api_url in (LOCAL_API_URL, "http://localhost:18910/api/tasks"):
+    for api_url in (f"http://127.0.0.1:{port}/api/tasks", f"http://localhost:{port}/api/tasks"):
         try:
             req = urllib.request.Request(
                 api_url,
@@ -62,9 +87,22 @@ def forward_to_desktop_server(task_data):
             )
             with opener.open(req, timeout=6.0) as resp:
                 if resp.status == 200:
-                    return True, json.loads(resp.read().decode('utf-8'))
+                    try:
+                        return True, json.loads(resp.read().decode('utf-8'))
+                    except Exception:
+                        return True, {'success': True}
+                return True, {'success': False, 'error': f'HTTP {resp.status}'}
+        except urllib.error.HTTPError as he:
+            return True, {'success': False, 'error': f'HTTP {he.code}'}
+        except TimeoutError:
+            # 读超时说明桌面端可能已收到请求，禁止重试 localhost 或拉起重复 CLI 进程
+            return True, {'success': False, 'error': '客户端响应超时，任务可能已在队列中'}
+        except urllib.error.URLError as ue:
+            if isinstance(getattr(ue, 'reason', None), TimeoutError):
+                return True, {'success': False, 'error': '客户端响应超时，任务可能已在队列中'}
+            continue
         except Exception:
-            pass
+            continue
     return False, None
 
 
@@ -76,9 +114,12 @@ def launch_fallback_cli(data):
     if not os.path.exists(exe):
         return False, f"未找到可执行文件: {exe}"
 
-    url = data['url']
+    url = str(data.get('url') or '').strip()
+    if not (url.startswith('http://') or url.startswith('https://')):
+        return False, f"非法的视频链接协议: {url[:60]}"
     save_dir = data.get('saveDir') or DEFAULT_CONFIG['save_dir']
-    save_name = data.get('saveName') or 'video'
+    raw_name = str(data.get('saveName') or 'video')
+    save_name = re.sub(r'[\\/*?:"<>|\r\n]+', '_', raw_name).strip(' .') or 'video'
     os.makedirs(save_dir, exist_ok=True)
 
     if version == 'RE':
@@ -86,18 +127,22 @@ def launch_fallback_cli(data):
         if os.path.exists(DEFAULT_CONFIG['ffmpeg']):
             cmd.extend(['--ffmpeg-binary-path', DEFAULT_CONFIG['ffmpeg']])
         thread_count = str(data.get('threadCount') or DEFAULT_CONFIG['thread_count'])
-        cmd.extend(['--thread-count', thread_count])
+        cmd.extend(['--thread-count', thread_count, '--auto-select'])
         if data.get('delAfterDone', True):
-            cmd.append('--auto-select')
+            cmd.append('--del-after-done')
+        proxy = str(data.get('proxy') or '').strip()
+        if proxy and proxy.lower() not in ('auto', 'direct', 'system'):
+            cmd.extend(['--custom-proxy', proxy])
     else:
         cmd = [exe, url, '--workDir', save_dir, '--saveName', save_name]
         if data.get('delAfterDone', True):
             cmd.append('--enableDelAfterDone')
 
-    headers = data.get('headers', {})
-    for k, v in headers.items():
-        if v:
-            cmd.extend(['-H', f'{k}: {v}'])
+    headers = data.get('headers') or {}
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if v:
+                cmd.extend(['-H', f'{k}: {v}'])
 
     proc = subprocess.Popen(
         cmd,
@@ -122,7 +167,8 @@ def main():
                         continue
                     forwarded, resp = forward_to_desktop_server(entry)
                     if forwarded:
-                        results.append({'success': True, 'client_response': resp})
+                        is_ok = bool(resp.get('success', True)) if isinstance(resp, dict) else True
+                        results.append({'success': is_ok, 'client_response': resp})
                     else:
                         ok, message = launch_fallback_cli(entry)
                         results.append({'success': ok, 'message': message})
@@ -137,9 +183,11 @@ def main():
             # 1. 优先发送给本地灵猫桌面客户端
             forwarded, resp = forward_to_desktop_server(task_data)
             if forwarded:
+                is_ok = bool(resp.get('success', True)) if isinstance(resp, dict) else True
+                err_msg = (resp.get('error') if isinstance(resp, dict) else None) or '桌面端处理失败'
                 send_message({
-                    'success': True,
-                    'message': '任务已成功推送到灵猫桌面客户端',
+                    'success': is_ok,
+                    'message': '任务已成功推送到灵猫桌面客户端' if is_ok else err_msg,
                     'client_response': resp
                 })
                 continue

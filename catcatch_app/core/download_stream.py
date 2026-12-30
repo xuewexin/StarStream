@@ -1583,12 +1583,7 @@ class StreamDownloadTask:
                 # 严密检查: 必须含有 /s, ps 或 bps，否则绝非下载速率！
                 if not re.search(r'(?:/s|ps|bps)', s, re.I):
                     return ""
-                m = re.match(r"^([\d\.]+)\s*([KMGkmg]?B)ps$", s, re.I)
-                if m:
-                    return f"{m.group(1)} {m.group(2).upper()}/s"
-                m2 = re.match(r"^([\d\.]+)\s*([KMGkmg]?B)/s$", s, re.I)
-                if m2:
-                    return f"{m2.group(1)} {m2.group(2).upper()}/s"
+                # 先匹配比特率单位 (kbps/Mbps/Gbps/bps)，再匹配字节率单位，防止 re.I 将 Mbps 误显示为 MB/s
                 m3 = re.match(r"^([\d\.]+)\s*(kbps|mbps|gbps|bps)$", s, re.I)
                 if m3:
                     val = float(m3.group(1))
@@ -1602,6 +1597,12 @@ class StreamDownloadTask:
                     else:
                         b_val = val / 8
                     return f"{format_size(b_val)}/s"
+                m = re.match(r"^([\d\.]+)\s*([KMGkmg]?B)ps$", s, re.I)
+                if m:
+                    return f"{m.group(1)} {m.group(2).upper()}/s"
+                m2 = re.match(r"^([\d\.]+)\s*([KMGkmg]?B)/s$", s, re.I)
+                if m2:
+                    return f"{m2.group(1)} {m2.group(2).upper()}/s"
                 return s
 
             def parse_speed_to_bps(raw):
@@ -1610,13 +1611,7 @@ class StreamDownloadTask:
                 s = raw.lstrip("-").strip()
                 if not re.search(r'(?:/s|ps|bps)', s, re.I):
                     return 0
-                # 速度必须强制具有时间分母 (/s 或 ps)
-                m = re.match(r"^([\d\.]+)\s*([KMGkmg]?)(?:i?[Bb])(?:/s|ps)$", s, re.I)
-                if m:
-                    val = float(m.group(1))
-                    unit = m.group(2).upper()
-                    factors = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}
-                    return int(val * factors.get(unit, 1))
+                # 先匹配比特率单位 (kbps/Mbps/Gbps/bps)，再匹配字节率单位 (KB/s/MB/s/GB/s)，防止 re.I 将 Mbps 误放大 8 倍
                 m2 = re.match(r"^([\d\.]+)\s*(kbps|mbps|gbps|bps)$", s, re.I)
                 if m2:
                     val = float(m2.group(1))
@@ -1629,6 +1624,12 @@ class StreamDownloadTask:
                         return int(val / 8 * 1024 * 1024 * 1024)
                     else:
                         return int(val / 8)
+                m = re.match(r"^([\d\.]+)\s*([KMGkmg]?)(?:i?[Bb])(?:/s|ps)$", s, re.I)
+                if m:
+                    val = float(m.group(1))
+                    unit = m.group(2).upper()
+                    factors = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}
+                    return int(val * factors.get(unit, 1))
                 return 0
 
             def parse_size_to_bytes(s):
@@ -1941,9 +1942,10 @@ class StreamDownloadTask:
 
             if throttle_break_triggered and not self._is_cancelled and self._cli_retry_depth < 5:
                 self._cli_retry_depth += 1
-                # 刷新凭证、源站 Cookie 与 Token（清理旧 filtered.m3u8 避免沿用过期签名）
-                self._filtered_m3u8_path = ""
+                # 刷新凭证、源站 Cookie 与 Token（若此前使用去广告 filtered.m3u8 则保留路径避免静默回退带广告源）
                 refresh_task_credentials(self.task_data, proxy=proxy, on_log=self.on_log)
+                if self._filtered_m3u8_path and not os.path.isfile(self._filtered_m3u8_path):
+                    self._filtered_m3u8_path = ""
                 time.sleep(0.3)
                 if self.on_log:
                     self.on_log(f"[链路重建] 凭证刷新完毕，无缝启动全新传输链路继续断点续传（自动跳过已完成分片）...")

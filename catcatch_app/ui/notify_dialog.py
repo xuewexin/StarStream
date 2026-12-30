@@ -234,7 +234,10 @@ class DownloadNotifyDialog(QDialog):
         out_p = self.output_file or self.task.get("output_file", "")
         if out_p and os.path.exists(out_p):
             try:
-                subprocess.run(f'explorer /select,"{out_p}"', shell=True)
+                if os.name == "nt":
+                    subprocess.Popen(["explorer", "/select," + os.path.normpath(out_p)])
+                else:
+                    subprocess.Popen(["xdg-open", os.path.dirname(out_p)])
             except Exception:
                 pass
         else:

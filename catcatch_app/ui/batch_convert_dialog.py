@@ -3,6 +3,7 @@ StarStream Downloader - Batch Media Converter Dialog (批量媒体格式转换�
 支持音视频多文件/整目录批量重封装与转码，极速 -c copy 秒级转换，全矢量图标与工程级容错
 """
 import os
+import re
 import subprocess
 import threading
 import time
@@ -50,18 +51,25 @@ class BatchWorker(QThread):
         self.del_src = del_src
         self.faststart = faststart
         self._is_cancelled = False
+        self._proc_lock = threading.Lock()
         self._current_proc = None
 
     def cancel(self):
         self._is_cancelled = True
-        if self._current_proc:
-            try:
-                self._current_proc.terminate()
-                time.sleep(0.2)
-                if self._current_proc.poll() is None:
-                    self._current_proc.kill()
-            except Exception:
-                pass
+        with self._proc_lock:
+            proc = self._current_proc
+        if proc:
+            def _kill():
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                except Exception:
+                    pass
+            threading.Thread(target=_kill, daemon=True).start()
 
     def run(self):
         ff_exe = get_ffmpeg_path()
@@ -106,6 +114,10 @@ class BatchWorker(QThread):
 
             os.makedirs(target_dir, exist_ok=True)
             out_path = os.path.join(target_dir, out_filename)
+            # 防止自定义目录与源目录相同且格式一致时原地覆盖/误删源文件
+            if os.path.normcase(os.path.abspath(out_path)) == os.path.normcase(os.path.abspath(src_path)):
+                out_filename = f"{src_name}_converted.{self.target_format}"
+                out_path = os.path.join(target_dir, out_filename)
 
             # 构建转换命令行
             cmd = [ff_exe, "-y", "-i", src_path]
@@ -139,7 +151,7 @@ class BatchWorker(QThread):
             self.item_progress.emit(row, 0.0, t("bc_starting"))
 
             try:
-                self._current_proc = subprocess.Popen(
+                proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -150,6 +162,8 @@ class BatchWorker(QThread):
                     bufsize=1,
                     creationflags=creationflags
                 )
+                with self._proc_lock:
+                    self._current_proc = proc
 
                 time_pat = re.compile(r"time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)")
                 spd_pat = re.compile(r"speed=\s*([\d\.]+)x")
@@ -157,7 +171,7 @@ class BatchWorker(QThread):
                 while True:
                     if self._is_cancelled:
                         break
-                    line = self._current_proc.stdout.readline()
+                    line = proc.stdout.readline()
                     if not line:
                         break
 
@@ -183,8 +197,8 @@ class BatchWorker(QThread):
                     self.item_progress.emit(row, 100.0, t("bc_done"))
                     self.item_finished.emit(row, True, out_path, t("bc_ok"))
                     success_count += 1
-                    # 自动删除源文件（若勾选）
-                    if self.del_src and src_path != out_path:
+                    # 自动删除源文件（若勾选且与输出路径归一化后不同）
+                    if self.del_src and os.path.normcase(os.path.abspath(src_path)) != os.path.normcase(os.path.abspath(out_path)):
                         try:
                             os.remove(src_path)
                         except Exception:
@@ -197,6 +211,9 @@ class BatchWorker(QThread):
             except Exception as e:
                 self.item_finished.emit(row, False, "", t("bc_exc", err=e))
                 fail_count += 1
+            finally:
+                with self._proc_lock:
+                    self._current_proc = None
 
             done_so_far = success_count + fail_count
             overall_pct = (done_so_far / total_tasks) * 100.0
@@ -206,6 +223,8 @@ class BatchWorker(QThread):
 
 
 class BatchConvertDialog(QDialog):
+    _probe_done_sig = pyqtSignal(str, float, str)
+
     def __init__(self, parent=None, preset_files=None):
         super().__init__(parent)
         self.setWindowTitle(t("bc_title"))
@@ -218,6 +237,7 @@ class BatchConvertDialog(QDialog):
         self.file_items = []
         self.last_output_dir = ""
 
+        self._probe_done_sig.connect(self._on_probe_done)
         self._init_ui()
 
         if preset_files:
@@ -548,22 +568,37 @@ class BatchConvertDialog(QDialog):
         self._update_summary()
         self._async_probe_durations()
 
+    def _on_probe_done(self, src_path, dur, dur_s):
+        norm_src = os.path.normcase(os.path.abspath(src_path))
+        for idx, item in enumerate(self.file_items):
+            if os.path.normcase(os.path.abspath(item["src"])) == norm_src:
+                item["duration"] = dur
+                it = self.table.item(idx, 3)
+                if it:
+                    it.setText(dur_s)
+                break
+
     def _async_probe_durations(self):
-        """后台轻量探测各媒体时长"""
+        """后台轻量探测各媒体时长（通过信号回到 Qt 主线程更新表格）"""
+        pending = [item["src"] for item in list(self.file_items) if item["duration"] == 0.0]
+        if not pending:
+            return
         def run_probe():
-            for idx, item in enumerate(self.file_items):
-                if item["duration"] == 0.0:
-                    try:
-                        info = probe_media_info(item["src"])
-                        dur = info.get("duration", 0.0)
-                        dur_s = info.get("duration_str", "--")
-                        item["duration"] = dur
-                        it = self.table.item(idx, 3)
-                        if it:
-                            it.setText(dur_s)
-                    except Exception:
-                        pass
+            for src in pending:
+                try:
+                    info = probe_media_info(src)
+                    dur = info.get("duration", 0.0)
+                    dur_s = info.get("duration_str", "--")
+                    self._probe_done_sig.emit(src, dur, dur_s)
+                except Exception:
+                    pass
         threading.Thread(target=run_probe, daemon=True).start()
+
+    def closeEvent(self, event):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.worker.wait(2000)
+        super().closeEvent(event)
 
     def _update_summary(self):
         tot_cnt = len(self.file_items)

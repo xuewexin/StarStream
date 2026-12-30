@@ -934,10 +934,10 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
             return
 
         elif path.startswith("/api/tasks/") and path.endswith("/action"):
-            # 控制动作
+            # 控制动作: /api/tasks/<task_id>/action
             parts = path.strip("/").split("/")
-            if len(parts) >= 3:
-                task_id = parts[1]
+            if len(parts) >= 4:
+                task_id = parts[2]
                 action = data.get("action", "")
                 if action == "start":
                     task_manager.start_task(task_id)
@@ -1127,7 +1127,15 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
                 return
             folders = get_fragment_folders()
             target = next((f for f in folders if f.get("name") == folder_name), None)
-            if target and delete_fragment_folder(target["path"]):
+            if not target:
+                self._send_json_response(404, {"success": False, "error": "未找到目标分片目录"})
+                return
+            from .cache_cleaner import _get_protected_task_paths, _is_path_protected
+            pids, pdirs = _get_protected_task_paths()
+            if _is_path_protected(target["path"], pids, pdirs):
+                self._send_json_response(409, {"success": False, "error": "该分片目录正被活跃/暂停任务使用，无法删除"})
+                return
+            if delete_fragment_folder(target["path"]):
                 self._send_json_response(200, {"success": True, "deleted": folder_name})
             else:
                 self._send_json_response(404, {"success": False, "error": "未找到目标分片目录"})
@@ -1324,32 +1332,32 @@ class CatCatchHTTPHandler(BaseHTTPRequestHandler):
         meta_p = os.path.join(sess_dir, "seg_meta.json")
         use_0based = os.path.basename(sess_dir).startswith("vid_") or os.path.exists(os.path.join(sess_dir, "segment_00000.ts"))
         try:
-            prev_meta = {}
-            if os.path.isfile(meta_p):
-                with open(meta_p, "r", encoding="utf-8") as pmf:
-                    prev_meta = json.load(pmf) or {}
-            if video_url and not prev_meta.get("url"):
-                prev_meta["url"] = video_url
-            if video_url and not prev_meta.get("video_key"):
-                prev_meta["video_key"] = compute_video_key(video_url)
-            if total_playlist_count > 0:
-                prev_meta["total_segments"] = max(int(prev_meta.get("total_segments") or 0), total_playlist_count)
-            if expected_dur > 0:
-                prev_meta["expected_duration"] = max(float(prev_meta.get("expected_duration") or 0.0), expected_dur)
-            if "indexing" not in prev_meta:
-                prev_meta["indexing"] = "0based" if use_0based else "1based"
-            else:
-                use_0based = (prev_meta["indexing"] == "0based")
-            if isinstance(disc_map, dict) and disc_map:
-                merged_disc = dict(prev_meta.get("disc_groups") or {})
-                for dk, dv in disc_map.items():
-                    merged_disc[str(dk)] = dv
-                prev_meta["disc_groups"] = merged_disc
-                disc_map = merged_disc
-            elif isinstance(prev_meta.get("disc_groups"), dict):
-                disc_map = prev_meta["disc_groups"]
-            with open(meta_p, "w", encoding="utf-8") as wmf:
-                json.dump(prev_meta, wmf, ensure_ascii=False, indent=2)
+            with _get_seg_meta_lock(sess_dir):
+                prev_meta = {}
+                if os.path.isfile(meta_p):
+                    with open(meta_p, "r", encoding="utf-8") as pmf:
+                        prev_meta = json.load(pmf) or {}
+                if video_url and not prev_meta.get("url"):
+                    prev_meta["url"] = video_url
+                if video_url and not prev_meta.get("video_key"):
+                    prev_meta["video_key"] = compute_video_key(video_url)
+                if total_playlist_count > 0:
+                    prev_meta["total_segments"] = max(int(prev_meta.get("total_segments") or 0), total_playlist_count)
+                if expected_dur > 0:
+                    prev_meta["expected_duration"] = max(float(prev_meta.get("expected_duration") or 0.0), expected_dur)
+                if "indexing" not in prev_meta:
+                    prev_meta["indexing"] = "0based" if use_0based else "1based"
+                else:
+                    use_0based = (prev_meta["indexing"] == "0based")
+                if isinstance(disc_map, dict) and disc_map:
+                    merged_disc = dict(prev_meta.get("disc_groups") or {})
+                    for dk, dv in disc_map.items():
+                        merged_disc[str(dk)] = dv
+                    prev_meta["disc_groups"] = merged_disc
+                    disc_map = merged_disc
+                elif isinstance(prev_meta.get("disc_groups"), dict):
+                    disc_map = prev_meta["disc_groups"]
+                _atomic_write_json(meta_p, prev_meta)
         except Exception:
             pass
 

@@ -360,7 +360,12 @@ class BrowserActivity : AppCompatActivity() {
         super.onResume()
         syncConfigFlags()
         ThemeManager.applyTheme(this, findViewById(R.id.browser_drawer_layout))
-        tabs.forEach { it.webView?.settings?.userAgentString = cachedUserAgent }
+        tabs.forEach { t ->
+            val lowU = t.currentUrl.lowercase()
+            if (!lowU.contains("kuaishou.com") && !lowU.contains("chenzhongtech.com") && !lowU.contains("gifshow.com")) {
+                t.webView?.settings?.userAgentString = cachedUserAgent
+            }
+        }
         if (currentTab().isStartPage) {
             renderStartPageHeaders()
             renderBookmarks()
@@ -705,21 +710,40 @@ class BrowserActivity : AppCompatActivity() {
                 resultMsg: android.os.Message?
             ): Boolean {
                 val msg = resultMsg ?: return false
+                val transport = msg.obj as? WebView.WebViewTransport ?: return false
+                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
                 val tmpWv = WebView(this@BrowserActivity).apply {
                     settings.javaScriptEnabled = true
-                    settings.userAgentString = cachedUserAgent
+                    settings.userAgentString = view?.settings?.userAgentString ?: cachedUserAgent
+                    var cleaned = false
+                    fun safeDestroy(w: WebView?) {
+                        if (cleaned) return
+                        cleaned = true
+                        mainHandler.post {
+                            try {
+                                w?.stopLoading()
+                                w?.destroy()
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                    mainHandler.postDelayed({ safeDestroy(this) }, 8000L)
                     webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                            if (!url.isNullOrBlank() && url.startsWith("http")) {
+                                view?.loadUrl(url)
+                                safeDestroy(v)
+                            }
+                        }
                         override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
                             val targetUrl = request?.url?.toString() ?: return true
                             if (targetUrl.startsWith("http")) {
                                 view?.loadUrl(targetUrl)
                             }
-                            v?.destroy()
+                            safeDestroy(v)
                             return true
                         }
                     }
                 }
-                val transport = msg.obj as? WebView.WebViewTransport ?: return false
                 transport.webView = tmpWv
                 msg.sendToTarget()
                 return true
@@ -915,14 +939,28 @@ class BrowserActivity : AppCompatActivity() {
                 view: WebView?,
                 detail: android.webkit.RenderProcessGoneDetail?
             ): Boolean {
-                // 防止重型视频 SPA (如快手/抖音) 渲染进程崩溃导致整个 Activity 闪退
-                try {
-                    if (!isFinishing) {
-                        Toast.makeText(this@BrowserActivity, "网页渲染进程异常，已自动恢复", Toast.LENGTH_SHORT).show()
-                        swipeBrowser.isRefreshing = false
-                        view?.reload()
-                    }
-                } catch (_: Throwable) {}
+                // onRenderProcessGone 后原 WebView 已永久失效，绝不能再调用 reload()，必须在主线程销毁并重建
+                runOnUiThread {
+                    try {
+                        if (!isFinishing && !isDestroyed && tabs.contains(tab)) {
+                            val resumeUrl = tab.currentUrl.takeIf { it.startsWith("http") }
+                            (view?.parent as? android.view.ViewGroup)?.removeView(view)
+                            try {
+                                view?.removeJavascriptInterface("StarStreamBridge")
+                                view?.stopLoading()
+                                view?.destroy()
+                            } catch (_: Throwable) {}
+                            if (tab.webView === view) tab.webView = null
+                            swipeBrowser.isRefreshing = false
+                            Toast.makeText(this@BrowserActivity, "网页渲染进程异常，正在重建页面", Toast.LENGTH_SHORT).show()
+                            val fresh = ensureWebViewForTab(tab)
+                            if (tabs.getOrNull(activeTabIndex) === tab) {
+                                switchToTab(activeTabIndex)
+                            }
+                            if (!resumeUrl.isNullOrBlank()) fresh?.loadUrl(resumeUrl)
+                        }
+                    } catch (_: Throwable) {}
+                }
                 return true
             }
 
@@ -1096,6 +1134,7 @@ class BrowserActivity : AppCompatActivity() {
 
     private fun wipeIncognitoTraces() {
         try {
+            // 仅清理当前浏览器的缓存、历史与表单痕迹，避免误清全局 CookieManager/WebStorage 导致所有站点掉线
             tabs.forEach { tab ->
                 tab.webView?.let { wv ->
                     wv.clearCache(true)
@@ -1103,9 +1142,6 @@ class BrowserActivity : AppCompatActivity() {
                     wv.clearFormData()
                 }
             }
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            android.webkit.WebStorage.getInstance().deleteAllData()
         } catch (_: Throwable) {}
     }
 
@@ -1114,10 +1150,6 @@ class BrowserActivity : AppCompatActivity() {
         incognitoMode = enabled
         updateIncognitoUi()
         if (enabled) {
-            try {
-                CookieManager.getInstance().removeSessionCookies(null)
-                CookieManager.getInstance().flush()
-            } catch (_: Throwable) {}
             tabs.forEach { tab ->
                 tab.webView?.settings?.apply {
                     cacheMode = WebSettings.LOAD_NO_CACHE
@@ -1125,7 +1157,7 @@ class BrowserActivity : AppCompatActivity() {
                     databaseEnabled = false
                 }
             }
-            Toast.makeText(this, "已开启无痕浏览：不记录历史与标签，关闭时自动清理痕迹", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已开启无痕浏览：不记录历史与标签，退出时清理本地缓存痕迹（保留已登录站点 Cookie）", Toast.LENGTH_SHORT).show()
         } else {
             wipeIncognitoTraces()
             tabs.forEach { tab ->
@@ -1135,16 +1167,12 @@ class BrowserActivity : AppCompatActivity() {
                     databaseEnabled = true
                 }
             }
-            Toast.makeText(this, "已退出无痕浏览并清理全部临时缓存与 Cookie", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已退出无痕浏览并清理临时缓存与历史痕迹", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun refreshIdentity() {
         cachedUserAgent = AppConfig.rotateIdentity()
-        try {
-            CookieManager.getInstance().removeSessionCookies(null)
-            CookieManager.getInstance().flush()
-        } catch (_: Throwable) {}
         tabs.forEach { tab ->
             tab.webView?.settings?.userAgentString = cachedUserAgent
             tab.webView?.clearCache(false)
@@ -1388,13 +1416,15 @@ class BrowserActivity : AppCompatActivity() {
             "tiktok" -> "https://www.tiktok.com/" to "纯净 TikTok"
             else -> "https://www.douyin.com/?recommend=1" to "纯净抖音"
         }
-        // 快手网页端在强制旧版桌面 Chrome UA + Android Client Hints 冲突时会被风控拦截或白屏，
-        // 快手默认保留本机原生 UA 以保证 Sec-CH-UA 指纹完全一致且视口正常；其余平台按用户设置保留
+        // 快手网页端在强制桌面 UA + Android Client Hints 冲突或含 "; wv)" 标记时会被风控拦截或白屏，
+        // 快手统一使用剔除 "; wv)" 的原生 UA 以保证 Sec-CH-UA 指纹完全一致且视口正常；其余平台按用户设置保留
         if (platform == "kuaishou") {
-            if (AppConfig.uaProfile == "chrome_pc") {
-                cachedUserAgent = android.webkit.WebSettings.getDefaultUserAgent(this)
-                tab.webView?.settings?.userAgentString = cachedUserAgent
-            }
+            val cleanNativeUa = android.webkit.WebSettings.getDefaultUserAgent(this)
+                .replace("; wv)", ")")
+                .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
+                .trim()
+            // 仅对当前快手标签页应用原生 UA，绝不污染全局 cachedUserAgent 影响其他桌面标签页
+            tab.webView?.settings?.userAgentString = cleanNativeUa
         } else if (AppConfig.uaProfile == "native_android" || AppConfig.uaProfile == "chrome_mobile") {
             AppConfig.uaProfile = "chrome_pc"
             cachedUserAgent = AppConfig.getUserAgentString()
@@ -1499,17 +1529,18 @@ class BrowserActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 22, 0, 10)
         }
+        val dlgPal = ThemeManager.current()
         val volText = TextView(this).apply {
             text = "100%"
-            setTextColor(getColor(R.color.text_primary))
+            setTextColor(dlgPal.textPrimary)
             textSize = 12f
             minWidth = 108
         }
         val muteBtn = TextView(this).apply {
             text = "🔊 音量"
-            setTextColor(getColor(R.color.text_secondary))
+            setTextColor(dlgPal.textSecondary)
             textSize = 12f
-            setBackgroundResource(R.drawable.bg_input)
+            background = ThemeManager.makeRoundedBg(dlgPal.bgInput, 10f, dlgPal.border, context = this@BrowserActivity)
             setPadding(16, 10, 16, 10)
             setOnClickListener {
                 curMuted = !curMuted
@@ -1554,7 +1585,7 @@ class BrowserActivity : AppCompatActivity() {
         }
         boostRow.addView(TextView(this).apply {
             text = "大倍率声音放大："
-            setTextColor(getColor(R.color.text_muted))
+            setTextColor(dlgPal.textMuted)
             textSize = 11.5f
             setPadding(0, 0, 12, 0)
         })
@@ -1562,8 +1593,8 @@ class BrowserActivity : AppCompatActivity() {
             boostRow.addView(TextView(this).apply {
                 text = "${mult.toInt()}倍"
                 textSize = 11.5f
-                setTextColor(getColor(R.color.accent_cyan))
-                setBackgroundResource(R.drawable.bg_input)
+                setTextColor(dlgPal.accent)
+                background = ThemeManager.makeRoundedBg(dlgPal.bgInput, 10f, dlgPal.border, context = this@BrowserActivity)
                 setPadding(16, 8, 16, 8)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = 8
@@ -1581,7 +1612,7 @@ class BrowserActivity : AppCompatActivity() {
         boostScroll.addView(boostRow)
         box.addView(boostScroll)
 
-        com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+        ThemeManager.dialogBuilder(this)
             .setView(box)
             .setPositiveButton("完成", null)
             .show()

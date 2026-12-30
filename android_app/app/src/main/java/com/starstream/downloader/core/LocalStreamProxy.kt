@@ -250,13 +250,15 @@ object LocalStreamProxy {
         }
 
         val querySuffix = if (targetUrl.contains("?")) targetUrl.substringAfter("?") else if (src.url.contains("?")) src.url.substringAfter("?") else ""
+        // 若播放列表含 AES-128 加密，DownloadEngine 缓存的是已解密明文分片，绝不能在保留 #EXT-X-KEY 的情况下把明文分片吐给播放器造成双重解密失败
+        val hasAes128Key = m3u8Text.contains("METHOD=AES-128", ignoreCase = true)
         val sb = StringBuilder()
         var segIdx = 0
         for (rawLine in m3u8Text.lines()) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
             if (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-MAP")) {
-                val uriMatch = Regex("URI=\"([^\"]+)\"").find(line)
+                val uriMatch = Regex("URI=[\"']([^\"']+)[\"']").find(line)
                 if (uriMatch != null) {
                     var abs = URL(URL(targetUrl), uriMatch.groupValues[1]).toString()
                     if (querySuffix.isNotEmpty() && !abs.contains("?")) abs = "$abs?$querySuffix"
@@ -275,7 +277,11 @@ object LocalStreamProxy {
             var segUrl = URL(URL(targetUrl), line).toString()
             if (querySuffix.isNotEmpty() && !segUrl.contains("?")) segUrl = "$segUrl?$querySuffix"
             val b64 = Base64.encodeToString(segUrl.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP)
-            sb.append("http://127.0.0.1:$localPort/seg?t=${src.token}&idx=$segIdx&u=$b64\n")
+            if (hasAes128Key) {
+                sb.append("http://127.0.0.1:$localPort/seg?t=${src.token}&u=$b64\n")
+            } else {
+                sb.append("http://127.0.0.1:$localPort/seg?t=${src.token}&idx=$segIdx&u=$b64\n")
+            }
             segIdx++
         }
 

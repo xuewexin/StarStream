@@ -30,6 +30,7 @@ class WorkerBridge(QObject):
     progress_sig = pyqtSignal(float, str, str)
     log_sig = pyqtSignal(str)
     finished_sig = pyqtSignal(bool, str)
+    ai_done_sig = pyqtSignal(bool, str)
 
 
 class FFmpegToolboxDialog(QDialog):
@@ -43,6 +44,7 @@ class FFmpegToolboxDialog(QDialog):
         self._initial_tab = initial_tab
 
         self.bridge = WorkerBridge()
+        self.bridge.ai_done_sig.connect(self._on_ai_dl_done)
         self.bridge.progress_sig.connect(self._on_progress)
         self.bridge.log_sig.connect(self._on_log)
         self.bridge.finished_sig.connect(self._on_finished)
@@ -540,14 +542,16 @@ class FFmpegToolboxDialog(QDialog):
             self.bridge.progress_sig.emit(pct, msg, "")
 
         def on_done(ok, msg):
-            self.bridge.log_sig.emit(t("ff_ai_dl_ok", msg=msg) if ok else t("ff_ai_dl_fail", msg=msg))
-            from PyQt5.QtCore import QTimer
-            QTimer.singleShot(0, self._refresh_ai_status)
-            QTimer.singleShot(0, lambda: self.btn_dl_ai.setEnabled(True))
-            if ok:
-                self.bridge.progress_sig.emit(100.0, t("ff_ai_ready_msg"), "")
+            self.bridge.ai_done_sig.emit(ok, msg)
 
         download_realesrgan_engine(on_progress=on_prog, on_finished=on_done)
+
+    def _on_ai_dl_done(self, ok, msg):
+        self.bridge.log_sig.emit(t("ff_ai_dl_ok", msg=msg) if ok else t("ff_ai_dl_fail", msg=msg))
+        self._refresh_ai_status()
+        self.btn_dl_ai.setEnabled(True)
+        if ok:
+            self.bridge.progress_sig.emit(100.0, t("ff_ai_ready_msg"), "")
 
     def _start_enhance(self):
         inp = self.enh_in_edit.text().strip()
@@ -880,6 +884,8 @@ class FFmpegToolboxDialog(QDialog):
         self._before_task(config.get("save_dir"))
         self.bridge.progress_sig.emit(15.0, "爬取中", "")
 
+        vid_path_snap = self.dm_vid_edit.text().strip()
+        font_sz_snap = self.dm_font_spin.value()
         def _work():
             try:
                 from catcatch_app.core.danmaku_engine import crawl_danmaku_auto, save_danmaku_xml, convert_danmaku_to_ass
@@ -887,10 +893,10 @@ class FFmpegToolboxDialog(QDialog):
                 if not items:
                     raise ValueError("未获取到任何弹幕数据")
                 safe_t = "".join(c if c not in '\\/*?:"<>|' else "_" for c in (meta.get("title") or "danmaku")).strip() or "danmaku"
-                out_dir = os.path.dirname(self.dm_vid_edit.text().strip()) if os.path.isfile(self.dm_vid_edit.text().strip()) else config.get("save_dir")
+                out_dir = os.path.dirname(vid_path_snap) if os.path.isfile(vid_path_snap) else config.get("save_dir")
                 os.makedirs(out_dir, exist_ok=True)
                 xml_p = save_danmaku_xml(items, os.path.join(out_dir, f"{safe_t}.xml"))
-                ass_p = convert_danmaku_to_ass(items, os.path.join(out_dir, f"{safe_t}.ass"), font_size=self.dm_font_spin.value())
+                ass_p = convert_danmaku_to_ass(items, os.path.join(out_dir, f"{safe_t}.ass"), font_size=font_sz_snap)
                 self.last_output_file = ass_p
                 self.bridge.log_sig.emit(f"[弹幕爬取] 成功获取 {len(items)} 条弹幕")
                 self.bridge.log_sig.emit(f"[XML] {xml_p}")

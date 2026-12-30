@@ -6,7 +6,7 @@ import os
 import subprocess
 from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
-    QPlainTextEdit, QFrame, QApplication, QWidget, QSizePolicy
+    QPlainTextEdit, QFrame, QApplication, QWidget, QSizePolicy, QMessageBox
 )
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QColor

@@ -13,22 +13,30 @@ TEMP_EXTENSIONS = {".tmp", ".part", ".aria2", ".ytdl", ".ts.tmp"}
 
 
 def is_segment_folder(dir_path):
-    """判断某个目录是否为 N_m3u8DL-RE 或流媒体下载产生的临时分片目录"""
+    """判断某个目录是否为 N_m3u8DL-RE 或流媒体下载产生的临时分片目录（避免误判用户已完成 .ts 目录）"""
     if not os.path.isdir(dir_path):
         return False
     try:
+        base_low = os.path.basename(dir_path).lower()
         names = os.listdir(dir_path)
-        # N_m3u8DL-RE 特征：包含 meta.json, raw.m3u8, 0____ 或多个 .ts 切片
-        if any(fn in names for fn in ["meta.json", "meta_selected.json", "raw.m3u8", "0____"]):
+        # N_m3u8DL-RE / StarStream 专用分片目录强特征
+        if any(fn in names for fn in ["meta.json", "meta_selected.json", "raw.m3u8", "0____", "seg_meta.json"]):
             return True
-        ts_count = sum(1 for fn in names if fn.lower().endswith(".ts") or fn.lower().endswith(".m4s"))
-        if ts_count > 0:
+        if base_low.startswith(("vid_", ".tmp_", "dual_", "file_")) or base_low.endswith("_chunks"):
+            return True
+        ts_segs = sum(
+            1 for fn in names
+            if (fn.lower().startswith(("segment_", "seg_", "vseg_")) and fn.lower().endswith((".ts", ".m4s")))
+        )
+        if ts_segs > 0:
             return True
         for sub in names:
             sub_p = os.path.join(dir_path, sub)
             if os.path.isdir(sub_p):
                 sub_names = os.listdir(sub_p)
-                if any(fn.lower().endswith(".ts") or fn.lower().endswith(".m4s") for fn in sub_names):
+                if any(fn in sub_names for fn in ["meta.json", "meta_selected.json", "raw.m3u8"]):
+                    return True
+                if any(fn.lower().startswith(("segment_", "seg_", "vseg_")) and fn.lower().endswith((".ts", ".m4s")) for fn in sub_names):
                     return True
     except Exception:
         pass
@@ -103,13 +111,46 @@ def delete_fragment_folder(folder_path):
     return False
 
 
+def _get_protected_task_paths():
+    """返回所有活跃/暂停中任务的 ID 及临时目录绝对路径集合，防止清理误删断点续传分片"""
+    protected_ids = set()
+    protected_dirs = set()
+    try:
+        for t in task_manager.get_all_tasks():
+            if t.get("status") in ("downloading", "waiting", "paused", "merging"):
+                tid = str(t.get("id") or "").strip()
+                if tid:
+                    protected_ids.add(tid)
+                td = (t.get("tmp_dir") or "").strip()
+                if td:
+                    protected_dirs.add(os.path.normcase(os.path.abspath(td)))
+    except Exception:
+        pass
+    return protected_ids, protected_dirs
+
+
+def _is_path_protected(path, protected_ids, protected_dirs):
+    norm = os.path.normcase(os.path.abspath(path))
+    for pd in protected_dirs:
+        if norm == pd or norm.startswith(pd + os.sep):
+            return True
+    base = os.path.basename(path)
+    for tid in protected_ids:
+        if tid and tid in base:
+            return True
+    return False
+
+
 def clean_all_fragment_folders():
-    """一键清空全部残留的分片临时切片文件夹"""
+    """一键清空全部残留的分片临时切片文件夹（自动跳过进行中/等待中/暂停中的任务目录）"""
+    protected_ids, protected_dirs = _get_protected_task_paths()
     folders = get_fragment_folders()
     freed = 0
     cnt = 0
     for f in folders:
         p = f["path"]
+        if _is_path_protected(p, protected_ids, protected_dirs):
+            continue
         sz = f["size"]
         if delete_fragment_folder(p):
             freed += sz
@@ -135,13 +176,18 @@ def scan_cache(target_dir=None):
     if temp_dir and os.path.exists(temp_dir) and temp_dir not in scan_roots:
         scan_roots.append(temp_dir)
 
+    protected_ids, protected_dirs = _get_protected_task_paths()
     for s_dir in scan_roots:
         try:
             for root, dirs, files in os.walk(s_dir):
+                pruned = []
                 for d in list(dirs):
                     d_lower = d.lower()
-                    if d_lower.endswith(".tmp") or "_tmp" in d_lower or d_lower == "temp" or d_lower.endswith("_chunks") or is_segment_folder(os.path.join(root, d)):
-                        dir_path = os.path.join(root, d)
+                    dir_path = os.path.join(root, d)
+                    if d_lower.endswith(".tmp") or "_tmp" in d_lower or d_lower == "temp" or d_lower.endswith("_chunks") or is_segment_folder(dir_path):
+                        pruned.append(d)
+                        if _is_path_protected(dir_path, protected_ids, protected_dirs):
+                            continue
                         dir_sz = 0
                         try:
                             for sub_root, _, sub_files in os.walk(dir_path):
@@ -158,6 +204,9 @@ def scan_cache(target_dir=None):
                             "size": dir_sz
                         })
                         total_bytes += dir_sz
+                # 剪枝已统计或受保护的临时目录，避免重复统计大小与误删子文件
+                if pruned:
+                    dirs[:] = [d for d in dirs if d not in pruned]
 
                 for f in files:
                     f_lower = f.lower()
@@ -171,6 +220,8 @@ def scan_cache(target_dir=None):
 
                     if is_temp:
                         file_path = os.path.join(root, f)
+                        if _is_path_protected(file_path, protected_ids, protected_dirs):
+                            continue
                         try:
                             sz = os.path.getsize(file_path)
                         except Exception:
@@ -184,16 +235,19 @@ def scan_cache(target_dir=None):
         except Exception as e:
             print(f"[CacheCleaner] 扫描异常: {e}")
 
-    # 同时将根目录残留的 orphan 分片纳入
+    # 同时将根目录残留的 orphan 分片纳入（排除活跃/暂停任务）
     frag_folders = get_fragment_folders()
+    seen_dirs = {os.path.normcase(os.path.abspath(d["path"])) for d in found_dirs}
     for ff in frag_folders:
-        if ff.get("is_orphan"):
-            found_dirs.append({
-                "path": ff["path"],
-                "name": ff["name"],
-                "size": ff["size"]
-            })
-            total_bytes += ff["size"]
+        fp = ff["path"]
+        if ff.get("is_orphan") and not _is_path_protected(fp, protected_ids, protected_dirs):
+            if os.path.normcase(os.path.abspath(fp)) not in seen_dirs:
+                found_dirs.append({
+                    "path": fp,
+                    "name": ff["name"],
+                    "size": ff["size"]
+                })
+                total_bytes += ff["size"]
 
     tasks = task_manager.get_all_tasks()
     completed_count = sum(1 for t in tasks if t.get("status") == "completed")
